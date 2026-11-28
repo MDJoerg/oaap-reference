@@ -6541,7 +6541,7 @@ def _read_file(path):
 # node already in the field, or every extension to the format becomes a
 # flag day for the whole fleet.
 MANIFEST_MAJOR = 0
-MANIFEST_MINOR = 23     # 0.2 adds app.class (runtime spec 2.10);
+MANIFEST_MINOR = 24     # 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
                         # 0.3 adds data_model/contributes/consumes
                         # (RFC-0031 Schritt 2, oaap.data.model 0.1);
                         # 0.4 adds launchpad.group/embeddable
@@ -13741,6 +13741,9 @@ def cmd_tenant(args):
     if args.action == "people":
         return _tenant_people_cli(args)
 
+    if args.action == "shortlinks":
+        return _tenant_shortlinks_cli(args)
+
     if args.action == "templates":
         return _tenant_templates_cli(args)
 
@@ -17790,6 +17793,17 @@ def validate_manifest(m):
                 errs.append("people: an object with 'invite' only")
             elif "invite" in m["people"] and not isinstance(m["people"]["invite"], bool):
                 errs.append("people.invite: true or false")
+        # Manifest 0.24 (RFC-0144): the need for short links and what the app
+        # offers its tenant. A literal true, like `people.invite`; an offer
+        # this platform does not know is ignored, a malformed list refused.
+        if "shortlinks" in m:
+            if not isinstance(m["shortlinks"], dict) or set(m["shortlinks"]) - {"create"}:
+                errs.append("shortlinks: an object with 'create' only")
+            elif "create" in m["shortlinks"] and not isinstance(m["shortlinks"]["create"], bool):
+                errs.append("shortlinks.create: true or false")
+        if "provides" in m and (not isinstance(m["provides"], list)
+                                or any(not isinstance(x, str) for x in m["provides"])):
+            errs.append("provides: a list of names, e.g. [shortlinks]")
         # Manifest 0.21 (oaap.events.bus 0.1, RFC-0127): the events the app
         # publishes and wants. Here without the package (every schema
         # stands in as an empty object); install checks the files too
@@ -19051,7 +19065,8 @@ def _cases_issue_submit_key(name, tenant_id):
 INSTANCE_KEY_VARS = ("OAAP_PLATFORM_KEY", "OAAP_AUTHZ_KEY",
                      "OAAP_AUTHZ_ADMIN_KEY", "OAAP_CASES_KEY",
                      "OAAP_MCP_SOURCES_KEY", "OAAP_MCP_CLIENT_KEY",
-                     "OAAP_AI_CLIENT_KEY", "OAAP_EVENTS_KEY", "OAAP_PEOPLE_KEY")
+                     "OAAP_AI_CLIENT_KEY", "OAAP_EVENTS_KEY", "OAAP_PEOPLE_KEY",
+                     "OAAP_SHORTLINKS_KEY")
 RENEW_DAYS = 30
 
 
@@ -19136,6 +19151,10 @@ def instance_keys_issue(name, tenant_id, app_id, which, administer=False, port=N
             out[var] = _people_issue_key(name, tenant_id)
             if port:
                 out["OAAP_PEOPLE_URL"] = people_url(port)
+        elif var == "OAAP_SHORTLINKS_KEY":
+            out[var] = _shortlinks_issue_key(name, tenant_id)
+            if port:
+                out["OAAP_SHORTLINKS_URL"] = shortlinks_url(port)
     return out
 
 
@@ -19365,6 +19384,206 @@ def _people_issue_key(name, tenant_id):
         {"OAAP_T_NAME": f"instance:{name}", "OAAP_T_INST": name,
          "OAAP_T_TENANT": tenant_id, "OAAP_T_SCOPE": people_scope(name)})
     return json.loads(out)
+
+
+# ------------------------------------- RFC-0144: a tenant's short links
+#
+# An app asks for short links at its own door /platform/shortlinks/ (§2),
+# with a key limited to shortlinks_scope(this instance) -- the construction
+# of the cases and people keys (W4: the instance's credential toward the
+# platform). Behind the door the GATEWAY speaks to the tenant's short-link
+# service directly, as the machine principal SHORTLINKS_PRINCIPAL, and names
+# the asking instance in the source headers: the provider learns the owner
+# from the gateway, never from the app's body, and the platform needs no key
+# of its own at the provider. A name with a colon no person can carry
+# (identity's USERNAME_RE) -- the rule `instance:<name>` already relies on.
+SHORTLINKS_SCOPE = "oaap.shortlinks"
+SHORTLINKS_PRINCIPAL = "platform:shortlinks"
+SHORTLINKS_CONTRACT = "oaap.work.shortlinks"
+# What an app may offer under `provides:` (Manifest 0.24). A list, so the
+# next contract is one more word, not a new key.
+OFFERS = ("shortlinks",)
+
+
+def shortlinks_scope(name):
+    return f"{SHORTLINKS_SCOPE}:{name}"
+
+
+def shortlinks_wanted(m):
+    """Only a literal `shortlinks: {create: true}` (the need, §2)."""
+    return isinstance(m.get("shortlinks"), dict) and m["shortlinks"].get("create") is True
+
+
+def provides_of(m):
+    """The offers a manifest makes that this platform knows, sorted; unknown
+    words are ignored like every unknown value (RFC-0012 §8.1)."""
+    raw = m.get("provides")
+    if not isinstance(raw, list):
+        return []
+    return sorted({str(x) for x in raw if str(x) in OFFERS})
+
+
+def shortlinks_url(port):
+    return f"http://{GATEWAY_CONTAINER}:{port}/platform/shortlinks"
+
+
+def _shortlinks_issue_key(name, tenant_id):
+    out = _identity_exec(
+        "import json, os, app as m\n"
+        "with m.users_rw() as users:\n"
+        "    name = os.environ['OAAP_T_NAME']\n"
+        "    if not m.find_user(users, name):\n"
+        "        users.append({'username': name,\n"
+        "                      'display_name': os.environ['OAAP_T_INST'],\n"
+        "                      'password_hash': '', 'kind': 'machine',\n"
+        "                      'roles': ['user'], 'groups': [],\n"
+        "                      'tenant': os.environ['OAAP_T_TENANT'],\n"
+        "                      'active': True})\n"
+        "        m.save_users(users)\n"
+        "rec, secret = m.issue_key(users, name, ['user'], os.environ['OAAP_T_SCOPE'],\n"
+        "    'oaap.work.shortlinks (RFC-0144)', m.KEY_MAX_DAYS, 'root')\n"
+        "print(json.dumps(secret))\n",
+        {"OAAP_T_NAME": f"instance:{name}", "OAAP_T_INST": name,
+         "OAAP_T_TENANT": tenant_id, "OAAP_T_SCOPE": shortlinks_scope(name)})
+    return json.loads(out)
+
+
+def shortlinks_provider_key(insts, tid, tenants=None):
+    """The registry key of tenant tid's short-link service, '' when it has
+    none or the named instance no longer qualifies: same tenant, still
+    offering `shortlinks`, not a rehearsal, running somewhere."""
+    try:
+        t = (load_tenants() if tenants is None else tenants).get(tid) or {}
+    except Exception:
+        return ""
+    key = str((t.get("shortlinks") or {}).get("instance") or "")
+    p = insts.get(key)
+    if not p or is_rehearsal(p) or instance_tenant_ref(p) != tid \
+            or "shortlinks" not in (p.get("provides") or []) \
+            or not p.get("container") or not p.get("svc_port"):
+        return ""
+    return key
+
+
+def shortlinks_target(insts, scope, tenants=None):
+    """container:port of the short-link service instance `scope` reaches
+    through its door, or ''. A rehearsal never: its links would be real
+    links made from a copy that disappears."""
+    me = insts.get(scope)
+    if not me or is_rehearsal(me):
+        return ""
+    key = shortlinks_provider_key(insts, instance_tenant_ref(me), tenants)
+    p = insts.get(key) or {}
+    return f"{p['container']}:{p['svc_port']}" if key else ""
+
+
+def shortlinks_ask(inst, path, timeout=8):
+    """GET a contract path at a provider instance, as the platform (the
+    gateway reaches every app network). Returns (status, json-or-None).
+    Busybox wget: GET with headers only -- enough for `about`."""
+    target = f"{inst.get('container')}:{inst.get('svc_port')}"
+    cmd = ["docker", "exec", GATEWAY_CONTAINER, "wget", "-q", "-S", "-O", "-", "-T", str(timeout),
+           "--header", f"X-OAAP-User: {SHORTLINKS_PRINCIPAL}",
+           "--header", f"X-OAAP-User-Id: {SHORTLINKS_PRINCIPAL}",
+           "--header", "X-OAAP-Roles: user",
+           f"http://{target}/api/v1/{path.lstrip('/')}"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 10)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    m = re.search(r"HTTP/\S+ (\d{3})", r.stderr or "")
+    try:
+        body = json.loads(r.stdout) if r.stdout.strip() else None
+    except ValueError:
+        body = None
+    return (int(m.group(1)) if m else None), body
+
+
+def tenant_shortlinks_apply(label, instance, who="root", role="root", ask=None):
+    """Name (or with instance '' / 'off' clear) the tenant's short-link
+    service (§1). One function for the CLI and, later, the portal's worker.
+    Returns (ok, sentence)."""
+    ask = ask or shortlinks_ask
+    tid = resolve_tenant_arg(label or DEFAULT_TENANT_LABEL)
+    tenants = load_tenants()
+    if tid not in tenants:
+        return False, f"no tenant '{label}'"
+    if instance in ("", "off"):
+        old = (tenants[tid].get("shortlinks") or {}).get("instance", "")
+        tenants[tid] = {k: v for k, v in tenants[tid].items() if k != "shortlinks"}
+        save_tenants(tenants)
+        audit_tenant("tenant.shortlinks", tid, "off", who=who, role=role,
+                     detail=f"was {old or '-'}")
+        _shortlinks_resite()
+        return True, ("the tenant has no short-link service any more; apps' doors "
+                      "answer 404 (links already made keep working at the provider)")
+    reg = load_registry()["instances"]
+    key = instance if instance in reg else instance_key(tid, instance)
+    inst = reg.get(key)
+    if not inst:
+        return False, f"no instance '{instance}' on this node"
+    if instance_tenant_ref(inst) != tid:
+        return False, f"'{instance}' belongs to another tenant -- the service is the tenant's own"
+    if inst.get("channel") != "production" or is_rehearsal(inst):
+        return False, f"'{instance}' is not a production instance (§1: one production instance provides)"
+    if "shortlinks" not in (inst.get("provides") or []):
+        return False, (f"'{instance}' ({inst.get('app_id') or '?'} {inst.get('version') or '?'}) "
+                       "does not offer short links -- its manifest has no `provides: [shortlinks]` "
+                       "(Wegweiser 0.8.0 or later)")
+    code, about = ask(inst, "about")
+    if code != 200 or not isinstance(about, dict) or about.get("contract") != SHORTLINKS_CONTRACT:
+        audit_tenant("tenant.shortlinks", tid, key, "failed", who=who, role=role,
+                     detail=f"about answered {code}")
+        return False, (f"'{instance}' does not answer the contract {SHORTLINKS_CONTRACT} "
+                       f"(GET about: {code or 'no answer'}) -- is it running?")
+    tenants = load_tenants()
+    tenants[tid] = dict(tenants[tid], shortlinks={"instance": key, "since": _iso_now(), "by": who})
+    save_tenants(tenants)
+    audit_tenant("tenant.shortlinks", tid, key, who=who, role=role,
+                 detail=f"{about.get('app')} {about.get('version')}, area {about.get('area')}")
+    _shortlinks_resite()
+    hosts = ", ".join(about.get("hosts") or []) or "-"
+    return True, (f"'{instance}' is now the tenant's short-link service "
+                  f"({about.get('app')} {about.get('version')}, area '{about.get('area')}', "
+                  f"links under {hosts})")
+
+
+def _shortlinks_resite():
+    """The doors name the provider: every site that carries one follows."""
+    try:
+        if refresh_cases_sites():
+            reload_gateway()
+    except Exception as exc:  # the setting stands; the next update rewrites
+        print(f"NOTE: the gateway sites could not be refreshed now ({exc}); "
+              "`oaap update` rewrites them.")
+
+
+def _tenant_shortlinks_cli(args):
+    want = (args.target or "show").strip()
+    label = args.name or DEFAULT_TENANT_LABEL
+    if want == "show":
+        tid = resolve_tenant_arg(label)
+        t = load_tenants().get(tid) or {}
+        sl = t.get("shortlinks") or {}
+        if not sl:
+            print(f"tenant '{label}': no short-link service")
+            return
+        insts = load_registry()["instances"]
+        live = shortlinks_provider_key(insts, tid)
+        users = sorted(instance_name(k, i) for k, i in insts.items()
+                       if i.get("shortlinks_create") and instance_tenant_ref(i) == tid)
+        print(f"tenant '{label}': short-link service {sl.get('instance')} "
+              f"(since {sl.get('since', '?')[:10]}, by {sl.get('by', '?')})"
+              + ("" if live else " -- NOT usable now (removed, moved or no longer offering)"))
+        print(f"  apps asking for short links: {', '.join(users) or '-'}")
+        return
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        die("run as root (sudo oaap tenant shortlinks ...)")
+    ok, msg = tenant_shortlinks_apply(label, "" if want == "off" else want,
+                                      who=os.environ.get("SUDO_USER") or "root")
+    if not ok:
+        die(msg)
+    print(msg)
 
 
 def events_url(port):
@@ -22753,7 +22972,10 @@ def cases_marker(insts, scope):
                if me.get("mcp_client") else "")
             # RFC-0104 §4: the same for the model gateways
             + (f" ai:{ai_via_digest(insts, scope)}"
-               if me.get("ai_client") else ""))
+               if me.get("ai_client") else "")
+            # RFC-0144: the short-link door names the tenant's provider
+            + (f" sl:{shortlinks_target(insts, scope) or '-'}"
+               if me.get("shortlinks_create") else ""))
 
 
 def _platform_site_lines(routes, groups, scope, tenant, login_only):
@@ -22909,6 +23131,40 @@ def _platform_site_lines(routes, groups, scope, tenant, login_only):
             lines += ["\t\t\turi strip_prefix /platform/people",
                       "\t\t\trewrite * /people/v1{uri}",
                       "\t\t\treverse_proxy identity:8000 {"]
+            lines += [f"\t\t\t\theader_up {h} {v}" for h, v in zip(SOURCE_HEADERS, source)]
+            lines += ["\t\t\t}", "\t\t}", "\t}"]
+    # RFC-0144 §2: the instance's short-link door. Only the key scoped to
+    # shortlinks_scope(this instance) passes. Then the gateway speaks to the
+    # tenant's provider itself: as SHORTLINKS_PRINCIPAL, never as the app's
+    # principal, and with this instance in the source headers -- the owner of
+    # every link made here. No provider: 404, after the same check.
+    if me.get("shortlinks_create") and not login_only and not is_rehearsal(me):
+        uri = "/verify?roles="
+        if tenant:
+            uri += f"&tenant={tenant}"
+        uri += f"&instance={shortlinks_scope(scope or '-')}"
+        sl_target = shortlinks_target(insts, scope)
+        source = (scope or "-", me.get("app_id") or "-",
+                  me.get("version") or "-",
+                  tenant or instance_tenant_ref(me))
+        for matcher in ("/platform/shortlinks", "/platform/shortlinks/*"):
+            lines += [f"\thandle {matcher} {{", "\t\troute {"]
+            lines += ["\t\t\tforward_auth identity:8000 {", f"\t\t\t\turi {uri}",
+                      "\t\t\t\t" + _COPY_IDENTITY]
+            lines += ["\t" + x for x in _AUTH_NO_UPGRADE] + ["\t\t\t}"]
+            if not sl_target:
+                lines += ["\t\t\trespond 404", "\t\t}", "\t}"]
+                continue
+            lines += ["\t\t\turi strip_prefix /platform/shortlinks",
+                      "\t\t\trewrite * /api/v1{uri}",
+                      f"\t\t\treverse_proxy {sl_target} {{"]
+            lines += [f"\t\t\t\theader_up X-OAAP-User {SHORTLINKS_PRINCIPAL}",
+                      f"\t\t\t\theader_up X-OAAP-User-Id {SHORTLINKS_PRINCIPAL}",
+                      "\t\t\t\theader_up X-OAAP-Roles user",
+                      "\t\t\t\theader_up X-OAAP-Display-Name Plattform"]
+            lines += [f"\t\t\t\theader_up -{h}" for h in IDENTITY_HEADERS
+                      if h not in ("X-OAAP-User", "X-OAAP-User-Id", "X-OAAP-Roles",
+                                   "X-OAAP-Display-Name")]
             lines += [f"\t\t\t\theader_up {h} {v}" for h, v in zip(SOURCE_HEADERS, source)]
             lines += ["\t\t\t}", "\t\t}", "\t}"]
     # RFC-0069 stage 2: on a `vorgaenge` site only, the node's door. The
@@ -24396,6 +24652,8 @@ RESERVED_ENV = {"OAAP_APP_SECRET", "OAAP_PLATFORM_KEY", "OAAP_TWIN_URL",
                 "OAAP_EVENTS_KEY", "OAAP_EVENTS_URL", "OAAP_EVENTS_SECRET",
                 # RFC-0126
                 "OAAP_PEOPLE_KEY", "OAAP_PEOPLE_URL",
+                # RFC-0144
+                "OAAP_SHORTLINKS_KEY", "OAAP_SHORTLINKS_URL",
                 "OAAP_MCP_SOURCES_KEY", "OAAP_MCP_SOURCES_URL",
                 "OAAP_MCP_CLIENT_KEY", "OAAP_MCP_CLIENT_URL",
                 # RFC-0104: the model way and the setup key
@@ -30073,6 +30331,20 @@ def _install_from_dir(pkg, args, source):
         env.pop("OAAP_PEOPLE_URL", None)
         print(f"'{name}' no longer asks to invite people: its key is no longer "
               "handed to the app.")
+    # RFC-0144 §2: the key this instance presents at its own door
+    # /platform/shortlinks. Minted once; never for a rehearsal or an artefact.
+    if shortlinks_wanted(m) and not is_artefact and not rehearsal:
+        if "OAAP_SHORTLINKS_KEY" not in env:
+            env["OAAP_SHORTLINKS_KEY"] = _shortlinks_issue_key(name, twin_tenant)
+            print(f"Issued a short-link key for '{name}' (RFC-0144) -- OAAP_SHORTLINKS_KEY/"
+                  "OAAP_SHORTLINKS_URL are in its environment. Links are made once the "
+                  "tenant names its service (`oaap tenant shortlinks`).")
+        env["OAAP_SHORTLINKS_URL"] = shortlinks_url(port)
+    elif "OAAP_SHORTLINKS_KEY" in env:
+        env.pop("OAAP_SHORTLINKS_KEY", None)
+        env.pop("OAAP_SHORTLINKS_URL", None)
+        print(f"'{name}' no longer asks for short links: its key is no longer "
+              "handed to the app.")
     # oaap.events.bus 0.1 (RFC-0127 D3): the key this instance presents at
     # its own door /platform/events. Minted once; never for a rehearsal.
     if events_entry and not is_artefact and not rehearsal:
@@ -30333,6 +30605,10 @@ def _install_from_dir(pkg, args, source):
         # Manifest 0.22 (RFC-0126): the gateway serves /platform/people on
         # this instance's site only when its manifest asks.
         "people_invite": people_wanted(m),
+        # Manifest 0.24 (RFC-0144): the door /platform/shortlinks, and what
+        # the app offers to its tenant (the tenant names one provider, §1).
+        "shortlinks_create": shortlinks_wanted(m),
+        "provides": provides_of(m),
         "docs_sources": docs_publish.docs_sources_wanted(m),
         # Manifest 0.20 (RFC-0119): the folder of its assistant templates.
         "assistant_templates": app_templates.folder_of(m),
@@ -46212,7 +46488,8 @@ def build_parser():
                       choices=["list", "show", "check", "log", "create",
                                "rename", "face", "idp", "policy", "adopt", "remove",
                                "build", "recipe", "egress", "allow", "disallow",
-                               "domain", "domains", "templates", "people"])
+                               "domain", "domains", "templates", "people",
+                               "shortlinks"])
     # RFC-0119 section 4.5: the operator withdraws an app's templates per tenant
     pten.add_argument("--block", dest="block_app", default=None,
                       help="for 'templates': the app id whose assistant templates "
