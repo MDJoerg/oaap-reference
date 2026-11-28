@@ -3709,7 +3709,7 @@ SHORTLINKS_PANEL = """
   {% if sl.links %}
   <div style="overflow-x:auto">
   <table>
-    <tr><th>Kurzlink</th><th>Ziel</th><th>Kanal</th><th>Heute</th><th></th></tr>
+    <tr><th>Kurzlink</th><th>Ziel</th><th>Kanal</th><th>Heute</th><th>7&nbsp;Tage</th><th>Verlauf</th><th></th></tr>
     {% for l in sl.links %}
     <tr>
       <td><a href="{{ l.url }}" rel="noopener">{{ l.url }}</a>{% if l.disabled %}
@@ -3719,6 +3719,8 @@ SHORTLINKS_PANEL = """
       <td style="word-break:break-all">{{ l.target_url }}</td>
       <td>{{ l.channel_label }}</td>
       <td>{{ l.today_calls }}&nbsp;Aufrufe<br><span class="muted">{{ l.today_visitors }}&nbsp;Besucher</span></td>
+      <td>{% if l.h %}{{ l.h.last7 }}<br><span class="muted">Vorwoche&nbsp;{{ l.h.prev7 }}</span>{% else %}<span class="muted">–</span>{% endif %}</td>
+      <td>{% if l.h %}{{ l.h.spark }}{% if l.h.best_n %}<br><span class="muted">bester Tag {{ l.h.best_day }} ({{ l.h.best_n }})</span>{% endif %}{% else %}<span class="muted">–</span>{% endif %}</td>
       <td><a class="rowaction" href="/instances/{{ i.key }}/shortlinks/qr.svg?link={{ l.id }}"
              download="kurzlink-{{ l.key }}.svg">QR-Code</a>
         {% if 'shortlinks' in may %}
@@ -3739,7 +3741,22 @@ SHORTLINKS_PANEL = """
     {% endfor %}
   </table>
   </div>
+  <p class="muted">{% if sl.through %}7 Tage und Verlauf (30 Tage) bis {{ sl.through }}, vom Knoten
+     einmal am Tag abgeholt; Tage zählt der Dienst nach UTC.{% else %}Den Verlauf holt der Knoten
+     einmal am Tag ab, nach Mitternacht (UTC) — bis dahin nur die Zahlen von heute.{% endif %}</p>
   {% elif sl.usable %}<p class="muted">Diese Instanz hat noch keinen Kurzlink.</p>{% endif %}
+  {% if sl.campaigns %}
+  <h3>Kampagnen dieser Instanz</h3>
+  <div style="overflow-x:auto">
+  <table>
+    <tr><th>Kampagne</th><th>7&nbsp;Tage</th><th>Vorwoche</th><th>90&nbsp;Tage</th><th>Verlauf</th></tr>
+    {% for c in sl.campaigns %}<tr>
+      <td>{{ c.pad }}{{ c.title }}{% if c.archived %} <span class="badge off">archiviert</span>{% endif %}</td>
+      <td>{{ c.last7 }}</td><td>{{ c.prev7 }}</td><td>{{ c.total }}</td><td>{{ c.spark }}</td></tr>{% endfor %}
+  </table>
+  </div>
+  <p class="muted">Nur die Aufrufe der Links dieser Instanz; eine Kampagne zählt ihre Unterkampagnen mit.</p>
+  {% endif %}
   {% if sl.usable and 'shortlinks' in may %}
   <h3>Neuer Kurzlink</h3>
   <form method="post" action="/instances/{{ i.key }}/shortlinks">
@@ -13823,13 +13840,66 @@ def _shortlinks_problem(part):
     return f"Der Kurzlinkdienst hat beim letzten Lesen nicht geantwortet ({err})."
 
 
+def _sparkline(series, width=120, height=24):
+    """RFC-0144 stage 2: a day's calls as bars, inline SVG -- no script, no
+    library; the numbers stand beside it."""
+    vals = [max(0, int(v or 0)) for v in (series or [])][-60:]
+    if not vals:
+        return Markup("")
+    top = max(vals) or 1
+    bw = width / len(vals)
+    faint = ' opacity=".25"'
+    bars = []
+    for i, v in enumerate(vals):
+        h = max(1.0, v / top * height) if v else 1.0
+        bars.append(f'<rect x="{i * bw:.1f}" y="{height - h:.1f}" width="{max(1.0, bw - 1):.1f}" '
+                    f'height="{h:.1f}"{"" if v else faint}/>')
+    bars = "".join(bars)
+    return Markup(f'<svg class="spark" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
+                  f'role="img" aria-label="Aufrufe der letzten {len(vals)} Tage, höchstens {max(vals)}" '
+                  f'style="fill:currentColor;vertical-align:middle">{bars}</svg>')
+
+
+def _shortlinks_hist(h):
+    """The view's history of a link or campaign, ready for the template."""
+    if not isinstance(h, dict):
+        return None
+    best = h.get("best") or ["", 0]
+    return {"last7": int(h.get("last7") or 0), "prev7": int(h.get("prev7") or 0),
+            "total": int(h.get("total") or 0),
+            "best_day": _fmt_day_short(best[0]) if best and best[0] else "",
+            "best_n": int(best[1] or 0) if len(best) > 1 else 0,
+            "first": str(h.get("first") or ""), "spark": _sparkline(h.get("series") or [])}
+
+
+def _fmt_day_short(day):
+    try:
+        y, m, d = str(day).split("-")
+        return f"{d}.{m}."
+    except ValueError:
+        return str(day)
+
+
+def _shortlinks_campaigns(rows):
+    out = []
+    for c in rows or []:
+        h = _shortlinks_hist(c)
+        if h is None:
+            continue
+        out.append(dict(h, title=str(c.get("title") or c.get("key") or ""),
+                        archived=bool(c.get("archived")),
+                        pad=Markup("&nbsp;&nbsp;" * max(0, int(c.get("depth") or 1) - 1))))
+    return out
+
+
 def _shortlinks_rows(part, owner=None):
     rows = []
     for link in part.get("links") or []:
         if not isinstance(link, dict) or (owner is not None and link.get("owner") != owner):
             continue
         rows.append(dict(link, channel_label=_SHORTLINK_CHANNEL_TITLE.get(
-            link.get("channel") or "", link.get("channel") or "—")))
+            link.get("channel") or "", link.get("channel") or "—"),
+            h=_shortlinks_hist(link.get("history"))))
     return rows
 
 
@@ -13850,6 +13920,9 @@ def _shortlinks_tab(name, inst):
             "problem": _shortlinks_problem(part) if part else
             "Der Knoten hat die Kurzlinks noch nicht gelesen — gleich noch einmal laden.",
             "links": _shortlinks_rows(part, owner=name),
+            # stage 2: only what this instance's own links did
+            "campaigns": _shortlinks_campaigns((part.get("campaigns_by_owner") or {}).get(name)),
+            "through": _fmt_day_short(part.get("history_through")) if part.get("history_through") else "",
             "channels": SHORTLINK_CHANNELS}
 
 
@@ -13943,16 +14016,33 @@ TENANT_SHORTLINKS_BODY = """
   <p class="muted">Gelesen {{ f.read }} UTC. Links, die im Dienst selbst in anderen Bereichen
      angelegt wurden, stehen dort, nicht hier.</p>
   <table>
-    <tr><th>Kurzlink</th><th>Ziel</th><th>Instanz</th><th>Kanal</th><th>Heute</th></tr>
+    <tr><th>Kurzlink</th><th>Ziel</th><th>Instanz</th><th>Kanal</th><th>Heute</th><th>7&nbsp;Tage</th><th>Verlauf</th></tr>
     {% for l in f.links %}<tr>
       <td><a href="{{ l.url }}" rel="noopener">{{ l.url }}</a>{% if l.disabled %} <span class="badge off">pausiert</span>{% endif %}
           {% if l.title %}<br><span class="muted">{{ l.title }}</span>{% endif %}</td>
       <td style="word-break:break-all">{{ l.target_url }}</td>
       <td>{% if l.owner_key %}<a href="/instances/{{ l.owner_key }}?tab=kurzlinks">{{ l.owner_name }}</a>{% else %}<span class="muted">ohne</span>{% endif %}</td>
       <td>{{ l.channel_label }}</td>
-      <td>{{ l.today_calls }} / {{ l.today_visitors }}</td></tr>{% endfor %}
+      <td>{{ l.today_calls }} / {{ l.today_visitors }}</td>
+      <td>{% if l.h %}{{ l.h.last7 }} <span class="muted">(Vorwoche {{ l.h.prev7 }})</span>{% else %}<span class="muted">–</span>{% endif %}</td>
+      <td>{% if l.h %}{{ l.h.spark }}{% endif %}</td></tr>{% endfor %}
   </table>
-  <p class="muted">Heute: Aufrufe / geschätzte Besucher.</p>
+  <p class="muted">Heute: Aufrufe / geschätzte Besucher. {% if f.through %}7 Tage und Verlauf
+     (30 Tage) bis {{ f.through }}, einmal am Tag abgeholt; Tage nach UTC.{% endif %}</p>
+</div>
+{% endif %}
+{% if f.campaigns %}
+<div class="card" style="overflow-x:auto">
+  <h2>Kampagnen</h2>
+  <table>
+    <tr><th>Kampagne</th><th>7&nbsp;Tage</th><th>Vorwoche</th><th>90&nbsp;Tage</th><th>bester Tag</th><th>Verlauf</th></tr>
+    {% for c in f.campaigns %}<tr>
+      <td>{{ c.pad }}{{ c.title }}{% if c.archived %} <span class="badge off">archiviert</span>{% endif %}</td>
+      <td>{{ c.last7 }}</td><td>{{ c.prev7 }}</td><td>{{ c.total }}</td>
+      <td>{% if c.best_n %}{{ c.best_day }} ({{ c.best_n }}){% else %}–{% endif %}</td><td>{{ c.spark }}</td></tr>{% endfor %}
+  </table>
+  <p class="muted">Alle Links über die Plattform; eine Kampagne zählt ihre Unterkampagnen mit.
+     Angelegt und geordnet werden Kampagnen im Kurzlinkdienst selbst.</p>
 </div>
 {% endif %}
 <p><a href="/tenant">Zurück zum Mandanten</a></p>
@@ -13985,7 +14075,9 @@ def _tenant_shortlinks_facts(tid):
                            and i.get("channel") == "production" and not i.get("rehearsal")],
             "askers": [{"key": k, "name": local_name(k, i)} for k, i in sorted(mine.items())
                        if i.get("shortlinks_create") and not i.get("rehearsal")],
-            "links": links}
+            "links": links,
+            "campaigns": _shortlinks_campaigns(part.get("campaigns")),
+            "through": _fmt_day_short(part.get("history_through")) if part.get("history_through") else ""}
 
 
 @app.get("/tenant/shortlinks")

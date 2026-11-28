@@ -97,6 +97,8 @@ import idp_admin  # noqa: E402
 # The switch "KI-Abrufer" (gateway 0.2.27): which AI fetchers a level
 # shuts out is the same table the page statistics count with.
 import site_stats  # noqa: E402
+# RFC-0144 stage 2: a tenant's short-link counts over time.
+import shortlinks_stats  # noqa: E402
 # RFC-0141: the site check -- rules and store, shared with the portal.
 import site_check  # noqa: E402
 # RFC-0143: people bound to an instance -- the rule, shared with the portal.
@@ -4013,6 +4015,11 @@ def notify_minute(facts=None):
     except Exception as e:                          # noqa: BLE001
         print(f"idp watch: {type(e).__name__}: {e}", file=sys.stderr)
     try:
+        # RFC-0144 stage 2: yesterday's short-link counts, before the report
+        shortlinks_pull_minute()
+    except Exception as e:                          # noqa: BLE001
+        print(f"shortlinks pull: {type(e).__name__}: {e}", file=sys.stderr)
+    try:
         ledger_minute()
         report_minute()
     except Exception as e:                          # noqa: BLE001
@@ -4437,7 +4444,7 @@ def report_write(scope, week_day):
     names = {tid: (t.get("label") or tid[:8]) for tid, t in tenants.items()}
     md = report.build([e for e in hist if e["day"] in days], days, title,
                       scope_is_node=is_node, history=hist if is_node else None,
-                      tenant_names=names)
+                      tenant_names=names, links=shortlinks_week_part(scope, days))
     path = report.report_path(REPORTS_DIR, scope, week)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     os.chmod(REPORTS_DIR, 0o755)
@@ -19564,6 +19571,18 @@ def _shortlinks_resite():
 def _tenant_shortlinks_cli(args):
     want = (args.target or "show").strip()
     label = args.name or DEFAULT_TENANT_LABEL
+    if want == "pull":
+        # RFC-0144 stage 2: the daily pull now, for this tenant
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            die("run as root (sudo oaap tenant shortlinks <tenant> pull)")
+        tid = resolve_tenant_arg(label)
+        days, msg = shortlinks_pull(tid, force=True)
+        if msg:
+            die(msg)
+        print(f"tenant '{label}': pulled {len(days)} day(s)"
+              + (f" ({days[0]} .. {days[-1]})" if days else " -- nothing missing"))
+        shortlinks_view_write(only=tid)
+        return
     if want == "show":
         tid = resolve_tenant_arg(label)
         t = load_tenants().get(tid) or {}
@@ -19683,6 +19702,11 @@ def _shortlinks_tenant_view(insts, tid, sl, tenants):
         rec["error"] = f"links: {code or 'no answer'}"
         return rec
     today = _iso_now()[:10]
+    summ = (shortlinks_store_read(tid).get("summary") or {})
+    hist_links = summ.get("links") or {}
+    rec["history_through"] = str(summ.get("through") or "")
+    rec["campaigns"] = summ.get("campaigns") or []
+    rec["campaigns_by_owner"] = summ.get("owners") or {}
     code, stats = shortlinks_http(key, prov, "GET", f"stats?day={today}")
     per = {str(x.get("id")): x for x in ((stats or {}).get("links") or [])
            if isinstance(x, dict)} if code == 200 and isinstance(stats, dict) else {}
@@ -19696,6 +19720,8 @@ def _shortlinks_tenant_view(insts, tid, sl, tenants):
         today_row = per.get(str(link.get("id"))) or {}
         row["today_calls"] = int(today_row.get("calls") or 0)
         row["today_visitors"] = int(today_row.get("visitors") or 0)
+        # stage 2: the series up to yesterday, from the daily pull
+        row["history"] = hist_links.get(str(link.get("id")))
         rec["links"].append(row)
     rec["links"].sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
     rec["stats_day"] = today if per or code == 200 else ""
@@ -19737,6 +19763,155 @@ def shortlinks_view_write(reg=None, only=""):
     except Exception as exc:  # noqa: BLE001 -- never fails the minute job or the worker
         print(f"shortlinks view: {type(exc).__name__}: {exc}", file=sys.stderr)
         return False
+
+
+# RFC-0144 stage 2: the daily pull. Once a UTC day (the provider counts by
+# UTC day), after SHORTLINKS_PULL_AFTER, the node asks each tenant's service
+# for the days it does not have yet -- `GET stats?day=` per day (W3), the
+# campaign tree and the links' titles -- and keeps them in
+# apps/shortlinks/<tenant>.json (0600; shortlinks_stats). A first pull
+# reaches SHORTLINKS_BACKFILL days back, so the 14-day mean of `link.surge`
+# (stage 3) has its baseline from the start. A failed pull is tried again
+# after SHORTLINKS_RETRY seconds, never more often.
+SHORTLINKS_STORE_DIR = os.path.join(APPS_DIR, "shortlinks")
+SHORTLINKS_PULL_AFTER = "00:20"     # UTC: yesterday is complete at the provider
+SHORTLINKS_BACKFILL = 14
+SHORTLINKS_RETRY = 1800
+
+
+def shortlinks_store_path(tid):
+    return os.path.join(SHORTLINKS_STORE_DIR, f"{tid}.json")
+
+
+def shortlinks_store_read(tid):
+    try:
+        with open(shortlinks_store_path(tid), encoding="utf-8") as f:
+            st = json.load(f)
+        if isinstance(st, dict) and st.get("schema") == shortlinks_stats.SCHEMA:
+            for k, v in shortlinks_stats.empty(tid).items():
+                st.setdefault(k, v)
+            return st
+    except (OSError, ValueError):
+        pass
+    return shortlinks_stats.empty(tid)
+
+
+def shortlinks_store_write(tid, st):
+    os.makedirs(SHORTLINKS_STORE_DIR, mode=0o700, exist_ok=True)
+    path = shortlinks_store_path(tid)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, path)
+
+
+def _utc_day(t=None, back=0):
+    return time.strftime("%Y-%m-%d", time.gmtime((t or time.time()) - back * 86400))
+
+
+def shortlinks_pull(tid, now=None, force=False):
+    """Pull the missing days of one tenant: (days pulled, refusal or "").
+    A day is kept only when its `stats` answered; the first one that does
+    not ends the run, and the next try starts there. `force` reads the
+    tree and the titles again even when no day is missing."""
+    now = now or time.time()
+    tenants = load_tenants()
+    insts = load_registry()["instances"]
+    key = shortlinks_provider_key(insts, tid, tenants)
+    if not key:
+        return [], "the tenant has no usable short-link service"
+    prov = insts[key]
+    st = shortlinks_store_read(tid)
+    yesterday = _utc_day(now, 1)
+    want = shortlinks_stats.days_to_pull(st.get("pulled_through") or "", yesterday,
+                                         SHORTLINKS_BACKFILL)
+    st["tried_at"] = _iso_now()
+    done, err = [], ""
+    if want or force:
+        code, body = shortlinks_http(key, prov, "GET", "campaigns")
+        if code == 200 and isinstance(body, dict):
+            st["tree"] = shortlinks_stats.tree_of(body.get("campaigns"))
+        code, body = shortlinks_http(key, prov, "GET", "links")
+        if code == 200 and isinstance(body, dict):
+            for link in body.get("links") or []:
+                if isinstance(link, dict) and link.get("id"):
+                    camp = link.get("campaign") if isinstance(link.get("campaign"), dict) else {}
+                    st["meta"][str(link["id"])] = {
+                        "key": str(link.get("key") or ""),
+                        "title": str(link.get("title") or "")[:200],
+                        "owner": str(link.get("owner") or ""),
+                        "channel": str(link.get("channel") or ""),
+                        "campaign": str(camp.get("key") or ""),
+                        "disabled": bool(link.get("disabled"))}
+    for day in want:
+        code, body = shortlinks_http(key, prov, "GET", f"stats?day={day}")
+        if code != 200 or not isinstance(body, dict):
+            err = f"stats {day}: {code or 'no answer'}"
+            break
+        st["days"][day] = shortlinks_stats.day_entry(body.get("links"), _iso_now())
+        st["pulled_through"] = day
+        done.append(day)
+    st["error"] = err
+    if done:
+        st["pulled_at"] = _iso_now()
+    if st.get("pulled_through"):
+        shortlinks_stats.trim(st, st["pulled_through"])
+        st["summary"] = shortlinks_stats.summarize(st, st["pulled_through"])
+    shortlinks_store_write(tid, st)
+    return done, (f"the short-link service did not answer ({err})" if err and not done else "")
+
+
+def shortlinks_pull_minute(now=None):
+    """The minute job's part: after SHORTLINKS_PULL_AFTER UTC, each tenant
+    that named a service and misses yesterday -- once, or again after
+    SHORTLINKS_RETRY. Never raises. Returns {tenant: days}."""
+    now = now or time.time()
+    if time.strftime("%H:%M", time.gmtime(now)) < SHORTLINKS_PULL_AFTER:
+        return {}
+    yesterday = _utc_day(now, 1)
+    out = {}
+    try:
+        tenants = load_tenants()
+    except Exception:                                   # noqa: BLE001
+        return {}
+    for tid, t in tenants.items():
+        if not (isinstance(t.get("shortlinks"), dict) and t["shortlinks"].get("instance")):
+            continue
+        try:
+            st = shortlinks_store_read(tid)
+            if (st.get("pulled_through") or "") >= yesterday:
+                continue
+            tried = report._epoch(st.get("tried_at")) if st.get("tried_at") else 0
+            if tried and now - tried < SHORTLINKS_RETRY:
+                continue
+            days, _msg = shortlinks_pull(tid, now)
+            out[tid] = days
+            if days:
+                shortlinks_view_write(only=tid)
+        except Exception as exc:                        # noqa: BLE001
+            print(f"shortlinks pull {tid[:8]}: {type(exc).__name__}: {exc}", file=sys.stderr)
+    return out
+
+
+def shortlinks_week_part(scope, week_days):
+    """The weekly report's section *Kampagnen* for one scope, or None (no
+    service and nothing kept, or nothing pulled for that week). The report
+    is written in the morning; the pull of yesterday has normally run by
+    then -- it is asked for once more here, so a Sunday is not missing."""
+    t = load_tenants().get(scope) or {}
+    named = bool((t.get("shortlinks") or {}).get("instance"))
+    if not named and not os.path.isfile(shortlinks_store_path(scope)):
+        return None
+    try:
+        if named and (shortlinks_store_read(scope).get("pulled_through") or "") < week_days[-1]:
+            shortlinks_pull(scope)
+        st = shortlinks_store_read(scope)
+        prev = [shortlinks_stats.day_add(d, -7) for d in week_days]
+        return shortlinks_stats.week_part(st, week_days, prev)
+    except Exception as exc:                            # noqa: BLE001  (a report never fails on it)
+        print(f"shortlinks week: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return None
 
 
 def _shortlinks_target(raw):

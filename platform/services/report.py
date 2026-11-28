@@ -200,7 +200,8 @@ def _iso(t):
     return _dt.date(t.tm_year, t.tm_mon, t.tm_mday).isocalendar()
 
 
-def build(lines, week_days, title, scope_is_node=True, history=None, tenant_names=None):
+def build(lines, week_days, title, scope_is_node=True, history=None, tenant_names=None,
+          links=None):
     """The Markdown of one report. `lines` the ledger lines of the week
     (any subset of `week_days`), `history` all ledger lines for the growth
     section. Summary first, details below; an empty section says so."""
@@ -304,6 +305,11 @@ def build(lines, week_days, title, scope_is_node=True, history=None, tenant_name
         summary.append(f"{foreign['locks']} Sperre" + ("" if foreign["locks"] == 1 else "n")
                        + " nach Anmeldeversuchen auf unbekannte Namen von " + _foreign_clients(foreign)
                        + f" (häufigster Name: {_foreign_name(_top_names(foreign, 1)[0][0])})")
+    if links and links.get("calls"):
+        # RFC-0144 stage 2: the short links' week in one line
+        summary.append(f"Kurzlinks: {links['calls']} Aufruf" + ("" if links["calls"] == 1 else "e")
+                       + (f" (Vorwoche {links['prev_calls']})" if links.get("prev_calls") is not None else "")
+                       + (f"; ruhig geworden: {', '.join(links['quiet'])}" if links.get("quiet") else ""))
     if (not events and not sent and not brake and not guarded and not exposed
             and not foreign["locks"] and not freed):
         summary.append("Keine besonderen Ereignisse")
@@ -399,6 +405,9 @@ def build(lines, week_days, title, scope_is_node=True, history=None, tenant_name
         out += ["", "Was zu tun ist, steht im Reiter Seitenstatistik der Instanz. "
                     "Recht: Hinweise, keine Rechtsberatung.", ""]
 
+    if links:
+        out += links_section(links)
+
     # --- measurements
     if scope_is_node:
         out += ["## Messwerte", ""]
@@ -440,6 +449,48 @@ def build(lines, week_days, title, scope_is_node=True, history=None, tenant_name
     out += ["--", "Diesen Bericht schreibt die OAAP-Plattform einmal pro Woche (RFC-0083). "
                   "Wer ihn bekommt, steht im Portal unter Nachrichten → Verteiler."]
     return "\n".join(out) + "\n"
+
+
+CHANNEL_WORDS = {"web": "Webseite", "social": "Soziale Medien", "print": "Druck",
+                 "mail": "E-Mail/Newsletter", "chat": "Messenger", "other": "Sonstiges",
+                 "": "ohne Kanal"}
+
+
+def links_section(p):
+    """RFC-0144 stage 2: the section *Kampagnen* from shortlinks_stats.week_part."""
+    out = ["## Kampagnen", ""]
+    if p.get("days", 0) < p.get("of", 7):
+        out += [f"_Zahlen des Kurzlinkdienstes für {p['days']} von {p['of']} Tagen._", ""]
+    if not p.get("calls"):
+        out += ["Kein Kurzlink wurde diese Woche aufgerufen."]
+    else:
+        prev = p.get("prev_calls")
+        out += [f"{p['calls']} Aufrufe über {p['links']} Link" + ("" if p["links"] == 1 else "s")
+                + (f", Vorwoche {prev}" if prev is not None else "")
+                + f"; Besucher je Tag geschätzt, zusammen {p['visitors']}.", ""]
+    if p.get("top"):
+        out += ["| Kurzlink | Instanz | Kanal | Kampagne | Aufrufe | Besucher |",
+                "|---|---|---|---|---|---|"]
+        for x in p["top"]:
+            out.append(f"| {_cell(x['title'] or x['key'])} | {_cell(x['owner'] or '–')}"
+                       f" | {CHANNEL_WORDS.get(x['channel'], x['channel'])} | {_cell(x['campaign'] or '–')}"
+                       f" | {x['calls']} | {x['visitors']} |")
+        out.append("")
+    if p.get("campaigns"):
+        chs = [c for c in ("print", "social", "web", "mail", "chat", "other", "")
+               if any((k["by_channel"] or {}).get(c) for k in p["campaigns"])]
+        out += ["| Kampagne | Aufrufe | Vorwoche | " + " | ".join(CHANNEL_WORDS[c] for c in chs) + " |",
+                "|---|---|---|" + "---|" * len(chs)]
+        for k in p["campaigns"]:
+            pad = "\u00a0\u00a0" * (k["depth"] - 1)
+            out.append(f"| {pad}{_cell(k['title'])} | {k['calls']} | {k['prev']} | "
+                       + " | ".join(str((k["by_channel"] or {}).get(c, 0)) for c in chs) + " |")
+        out += ["", "Eine Kampagne zählt alle Ebenen unter ihr mit."]
+    if p.get("quiet"):
+        out += ["", "Ruhig geworden (Vorwoche mindestens 5 Aufrufe, diese Woche keiner): "
+                + ", ".join(_cell(q) for q in p["quiet"]) + "."]
+    out.append("")
+    return out
 
 
 OP_WORDS = {"open": "Lage begonnen", "close": "behoben", "remind": "Erinnerung",
