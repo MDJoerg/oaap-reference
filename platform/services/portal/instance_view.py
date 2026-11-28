@@ -201,6 +201,10 @@ TABS = (
     # I-81 (Jörg 27.11.): was über die Adressen der Instanz von außen kommt,
     # gezählt aus dem Zugriffsprotokoll -- ohne Cookie, ohne Skript.
     ("statistik", "Seitenstatistik"),
+    # RFC-0144 Stufe 1: die Kurzlinks der Instanz beim Kurzlinkdienst des
+    # Mandanten -- neben der Seitenstatistik, weil sie sagen, woher die
+    # Besucher kommen.
+    ("kurzlinks", "Kurzlinks"),
     # RFC-0044 Stufe 1: ein eigener Reiter, kein Unterpunkt von "Zugang"
     # (das ist die API-Schlüssel-Seite, RFC-0027) -- ein anderes Objekt,
     # eine andere Berechtigung, ein anderes Gewicht (öffnet einen Weg in

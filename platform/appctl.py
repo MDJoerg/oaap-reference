@@ -243,7 +243,7 @@ INSTANCE_ADMIN_ACTIONS = frozenset({
     "envelope", "link", "promote", "rebuild", "rehearsal-extend", "rehearse",
     "remove", "rename", "restart", "rollback", "throttle", "tile", "token",
     "visibility", "maintenance", "login-required", "standby", "ai-fetchers",
-    "site-watch", "site-check", "instance-people"})
+    "site-watch", "site-check", "instance-people", "shortlinks"})
 # How long one deploy request may take before it is called off. A build
 # that hangs used to block every later deployment for every instance,
 # with nothing anywhere saying so (RFC-0024). A recorded failure is
@@ -3985,6 +3985,7 @@ def state_index_minute():
     except Exception as e:                          # noqa: BLE001
         print(f"node identity: {type(e).__name__}: {e}", file=sys.stderr)
     recipe_requests_minute()
+    shortlinks_view_write()
     return state_view_write()
 
 
@@ -19515,6 +19516,7 @@ def tenant_shortlinks_apply(label, instance, who="root", role="root", ask=None):
         audit_tenant("tenant.shortlinks", tid, "off", who=who, role=role,
                      detail=f"was {old or '-'}")
         _shortlinks_resite()
+        shortlinks_view_write()
         return True, ("the tenant has no short-link service any more; apps' doors "
                       "answer 404 (links already made keep working at the provider)")
     reg = load_registry()["instances"]
@@ -19542,6 +19544,7 @@ def tenant_shortlinks_apply(label, instance, who="root", role="root", ask=None):
     audit_tenant("tenant.shortlinks", tid, key, who=who, role=role,
                  detail=f"{about.get('app')} {about.get('version')}, area {about.get('area')}")
     _shortlinks_resite()
+    shortlinks_view_write(only=tid)
     hosts = ", ".join(about.get("hosts") or []) or "-"
     return True, (f"'{instance}' is now the tenant's short-link service "
                   f"({about.get('app')} {about.get('version')}, area '{about.get('area')}', "
@@ -19584,6 +19587,220 @@ def _tenant_shortlinks_cli(args):
     if not ok:
         die(msg)
     print(msg)
+
+
+# RFC-0144 stage 1, the portal's half: an instance's tab *Kurzlinks* and the
+# tenant settings' card. The portal sits on no app network and never reaches
+# a provider; the node asks for it. Reads go into a view the portal reads
+# (shortlinks-view.json -- every minute and after every change), writes
+# through the spool: `shortlinks` (an instance action, judged like every
+# other one; a Verantwortliche may, D8) and `tenant-shortlinks` (the actor's
+# own tenant, `acting_tenant`).
+SHORTLINKS_VIEW = os.path.join(APPS_DIR, "shortlinks-view.json")
+SHORTLINKS_CHANNELS = ("web", "social", "print", "mail", "chat", "other")
+SHORTLINKS_OPS = ("create", "pause", "resume", "retarget", "refresh")
+# What the view keeps of a link -- no pin, no creator id, nothing the
+# provider keeps for itself
+SHORTLINKS_VIEW_FIELDS = ("id", "key", "url", "target_url", "title", "channel", "owner",
+                          "disabled", "created_by_name", "created_at", "updated_at")
+SHORTLINKS_TARGET_RE = re.compile(r"^https://[A-Za-z0-9.-]+(:\d{1,5})?([/?#]\S*)?$")
+SHORTLINKS_LINK_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+class ShortlinksRefused(Exception):
+    """A short-link operation the node will not carry out, in one sentence."""
+
+
+def shortlinks_http(key, prov, method, path, body=None, source="", timeout=8):
+    """One contract call at the provider `key`, as the platform -- from the
+    host straight to its container on its app network (as the self-check
+    does, RFC-0084), so every method works. `source`, the key of the asking
+    instance, makes the provider set and enforce the owner exactly as behind
+    that app's own door (§12). (status, json-or-None); (None, None) when the
+    provider cannot be reached."""
+    import http.client
+    ip = container_ip(prov.get("container") or "", app_network(key))
+    try:
+        ipaddress.ip_address(ip)
+    except ValueError:
+        return None, None
+    headers = {"X-OAAP-User": SHORTLINKS_PRINCIPAL, "X-OAAP-User-Id": SHORTLINKS_PRINCIPAL,
+               "X-OAAP-Roles": "user", "X-OAAP-Display-Name": "Plattform",
+               "Accept": "application/json"}
+    if source:
+        me = load_registry()["instances"].get(source) or {}
+        headers.update(zip(SOURCE_HEADERS, (source, me.get("app_id") or "-",
+                                            me.get("version") or "-",
+                                            instance_tenant_ref(me) or "-")))
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    try:
+        c = http.client.HTTPConnection(ip, int(prov.get("svc_port")), timeout=timeout)
+        c.request(method, "/api/v1/" + path.lstrip("/"), body=data, headers=headers)
+        r = c.getresponse()
+        raw = r.read(8 * 1024 * 1024)
+        c.close()
+    except (OSError, http.client.HTTPException, ValueError, TypeError):
+        return None, None
+    try:
+        return r.status, (json.loads(raw) if raw.strip() else None)
+    except ValueError:
+        return r.status, None
+
+
+def _shortlinks_said(code, body):
+    """The provider's refusal in one sentence."""
+    err = (body or {}).get("error") if isinstance(body, dict) else None
+    text = err.get("message") if isinstance(err, dict) else (err if isinstance(err, str) else "")
+    return (f"the short-link service answered {code or 'nothing'}"
+            + (f": {str(text)[:300]}" if text else ""))
+
+
+def _shortlinks_tenant_view(insts, tid, sl, tenants):
+    """One tenant's part of the view: the setting, whether it is usable, the
+    provider, and the links of the platform's area with their owner and
+    today's calls and visitors (counts only, §4)."""
+    rec = {"instance": str(sl.get("instance") or ""), "since": str(sl.get("since") or ""),
+           "by": str(sl.get("by") or ""), "usable": False, "read": _iso_now(),
+           "error": "", "links": []}
+    key = shortlinks_provider_key(insts, tid, tenants)
+    if not key:
+        rec["error"] = "unusable"
+        return rec
+    prov = insts[key]
+    rec.update({"usable": True, "provider_name": instance_name(key, prov),
+                "app": prov.get("app_id") or "", "version": prov.get("version") or ""})
+    code, about = shortlinks_http(key, prov, "GET", "about")
+    if code != 200 or not isinstance(about, dict):
+        rec["error"] = f"about: {code or 'no answer'}"
+        return rec
+    rec.update({"area": str(about.get("area") or ""),
+                "hosts": [str(h) for h in (about.get("hosts") or [])][:10]})
+    code, body = shortlinks_http(key, prov, "GET", "links")
+    if code != 200 or not isinstance(body, dict):
+        rec["error"] = f"links: {code or 'no answer'}"
+        return rec
+    today = _iso_now()[:10]
+    code, stats = shortlinks_http(key, prov, "GET", f"stats?day={today}")
+    per = {str(x.get("id")): x for x in ((stats or {}).get("links") or [])
+           if isinstance(x, dict)} if code == 200 and isinstance(stats, dict) else {}
+    for link in body.get("links") or []:
+        if not isinstance(link, dict):
+            continue
+        row = {k: link.get(k) for k in SHORTLINKS_VIEW_FIELDS}
+        row["disabled"] = bool(link.get("disabled"))
+        camp = link.get("campaign") if isinstance(link.get("campaign"), dict) else {}
+        row["campaign"] = camp.get("title") or camp.get("key") or ""
+        today_row = per.get(str(link.get("id"))) or {}
+        row["today_calls"] = int(today_row.get("calls") or 0)
+        row["today_visitors"] = int(today_row.get("visitors") or 0)
+        rec["links"].append(row)
+    rec["links"].sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+    rec["stats_day"] = today if per or code == 200 else ""
+    return rec
+
+
+def shortlinks_view_write(reg=None, only=""):
+    """shortlinks-view.json for the portal: per tenant that named a service,
+    its part (`_shortlinks_tenant_view`). `only`: read that tenant again and
+    keep the others as last read. A node where no tenant ever named one
+    writes nothing. Never raises -- the minute job and the worker call it."""
+    try:
+        reg = reg if reg is not None else load_registry()
+        insts = reg.get("instances") or {}
+        tenants = load_tenants()
+        named = {tid: t["shortlinks"] for tid, t in tenants.items()
+                 if isinstance(t.get("shortlinks"), dict) and t["shortlinks"].get("instance")}
+        if not named and not os.path.isfile(SHORTLINKS_VIEW):
+            return False
+        try:
+            with open(SHORTLINKS_VIEW, encoding="utf-8") as f:
+                old = (json.load(f) or {}).get("tenants") or {}
+        except (OSError, ValueError, AttributeError):
+            old = {}
+        out = {}
+        for tid, sl in named.items():
+            if only and tid != only and tid in old:
+                out[tid] = old[tid]
+            else:
+                out[tid] = _shortlinks_tenant_view(insts, tid, sl, tenants)
+        os.makedirs(APPS_DIR, exist_ok=True)
+        tmp = SHORTLINKS_VIEW + ".tmp"
+        # 0600: the targets and titles are the tenant's; the portal reads as root
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"schema": "0.1", "written": _iso_now(), "tenants": out}, f)
+        os.replace(tmp, SHORTLINKS_VIEW)
+        return True
+    except Exception as exc:  # noqa: BLE001 -- never fails the minute job or the worker
+        print(f"shortlinks view: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return False
+
+
+def _shortlinks_target(raw):
+    target = str(raw or "").strip()
+    if len(target) > 2000 or not SHORTLINKS_TARGET_RE.match(target):
+        raise ShortlinksRefused("the target must be an https:// address (RFC-0144 §2)")
+    return target
+
+
+def shortlinks_job(name, inst, req, who="portal", role="-"):
+    """The tab *Kurzlinks* (§2: people make links too): create, pause,
+    resume, retarget -- at the tenant's service, with THIS instance as the
+    source, so the provider sets and enforces the owner as behind the app's
+    own door (another instance's link: 404). `refresh` reads the tenant's
+    view again. No delete: a printed link is paused, not taken away.
+    Returns a sentence; raises ShortlinksRefused."""
+    op = str(req.get("op") or "")
+    if op not in SHORTLINKS_OPS:
+        raise ShortlinksRefused(f"unknown operation '{op}'")
+    tid = instance_tenant_ref(inst)
+    if op == "refresh":
+        shortlinks_view_write(only=tid)
+        return "the tenant's short links were read again"
+    if is_rehearsal(inst):
+        raise ShortlinksRefused("a rehearsal makes no short links -- they would be real "
+                                "links made from a copy")
+    insts = load_registry()["instances"]
+    key = shortlinks_provider_key(insts, tid)
+    if not key:
+        raise ShortlinksRefused("the tenant has no usable short-link service -- name one in "
+                                "the tenant settings (Kurzlinks) or with 'oaap tenant shortlinks'")
+    prov = insts[key]
+    if op == "create":
+        target = _shortlinks_target(req.get("target"))
+        channel = str(req.get("channel") or "").strip().lower()
+        if channel and channel not in SHORTLINKS_CHANNELS:
+            raise ShortlinksRefused("channel: " + ", ".join(SHORTLINKS_CHANNELS) + " or empty")
+        title = " ".join(str(req.get("title") or "").split())[:200]
+        code, body = shortlinks_http(key, prov, "POST", "links",
+                                     {"target_url": target, "channel": channel, "title": title},
+                                     source=name)
+        if code != 201:
+            raise ShortlinksRefused(_shortlinks_said(code, body))
+        link = (body or {}).get("link") or {}
+        msg = f"new short link {link.get('url') or '?'} -> {target}"
+    else:
+        lid = str(req.get("link") or "")
+        if not SHORTLINKS_LINK_RE.match(lid):
+            raise ShortlinksRefused("which link?")
+        patch = ({"target_url": _shortlinks_target(req.get("target"))} if op == "retarget"
+                 else {"disabled": op == "pause"})
+        code, body = shortlinks_http(key, prov, "PATCH", f"links/{lid}", patch, source=name)
+        if code == 404:
+            raise ShortlinksRefused("this instance has no such short link")
+        if code != 200:
+            raise ShortlinksRefused(_shortlinks_said(code, body))
+        link = (body or {}).get("link") or {}
+        msg = {"pause": f"{link.get('url') or lid} is paused (answers 404 until resumed)",
+               "resume": f"{link.get('url') or lid} answers again",
+               "retarget": f"{link.get('url') or lid} now leads to {patch.get('target_url')}"}[op]
+    audit_tenant("instance.shortlinks", tid, name, who=who, role=role,
+                 detail=f"{op} {link.get('url') or ''}"[:300])
+    shortlinks_view_write(only=tid)
+    return msg
 
 
 def events_url(port):
@@ -41206,6 +41423,18 @@ def cmd_process_deploys(_args):
                     ok = True
                 except (ValueError, OSError) as e:
                     msg = str(e)
+        elif action == "tenant-shortlinks":
+            # RFC-0144 §1: the card *Kurzlinks* in the tenant settings --
+            # its tenant_admin or the server_admin. Role and tenant from the
+            # ACTOR's record; the same function as `oaap tenant shortlinks`.
+            a = req.get("args") if isinstance(req.get("args"), dict) else {}
+            tid_s, role_s, err_s = acting_tenant(actor, str(a.get("tenant") or ""))
+            if not tid_s:
+                msg = err_s or "requires server_admin or tenant_admin"
+            else:
+                ok, msg = tenant_shortlinks_apply(
+                    tid_s, str(a.get("instance") or "").strip() or "off",
+                    who=actor or "portal", role=role_s)
         elif action == "artifact-export":
             # Authorising a DOWNLOAD -- the portal streams the file, but
             # only after this answer (spec oaap.apps.runtime 2.14).
@@ -42838,6 +43067,16 @@ def cmd_process_deploys(_args):
                 ok = True
             except PeopleRefused as e:
                 msg = str(e)
+        elif action == "shortlinks":
+            # RFC-0144 stage 1: the tab *Kurzlinks*. Administrators, and a
+            # binding (D8): a Verantwortliche writes, everybody bound reads
+            # again (`bindings.action`, judged above).
+            try:
+                msg = shortlinks_job(name, inst or {}, req, who=actor or "portal",
+                                     role=act_role or "-")
+                ok = True
+            except ShortlinksRefused as e:
+                msg = str(e)
         elif action == "rehearsal-extend":
             try:
                 new_date = rehearsal_extend(
@@ -42873,7 +43112,8 @@ def cmd_process_deploys(_args):
                "standby": "portal", "wake": "portal", "maintenance": "portal",
                "login-required": "portal", "ai-fetchers": "portal",
                "site-watch": "portal", "site-check": "portal",
-               "instance-people": "portal",
+               "instance-people": "portal", "shortlinks": "portal",
+               "tenant-shortlinks": "portal",
                "config": "portal", "token": "portal", "resources": "portal",
                "address": "portal", "throttle": "portal", "cohort": "api",
                "remove": "portal", "create": "portal",

@@ -27,12 +27,15 @@ ALIASES = {"beobachter": "observer", "betreuer": "caretaker",
 # every bound person may, an observer too (to switch one on).
 # Never by a binding: remove, install, rename, configuration, secrets,
 # routes, visibility, addresses, domains -- and binding others (D3).
-ACTIONS = {"observer": frozenset({"people:self"})}
+# RFC-0144 §2 / D8: every bound person sees the instance's short links
+# (`shortlinks:read`, reading them again); a Verantwortliche makes, pauses
+# and retargets them (`shortlinks`).
+ACTIONS = {"observer": frozenset({"people:self", "shortlinks:read"})}
 ACTIONS["caretaker"] = ACTIONS["observer"] | frozenset({
     "maintenance", "login-required", "restart", "wake", "ai-fetchers",
     "site-check:run"})
 ACTIONS["owner"] = ACTIONS["caretaker"] | frozenset({
-    "promote", "rollback", "site-check", "site-watch"})
+    "promote", "rollback", "site-check", "site-watch", "shortlinks"})
 
 # §5 / D4: the matters about an instance its bound people hear by mail --
 # Betreuer and Verantwortliche by default, Beobachter only if they switch
@@ -62,6 +65,8 @@ def action(name, req=None, actor=""):
     req = req or {}
     if name == "site-check" and req.get("op") == "run":
         return "site-check:run"
+    if name == "shortlinks" and req.get("op") == "refresh":
+        return "shortlinks:read"
     if (name == "instance-people" and req.get("op") == "notify" and actor
             and str(req.get("person") or "") == actor):
         return "people:self"

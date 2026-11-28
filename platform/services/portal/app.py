@@ -2487,7 +2487,8 @@ TENANT_BODY = """
   {% endif %}
   <p><a class="btn" href="/tenant/face">Das Gesicht aendern</a>
      <a class="btn" href="/tenant/egress">Abfluss: jeder Weg hinaus</a>
-     <a class="btn" href="/tenant/backup">Sicherung</a></p>
+     <a class="btn" href="/tenant/backup">Sicherung</a>
+     <a class="btn" href="/tenant/shortlinks">Kurzlinks</a></p>
 </div>
 {% if me.rights_url %}
 <div class="card">
@@ -2590,6 +2591,7 @@ TENANT_BODY = """
       <td>{% if not t.is_default %}<a class="rowaction"
           href="/tenant/face?tenant={{ t.label }}">Gesicht</a>{% endif %}
           <a class="rowaction" href="/tenant/egress?tenant={{ t.label }}">Abfluss</a>
+          <a class="rowaction" href="/tenant/shortlinks?tenant={{ t.label }}">Kurzlinks</a>
           {% if not t.is_default %}<a class="rowaction"
           href="/tenant/backup?tenant={{ t.label }}">Sicherung</a>
           <a class="rowaction" href="/tenant/domain?tenant={{ t.label }}">Domain</a>
@@ -3682,6 +3684,87 @@ einer.</p>
 """
 
 
+# RFC-0144 stage 1: the tab *Kurzlinks* -- the instance's links at the
+# tenant's short-link service, read from the node's view; the forms only
+# where `may` allows (a Verantwortliche writes, D8; every bound person reads
+# again). Each form goes through the spool, the node judges again.
+SHORTLINKS_PANEL = """
+{% set sl = i.sl if i.sl is defined else {'state': 'none'} %}
+<div class="card">
+  <h2>Kurzlinks</h2>
+  {% if sl.state == 'none' %}
+  <p class="muted">Der Mandant hat keinen Kurzlinkdienst. Den benennt die Mandantenverwaltung unter
+     <strong>Mandant → Kurzlinks</strong>; dafür braucht es eine Produktivinstanz, die Kurzlinks
+     anbietet (der Wegweiser ab 0.8.0).</p>
+  {% elif sl.state == 'rehearsal' %}
+  <p class="muted">Eine Generalprobe macht keine Kurzlinks — es wären echte Links aus einer Kopie,
+     die wieder verschwindet.</p>
+  {% else %}
+  <p class="muted">Die Kurzlinks dieser Instanz beim Kurzlinkdienst
+     <strong>{{ sl.provider or sl.instance }}</strong> des Mandanten{% if sl.read %}, gelesen
+     {{ sl.read }} UTC{% endif %}. Ein Link gehört der Instanz, für die er angelegt wurde — hier
+     oder von der App selbst. Gezählt wird nur, wie oft, von wie vielen, woher und mit welchem
+     Gerät; keine Adresse.</p>
+  {% if sl.problem %}<p class="err">{{ sl.problem }}</p>{% endif %}
+  {% if sl.links %}
+  <div style="overflow-x:auto">
+  <table>
+    <tr><th>Kurzlink</th><th>Ziel</th><th>Kanal</th><th>Heute</th><th></th></tr>
+    {% for l in sl.links %}
+    <tr>
+      <td><a href="{{ l.url }}" rel="noopener">{{ l.url }}</a>{% if l.disabled %}
+          <span class="badge off">pausiert</span>{% endif %}
+          {% if l.title %}<br><span class="muted">{{ l.title }}</span>{% endif %}
+          {% if l.campaign %}<br><span class="muted">Kampagne {{ l.campaign }}</span>{% endif %}</td>
+      <td style="word-break:break-all">{{ l.target_url }}</td>
+      <td>{{ l.channel_label }}</td>
+      <td>{{ l.today_calls }}&nbsp;Aufrufe<br><span class="muted">{{ l.today_visitors }}&nbsp;Besucher</span></td>
+      <td><a class="rowaction" href="/instances/{{ i.key }}/shortlinks/qr.svg?link={{ l.id }}"
+             download="kurzlink-{{ l.key }}.svg">QR-Code</a>
+        {% if 'shortlinks' in may %}
+        <form method="post" action="/instances/{{ i.key }}/shortlinks" style="display:inline">
+          <input type="hidden" name="tab" value="kurzlinks"><input type="hidden" name="link" value="{{ l.id }}">
+          <input type="hidden" name="op" value="{{ 'resume' if l.disabled else 'pause' }}">
+          <button class="rowaction">{{ 'Fortsetzen' if l.disabled else 'Pausieren' }}</button>
+        </form>
+        <details><summary class="rowaction">Neues Ziel</summary>
+        <form method="post" action="/instances/{{ i.key }}/shortlinks">
+          <input type="hidden" name="tab" value="kurzlinks"><input type="hidden" name="link" value="{{ l.id }}">
+          <input type="hidden" name="op" value="retarget">
+          <input type="url" name="target" value="{{ l.target_url }}" required maxlength="2000" pattern="https://.+">
+          <button>Ziel ändern</button>
+        </form></details>
+        {% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  </div>
+  {% elif sl.usable %}<p class="muted">Diese Instanz hat noch keinen Kurzlink.</p>{% endif %}
+  {% if sl.usable and 'shortlinks' in may %}
+  <h3>Neuer Kurzlink</h3>
+  <form method="post" action="/instances/{{ i.key }}/shortlinks">
+    <input type="hidden" name="tab" value="kurzlinks"><input type="hidden" name="op" value="create">
+    <p><label>Ziel <input type="url" name="target" value="{{ i.address_url }}" required
+       maxlength="2000" pattern="https://.+" placeholder="https://…"></label></p>
+    <p><label>Titel <input name="title" maxlength="200" placeholder="z. B. Flyer Sommerfest"></label></p>
+    <p><label>Kanal <select name="channel">{% for k, t in sl.channels %}
+       <option value="{{ k }}">{{ t }}</option>{% endfor %}</select></label></p>
+    <button>Kurzlink anlegen</button>
+  </form>
+  <p class="muted">Ein gedruckter Link wird nicht gelöscht, nur pausiert: Er antwortet dann
+     „nicht gefunden“, bis er fortgesetzt wird. Ein neues Ziel ändert nichts am Kurzlink selbst.</p>
+  {% endif %}
+  {% if 'shortlinks:read' in may %}
+  <form method="post" action="/instances/{{ i.key }}/shortlinks" style="margin-top:.6rem">
+    <input type="hidden" name="tab" value="kurzlinks"><input type="hidden" name="op" value="refresh">
+    <button class="secondary">Neu lesen</button>
+  </form>
+  {% endif %}
+  {% endif %}
+</div>
+"""
+
+
 DIAG_FACTS = """
 <div class="card">
   <h2>Zustand</h2>
@@ -3899,6 +3982,10 @@ BOUND_BODY = """
 
 <section class="panel {{ 'active' if tab == 'statistik' }}">
 """ + SITE_PANEL + """
+</section>
+
+<section class="panel {{ 'active' if tab == 'kurzlinks' }}">
+""" + SHORTLINKS_PANEL + """
 </section>
 
 <section class="panel {{ 'active' if tab == 'diagnose' }}">
@@ -4976,6 +5063,10 @@ INSTANCE_EDIT_BODY = """
 
 <section class="panel {{ 'active' if tab == 'statistik' }}">
 """ + SITE_PANEL + """
+</section>
+
+<section class="panel {{ 'active' if tab == 'kurzlinks' }}">
+""" + SHORTLINKS_PANEL + """
 </section>
 
 <section class="panel {{ 'active' if tab == 'diagnose' }}">
@@ -11465,7 +11556,7 @@ def _instance_numbers(name, inst, i):
 # RFC-0143 §5: the tabs a bound person reaches -- without Zugang, Netz &
 # Adressen, Deployment, Konfiguration, Fernzugang, Verwaltung.
 BOUND_TABS = (("ueberblick", "Überblick"), ("statistik", "Seitenstatistik"),
-              ("diagnose", "Diagnose"))
+              ("kurzlinks", "Kurzlinks"), ("diagnose", "Diagnose"))
 BOUND_TAB_KEYS = tuple(k for k, _t in BOUND_TABS)
 
 
@@ -11510,6 +11601,7 @@ def _bound_page(name, inst, binding, via):
     i["promote"] = _bound_promote(name, inst) if "promote" in acts else None
     i["packages"] = _artifacts(name, inst) if "rollback" in acts else []
     _instance_numbers(name, inst, i)
+    i["sl"] = _shortlinks_tab(name, inst)
     tab = request.values.get("tab") or ""
     return page(BOUND_BODY, f"Instanz {i['name']}", "mine", i=i,
                 tabs=BOUND_TABS, tab=tab if tab in BOUND_TAB_KEYS else BOUND_TAB_KEYS[0],
@@ -11672,6 +11764,7 @@ def _instance_page(name, inst, fresh=None, typed=None, msg=None, error=None,
     i["cfg_changed"] = list(cfg_changed)
     i["cfg_unknown"] = list(cfg_unknown)
     tid = _instance_numbers(name, inst, i)
+    i["sl"] = _shortlinks_tab(name, inst)
     # RFC-0109 §7 (stage 3): "Einrichten…" -- the recipes that need this
     # app, for whoever may run them in this instance's tenant
     sc = _recipe_scope()
@@ -13694,6 +13787,247 @@ def instance_people_button(name):
         MAINTENANCE_WAIT_SECONDS, ok_text,
         "Die Zuständigen konnten nicht geändert werden.",
         "Die Änderung läuft noch — bitte gleich erneut prüfen.")
+
+
+# ---- RFC-0144 stage 1: short links in the portal ---------------------------
+#
+# The node writes the view (shortlinks-view.json: per tenant that named a
+# service, its links with owner and today's counts) every minute and after
+# every change; the portal only reads it. Changes go through the spool:
+# `shortlinks` for an instance, `tenant-shortlinks` for the setting.
+SHORTLINKS_VIEW_FILE = "/apps-registry/shortlinks-view.json"
+SHORTLINKS_WAIT = 30          # one call at the provider; naming one: about + gateway reload
+SHORTLINK_CHANNELS = (("", "—"), ("web", "Webseite"), ("social", "Soziale Medien"),
+                      ("print", "Druck"), ("mail", "E-Mail/Newsletter"),
+                      ("chat", "Messenger"), ("other", "Sonstiges"))
+_SHORTLINK_CHANNEL_TITLE = dict(SHORTLINK_CHANNELS)
+
+
+def _shortlinks_view():
+    try:
+        with open(SHORTLINKS_VIEW_FILE, encoding="utf-8") as f:
+            v = json.load(f)
+        return v if isinstance(v, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _shortlinks_problem(part):
+    err = str(part.get("error") or "")
+    if not err:
+        return ""
+    if err == "unusable":
+        return (f"Der benannte Dienst {part.get('instance') or '?'} ist nicht nutzbar: entfernt, "
+                "verschoben oder er bietet keine Kurzlinks mehr an. Die Mandantenverwaltung "
+                "benennt einen anderen.")
+    return f"Der Kurzlinkdienst hat beim letzten Lesen nicht geantwortet ({err})."
+
+
+def _shortlinks_rows(part, owner=None):
+    rows = []
+    for link in part.get("links") or []:
+        if not isinstance(link, dict) or (owner is not None and link.get("owner") != owner):
+            continue
+        rows.append(dict(link, channel_label=_SHORTLINK_CHANNEL_TITLE.get(
+            link.get("channel") or "", link.get("channel") or "—")))
+    return rows
+
+
+def _shortlinks_tab(name, inst):
+    """The tab's facts: the tenant's setting and, from the node's view, this
+    instance's links (owner = this instance's key, as the gateway names it)."""
+    tid = resolve_tenant(inst.get("tenant")) or ""
+    sl = (load_tenants().get(tid) or {}).get("shortlinks") or {}
+    if inst.get("rehearsal"):
+        return {"state": "rehearsal"}
+    if not sl.get("instance"):
+        return {"state": "none"}
+    part = (_shortlinks_view().get("tenants") or {}).get(tid) or {}
+    return {"state": "named", "instance": sl.get("instance"),
+            "provider": part.get("provider_name") or "",
+            "usable": bool(part.get("usable")) and not part.get("error"),
+            "read": str(part.get("read") or "")[:16].replace("T", " "),
+            "problem": _shortlinks_problem(part) if part else
+            "Der Knoten hat die Kurzlinks noch nicht gelesen — gleich noch einmal laden.",
+            "links": _shortlinks_rows(part, owner=name),
+            "channels": SHORTLINK_CHANNELS}
+
+
+@app.get("/instances/<name>/shortlinks/qr.svg")
+def instance_shortlink_qr(name):
+    """The QR code of one of the instance's links, as SVG for print -- made
+    here from the address in the view; only a link of THIS instance."""
+    denied = require_instance_may(name, "shortlinks:read")
+    if denied:
+        return denied
+    inst = load_instances().get(name) or {}
+    part = (_shortlinks_view().get("tenants") or {}).get(
+        resolve_tenant(inst.get("tenant")) or "") or {}
+    want = request.args.get("link") or ""
+    link = next((x for x in _shortlinks_rows(part, owner=name) if x.get("id") == want), None)
+    if not link or not str(link.get("url") or "").startswith(("https://", "http://")):
+        return "Diesen Kurzlink hat die Instanz nicht.", 404
+    resp = make_response(qr.svg(qr.encode(link["url"]), scale=8))
+    resp.headers["Content-Type"] = "image/svg+xml"
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.post("/instances/<name>/shortlinks")
+def instance_shortlinks_button(name):
+    """RFC-0144 §2: create, pause, resume, retarget -- and read again. The
+    node makes the call with this instance as the source; the provider sets
+    the owner."""
+    op = request.form.get("op") or ""
+    payload = {"action": "shortlinks", "op": op}
+    if op in ("pause", "resume", "retarget"):
+        payload["link"] = (request.form.get("link") or "").strip()[:64]
+    if op in ("create", "retarget"):
+        payload["target"] = (request.form.get("target") or "").strip()[:2000]
+    if op == "create":
+        payload["title"] = " ".join((request.form.get("title") or "").split())[:200]
+        payload["channel"] = (request.form.get("channel") or "").strip()[:10]
+    if op not in ("create", "pause", "resume", "retarget", "refresh"):
+        denied = require_instance_may(name, "shortlinks:read")
+        return denied or _inst_back(name, err="Unbekannte Aktion.")
+    ok_text = {"create": "Der Kurzlink ist angelegt — er steht oben in der Liste.",
+               "pause": "Der Kurzlink ist pausiert.",
+               "resume": "Der Kurzlink antwortet wieder.",
+               "retarget": "Der Kurzlink führt jetzt zum neuen Ziel.",
+               "refresh": "Die Kurzlinks sind neu gelesen."}[op]
+    return _mode_action(name, payload, SHORTLINKS_WAIT, ok_text,
+                        "Der Kurzlinkdienst hat abgelehnt.",
+                        "Der Knoten hat noch nicht geantwortet — bitte gleich neu laden.")
+
+
+TENANT_SHORTLINKS_BODY = """
+<div class="pagehead"><h1>Kurzlinks: {{ f.label }}</h1></div>
+{% if msg %}<div class="card"><p class="{{ 'ok' if msg_ok else 'err' }}" style="margin:0;white-space:pre-line">{{ msg }}</p></div>{% endif %}
+<div class="card">
+  <h2>Der Kurzlinkdienst des Mandanten</h2>
+  {% if f.sl %}
+  <p><span class="dot {{ 'ok' if f.usable else 'warn' }}"></span><strong>{{ f.sl_name }}</strong>
+     <span class="muted">seit {{ f.sl_since }}{% if f.sl_by %}, von {{ f.sl_by }}{% endif %}</span></p>
+  {% if f.problem %}<p class="err">{{ f.problem }}</p>{% endif %}
+  {% if f.hosts %}<p class="muted">Kurzlinks entstehen unter {% for h in f.hosts %}<code>{{ h }}</code>{% if not loop.last %}, {% endif %}{% endfor %}{% if f.area %}, Bereich <code>{{ f.area }}</code>{% endif %}.</p>{% endif %}
+  {% else %}
+  <p class="muted">Dieser Mandant hat keinen Kurzlinkdienst. Apps, die Kurzlinks anfordern, bekommen
+     an ihrer Tür „nicht gefunden“.</p>
+  {% endif %}
+  <form method="post" action="/tenant/shortlinks{{ q }}">
+    <p><label>Dienst <select name="instance">
+      <option value="off" {{ 'selected' if not f.sl }}>keiner</option>
+      {% for c in f.candidates %}<option value="{{ c.key }}" {{ 'selected' if c.key == f.sl }}>{{ c.name }} ({{ c.app }} {{ c.version }})</option>{% endfor %}
+    </select></label></p>
+    <button class="btn">Übernehmen und prüfen</button>
+  </form>
+  <p class="muted">Zur Wahl stehen die Produktivinstanzen dieses Mandanten, die Kurzlinks anbieten
+     (<code>provides: [shortlinks]</code>, der Wegweiser ab 0.8.0). Vor dem Übernehmen fragt der
+     Knoten den Dienst nach seinem Vertrag; antwortet er nicht, bleibt alles, wie es war. Jede
+     Änderung steht im Protokoll des Mandanten. Schon angelegte Links antworten weiter, auch wenn
+     der Dienst gewechselt wird — sie liegen beim alten Dienst.</p>
+  {% if not f.candidates %}<p class="muted">Im Moment bietet keine Produktivinstanz dieses
+     Mandanten Kurzlinks an.</p>{% endif %}
+</div>
+<div class="card">
+  <h2>Apps, die Kurzlinks anfordern</h2>
+  {% if f.askers %}<p>{% for a in f.askers %}<a href="/instances/{{ a.key }}?tab=kurzlinks">{{ a.name }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</p>
+  {% else %}<p class="muted">Keine App dieses Mandanten fordert Kurzlinks an
+     (<code>shortlinks: {create: true}</code> im Manifest).</p>{% endif %}
+  <p class="muted">Kurzlinks für jede Instanz legt man auf ihrer Seite an, im Reiter
+     <strong>Kurzlinks</strong>.</p>
+</div>
+{% if f.links %}
+<div class="card" style="overflow-x:auto">
+  <h2>Alle Kurzlinks über die Plattform</h2>
+  <p class="muted">Gelesen {{ f.read }} UTC. Links, die im Dienst selbst in anderen Bereichen
+     angelegt wurden, stehen dort, nicht hier.</p>
+  <table>
+    <tr><th>Kurzlink</th><th>Ziel</th><th>Instanz</th><th>Kanal</th><th>Heute</th></tr>
+    {% for l in f.links %}<tr>
+      <td><a href="{{ l.url }}" rel="noopener">{{ l.url }}</a>{% if l.disabled %} <span class="badge off">pausiert</span>{% endif %}
+          {% if l.title %}<br><span class="muted">{{ l.title }}</span>{% endif %}</td>
+      <td style="word-break:break-all">{{ l.target_url }}</td>
+      <td>{% if l.owner_key %}<a href="/instances/{{ l.owner_key }}?tab=kurzlinks">{{ l.owner_name }}</a>{% else %}<span class="muted">ohne</span>{% endif %}</td>
+      <td>{{ l.channel_label }}</td>
+      <td>{{ l.today_calls }} / {{ l.today_visitors }}</td></tr>{% endfor %}
+  </table>
+  <p class="muted">Heute: Aufrufe / geschätzte Besucher.</p>
+</div>
+{% endif %}
+<p><a href="/tenant">Zurück zum Mandanten</a></p>
+"""
+
+
+def _tenant_shortlinks_facts(tid):
+    t = load_tenants().get(tid) or {}
+    sl = t.get("shortlinks") or {}
+    insts = load_instances()
+    part = (_shortlinks_view().get("tenants") or {}).get(tid) or {}
+    mine = {k: i for k, i in insts.items() if (resolve_tenant(i.get("tenant")) or "") == tid}
+    key = str(sl.get("instance") or "")
+    links = []
+    for link in _shortlinks_rows(part):
+        o = str(link.get("owner") or "")
+        links.append(dict(link, owner_key=o if o in mine else "",
+                          owner_name=local_name(o, mine[o]) if o in mine else ""))
+    return {"label": t.get("label", "?"), "sl": key,
+            "sl_name": local_name(key, insts[key]) if key in insts else key,
+            "sl_since": str(sl.get("since") or "")[:10], "sl_by": sl.get("by") or "",
+            "usable": bool(part.get("usable")) and not part.get("error"),
+            "problem": _shortlinks_problem(part) if (key and part) else "",
+            "hosts": part.get("hosts") or [], "area": part.get("area") or "",
+            "read": str(part.get("read") or "")[:16].replace("T", " "),
+            "candidates": [{"key": k, "name": local_name(k, i), "app": i.get("app_id", ""),
+                            "version": i.get("version", "")}
+                           for k, i in sorted(mine.items())
+                           if "shortlinks" in (i.get("provides") or [])
+                           and i.get("channel") == "production" and not i.get("rehearsal")],
+            "askers": [{"key": k, "name": local_name(k, i)} for k, i in sorted(mine.items())
+                       if i.get("shortlinks_create") and not i.get("rehearsal")],
+            "links": links}
+
+
+@app.get("/tenant/shortlinks")
+def tenant_shortlinks_page():
+    """RFC-0144 §1: the card *Kurzlinks* in the tenant settings -- the
+    tenant_admin for their own tenant, the server_admin for any. The host
+    judges every request again."""
+    denied = require_user_admin()
+    if denied:
+        return denied
+    tid, role = _tenant_backup_target()
+    if not tid:
+        return redirect("/tenant?err=1&msg=" + quote("Welcher Mandant? Den Kurzlinkdienst gibt es "
+                                                     "je Mandant (Mandanten → Kurzlinks)."), code=303)
+    f = _tenant_shortlinks_facts(tid)
+    q = f"?tenant={quote(f['label'])}" if role == "server_admin" else ""
+    return page(TENANT_SHORTLINKS_BODY, "Kurzlinks", "tenant", f=f, q=q,
+                msg=request.args.get("msg"), msg_ok=request.args.get("err") is None)
+
+
+@app.post("/tenant/shortlinks")
+def tenant_shortlinks_post():
+    denied = require_user_admin()
+    if denied:
+        return denied
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    tid, role = _tenant_backup_target()
+    if not tid:
+        return redirect("/tenant", code=303)
+    label = (load_tenants().get(tid) or {}).get("label", "")
+    back = "/tenant/shortlinks" + (f"?tenant={quote(label)}&" if role == "server_admin" else "?")
+    args = {"instance": (request.form.get("instance") or "off").strip()[:120]}
+    if role == "server_admin":
+        args["tenant"] = tid
+    res = _queue_with_id(_uuid.uuid4().hex, "", {"action": "tenant-shortlinks", "args": args},
+                         SHORTLINKS_WAIT)
+    if res is None:
+        return redirect(back + "err=1&msg=" + quote(
+            "Der Knoten hat noch nicht geantwortet — bitte gleich neu laden."), code=303)
+    return redirect(back + ("" if res.get("ok") else "err=1&") + "msg="
+                    + quote(str(res.get("message") or "")[:600]), code=303)
 
 
 MINE_BODY = """
