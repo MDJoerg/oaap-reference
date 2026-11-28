@@ -137,6 +137,8 @@ import disks  # noqa: E402
 import metrics  # noqa: E402
 import traffic  # noqa: E402
 import instance_metrics  # noqa: E402  (RFC-0108)
+# ... and the picture of the situation per scope (RFC-0142 §2).
+import situation  # noqa: E402
 import idle  # noqa: E402
 # Host care (oaap.core.updates 2.6): the operating system under the
 # platform -- kernel, automatic updates, the gateway's listeners. Pure
@@ -10147,6 +10149,123 @@ def instance_metrics_targets():
     return out
 
 
+# --- the situation picture (RFC-0142 §2, stage 1) ----------------------
+#
+# Every five minutes, from the minute job's `metrics sample`: the files the
+# node writes anyway, joined into one view per scope under apps/situation/
+# (0644, the portal reads them like space.json). The rules are
+# situation.py's; here only the reading.
+
+SITUATION_DIR = os.path.join(APPS_DIR, "situation")
+
+
+def _situation_cpu(tid, key):
+    """{cpu, mem, cpu_hour, cpu_week} of one instance from its tiers."""
+    d = instance_metrics.instance_dir(METRICS_DIR, tid, key)
+    last = instance_metrics.latest(METRICS_DIR, tid, key) or {}
+    now = time.time()
+
+    def mean(rows, since):
+        xs = [r.get("cpu") for r in rows if r.get("t", 0) >= since
+              and isinstance(r.get("cpu"), (int, float))]
+        return sum(xs) / len(xs) if xs else None
+    return {"cpu": last.get("cpu"), "mem": last.get("mem"),
+            "cpu_hour": mean(metrics._read(d, "5m"), now - 3600),
+            "cpu_week": mean(metrics._read(d, "30m"), now - 7 * 86400)}
+
+
+def situation_inputs(now=None):
+    """What situation.build needs, read from the node's own files."""
+    now = int(now or time.time())
+    tenants = {tid: (t or {}).get("label") or tid for tid, t in load_tenants().items()}
+    reg = (load_registry().get("instances") or {})
+    live = ((_read_json_file(STATE_VIEW) or {}).get("instances") or {})
+    instances, checks, stats, cpu = {}, {}, {}, {}
+    for key, inst in reg.items():
+        tid = resolve_tenant(inst.get("tenant"))
+        if not tid:
+            continue
+        instances[key] = {"tenant": tid, "channel": inst.get("channel"),
+                          "rehearsal": inst.get("rehearsal"),
+                          "maintenance": inst.get("maintenance"),
+                          "state": inst.get("state")}
+        idir = instance_metrics.instance_dir(METRICS_DIR, tid, key)
+        st = site_stats._load(os.path.join(idir, site_stats.FILE))
+        if st.get("days"):
+            stats[key] = st
+        runs = site_check.load(idir).get("runs") or []
+        if runs:
+            last = runs[-1]
+            fs = last.get("findings") or []
+            checks[key] = {"red": sum(1 for f in fs if f.get("level") == "red"),
+                           "yellow": sum(1 for f in fs if f.get("level") != "red"),
+                           "at": last.get("at") or "", "lights": last.get("lights") or {},
+                           "cert_days": (last.get("n") or {}).get("cert_days")}
+        try:
+            cpu[key] = _situation_cpu(tid, key)
+        except (OSError, ValueError, TypeError):
+            pass
+    plan = host_care.load_plan(APPS_DIR) or {}
+    since = now - situation.HAPPENED_DAYS * 86400
+    log = [e for e in read_tenant_log(limit=5000)
+           if (situation._epoch(e.get("when")) or 0) >= since]
+    return {"now": now, "tenants": tenants, "instances": instances, "live": live,
+            "matters": (_notify_state_rw() or {}).get("matters") or {},
+            "catalogue": notify.CATALOGUE, "pages": NOTIFY_PAGES,
+            "checks": checks, "stats": stats, "cpu": cpu, "plan": plan,
+            "plan_text": host_care.plan_text(plan, de=True) if plan else "",
+            "log": log, "words": report.EVENT_WORDS}
+
+
+def situation_write(now=None, force=False):
+    """One run every situation.EVERY seconds -> {scope: view} or None.
+
+    Skipped while the backup copies apps/ (backup_running_now): nothing
+    may change under tar. A scope that is gone (a tenant removed) loses
+    its file."""
+    now = int(now or time.time())
+    stamp = _read_json_file(os.path.join(SITUATION_DIR, "node.json")) or {}
+    last = situation._epoch(stamp.get("measured")) or 0
+    if not force and now - last < situation.EVERY - 30:
+        return None
+    if backup_running_now():
+        return None
+    views = situation.build(situation_inputs(now))
+    os.makedirs(SITUATION_DIR, exist_ok=True)
+    os.chmod(SITUATION_DIR, 0o755)
+    keep = set()
+    for scope, view in views.items():
+        name = situation.safe_scope(scope)
+        if not name:
+            continue
+        path = os.path.join(SITUATION_DIR, name + ".json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(view, f, ensure_ascii=False, indent=1)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+        keep.add(name + ".json")
+    for fn in os.listdir(SITUATION_DIR):
+        if fn.endswith(".json") and fn not in keep:
+            try:
+                os.remove(os.path.join(SITUATION_DIR, fn))
+            except OSError:
+                pass
+    return views
+
+
+def situation_print(views):
+    n = views.get("node") or {}
+    print(f"Lage {n.get('measured')}: {len(views) - 1} Mandant(en), "
+          f"{len(n.get('instances') or {})} Instanzen")
+    for part, title in (("unusual", "Auffällig"), ("deviations", "Anders als üblich"),
+                        ("coming", "Kommt"), ("happened", "Diese Woche")):
+        rows = n.get(part) or []
+        print(f"  {title}: {len(rows)}")
+        for e in rows[:8]:
+            print(f"    [{e['level']}] {e['text']}")
+
+
 def cmd_metrics(args):
     """`oaap metrics sample|show [--window 4h|24h|1w|1m]|queue|queue-purge
     [--yes]|sender set|show|test|remove` (RFC-0051, RFC-0052).
@@ -10189,6 +10308,10 @@ def cmd_metrics(args):
         except BaseException as exc:  # noqa: BLE001 -- die() too: the unit does not fail
             print(f"assets: run skipped ({type(exc).__name__}: {exc})", file=sys.stderr)
         try:
+            situation_write()         # RFC-0142 §2: every five minutes, the picture
+        except BaseException as exc:  # noqa: BLE001 -- the unit does not fail
+            print(f"situation: run skipped ({type(exc).__name__}: {exc})", file=sys.stderr)
+        try:
             import cli_reference
             metrics_sender.run(METRICS_DIR, METRICS_SENDER_DIR,
                                version=cli_reference.read_version(
@@ -10199,6 +10322,12 @@ def cmd_metrics(args):
         return
     if args.action == "sender":
         return _metrics_sender(args)
+    if args.action == "situation":    # RFC-0142: write the picture now, show it
+        views = situation_write(force=True)
+        if views is None:
+            die("the backup is copying apps/ just now -- try again after it")
+        situation_print(views)
+        return
     if args.action == "queue":
         st = metrics.queue_status(METRICS_DIR)
         print(f"Outbound queue: {st['pending']} waiting, {st['bytes']} bytes"
@@ -47057,7 +47186,7 @@ def build_parser():
     pmet = sub.add_parser("metrics", help="node history of CPU, memory and "
                                           "disk (RFC-0051)")
     pmet.add_argument("action", choices=["sample", "show", "queue",
-                                         "queue-purge", "sender"])
+                                         "queue-purge", "sender", "situation"])
     pmet.add_argument("sender_action", nargs="?", default=None,
                       choices=["set", "show", "test", "remove"],
                       help="for 'sender'")

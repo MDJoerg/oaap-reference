@@ -20397,3 +20397,95 @@ def gates_post(op):
                                                                      d.get("user") or name),
                     q=(f"?tenant={quote(label)}" if named else ""))
     return redirect(f"{back}{joiner}msg=" + quote(res.get("message") or "gespeichert"), code=303)
+
+
+# --- the phone (RFC-0142 §3, stage 1: the picture, reading only) --------
+#
+# A PWA under /m/ for the server_admin and a tenant_admin, signed in with
+# the normal login. The picture is the host's (apps/situation/<scope>.json,
+# every five minutes); which scope a person reads is situation.pick -- the
+# one rule every surface uses. The page, manifest, worker and icons are
+# mobile_view's.
+
+import mobile_view as mv  # noqa: E402
+import situation  # noqa: E402  (RFC-0142 §2: the picture's rules, shared with the host)
+
+SITUATION_DIR = "/apps-registry/situation"
+
+
+def _mobile_names():
+    """(name, short name) of the installed app -- a tenant's place names
+    its tenant (D8: a club's people install "their" app)."""
+    tid = host_tenant_scope(request.host)[0]
+    if tid:
+        t = tenant_name(tid) or tenant_label(tid) or "Lage"
+        return f"Lage · {t}", t[:14]
+    return "OAAP Lage", "Lage"
+
+
+def situation_view(scope):
+    """The host's view of one scope, or None."""
+    name = situation.safe_scope(scope)
+    if not name:
+        return None
+    return _read_json(os.path.join(SITUATION_DIR, name + ".json"))
+
+
+def _mobile_no_store(resp):
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.get("/m")
+def mobile_root():
+    return redirect("/m/", code=301)
+
+
+@app.get("/m/")
+def mobile_page():
+    name, short = _mobile_names()
+    resp = make_response(mv.page(name, short))
+    resp.headers["Content-Type"] = "text/html; charset=utf-8"
+    return _mobile_no_store(resp)
+
+
+@app.get("/m/manifest.webmanifest")
+def mobile_manifest():
+    name, short = _mobile_names()
+    resp = make_response(mv.dumps(mv.manifest(name, short)))
+    resp.headers["Content-Type"] = "application/manifest+json; charset=utf-8"
+    return _mobile_no_store(resp)
+
+
+@app.get("/m/sw.js")
+def mobile_worker():
+    resp = make_response(mv.SERVICE_WORKER)
+    resp.headers["Content-Type"] = "text/javascript; charset=utf-8"
+    return _mobile_no_store(resp)
+
+
+@app.get("/m/icon-<int:size>.png")
+def mobile_icon(size):
+    data = mv.icon(size)
+    if data is None:
+        return "", 404
+    resp = make_response(data)
+    resp.headers["Content-Type"] = "image/png"
+    resp.headers["Cache-Control"] = "private, max-age=86400"
+    return resp
+
+
+@app.get("/m/api/lage")
+def mobile_lage():
+    """The picture this caller may read, as JSON (§2: filtered by the reader)."""
+    role, mine = caller_scope()
+    place_tid = host_tenant_scope(request.host)[0]
+    scope, refusal = situation.pick(role, mine, place_tid, load_tenants())
+    if refusal:
+        resp = make_response(mv.dumps({"ok": False, "error": refusal}), 403)
+    else:
+        view = situation_view(scope)
+        note = "" if view else "Die Lage wird alle fünf Minuten berechnet — gleich noch einmal."
+        resp = make_response(mv.dumps(mv.api_answer(view, scope, caller_name(), role, note)))
+    resp.headers["Content-Type"] = "application/json; charset=utf-8"
+    return _mobile_no_store(resp)
