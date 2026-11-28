@@ -676,7 +676,7 @@ try:
     bb = src.index("</section>", a) + len("</section>")
     tpl = Environment(autoescape=True).from_string(src[a:bb])
     kw = dict(tab="statistik", device_titles=ss.DEVICE_TITLES, kind_titles=ss.KIND_TITLES,
-              site_keep_days=ss.DAYS)
+              site_keep_days=ss.DAYS, may=portal._EVERYTHING, tab_keys=portal.iv.TAB_KEYS)
     t = good_table()
     t[f"https://{HOST}/"] = (200, dict(GOOD_HDR, **{"x-robots-tag": "noindex"}),
                              b"<html><head><title>App</title></head></html>")

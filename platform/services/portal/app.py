@@ -3409,6 +3409,507 @@ SIGNIN_CARD = """
 """
 
 
+# RFC-0143 stage 3 of the page: the parts the administrators' instance page
+# and the bound people's page share. `may` holds the spool actions whose
+# forms are offered (the admin page: all of them), `tab_keys` the tabs a
+# link may point to.
+SITE_PANEL = """
+{# I-81 Idee 2+3 (Jörg 27.11.: "Bau die Seitenstatistik aus I-81") #}
+<style>.st-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:.6rem;margin:.4rem 0 .8rem}
+  .st-tile{border:1px solid var(--oaap-border, #ddd);border-radius:8px;padding:.5rem .7rem}
+  .st-tile .v{font-size:1.4rem;font-weight:600;display:block}
+  .st-tile .k{font-size:.8rem;color:var(--oaap-muted)}
+  .st-bars{display:flex;align-items:flex-end;gap:2px;height:7rem;margin:.6rem 0 .2rem}
+  .st-bars span{flex:1;background:var(--oaap-accent, #3b6fd8);min-height:1px;border-radius:2px 2px 0 0;opacity:.85}
+  .st-bars span.zero{background:var(--oaap-border, #ddd)}
+  .st-bars.st-small{height:3rem;margin-top:.2rem}
+  .st-axis{display:flex;justify-content:space-between;font-size:.75rem;color:var(--oaap-muted)}
+  .st-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(18rem,1fr));gap:.8rem}
+  .st-grid td.n{text-align:right;white-space:nowrap}
+  .st-grid td.p{word-break:break-all}</style>
+<div class="card">
+  <h2>Seitenstatistik</h2>
+  <p style="margin:.2rem 0 .6rem">Zeitraum:
+    {% for d in (7, 30, 90) %}{% if i.site_days == d %}<strong>{{ d }} Tage</strong>{% else %}<a
+      href="/instances/{{ i.key }}?tab=statistik&amp;sd={{ d }}">{{ d }} Tage</a>{% endif %}{% if not loop.last %} · {% endif %}{% endfor %}
+    <span class="muted">(Tage nach UTC)</span></p>
+  {% set s = i.site %}
+  {% if not s %}
+  <p class="muted" style="margin:0">Noch nichts gezählt. Gezählt wird, was über die
+     Adressen dieser Instanz <strong>von außen</strong> kommt (eigener Name, Alias,
+     automatische Adresse) — nicht der LAN-Port. Die Zählung beginnt mit dieser
+     Version; frühere Tage gibt es nicht.</p>
+  {% else %}
+  <div class="st-tiles">
+    <div class="st-tile"><span class="v">{{ s.views }}</span><span class="k">Seitenaufrufe</span></div>
+    <div class="st-tile"><span class="v">{{ (s.views / i.site_days)|round(1) }}</span><span class="k">pro Tag im Mittel</span></div>
+    <div class="st-tile"><span class="v">{{ s.nf|sum(attribute=1) }}</span><span class="k">Seite nicht gefunden (404)</span></div>
+    <div class="st-tile"><span class="v">{{ s.bots|selectattr(1, "equalto", "search")|sum(attribute=2) }}</span><span class="k">Anfragen von Suchmaschinen</span></div>
+    <div class="st-tile"><span class="v">{{ s.bots|selectattr(1, "equalto", "ai")|sum(attribute=2) }}</span><span class="k">Anfragen von KI-Abrufern</span></div>
+  </div>
+  {# 0.1.399: Besuche (Tagessalz, 30 Min Pause) #}
+  {% set vz = s.visits %}
+  {% if vz and vz.n %}
+  {% set mean = (vz.dur / vz.multi)|int if vz.multi else 0 %}
+  <div class="st-tiles">
+    <div class="st-tile"><span class="v">{{ vz.n }}</span><span class="k">Besuche</span></div>
+    <div class="st-tile"><span class="v">{{ (vz.multi * 100 / vz.n)|round|int }} %</span><span class="k">mit mehr als einer Seite</span></div>
+    <div class="st-tile"><span class="v">{% if vz.multi %}{{ mean // 60 }} Min {{ mean % 60 }} s{% else %}—{% endif %}</span><span class="k">Dauer im Mittel (ab zwei Seiten)</span></div>
+    <div class="st-tile"><span class="v">{{ (vz.pages / vz.n)|round(1) }}</span><span class="k">Seiten je Besuch</span></div>
+  </div>
+  {% elif vz and vz.from %}
+  <p class="muted" style="margin:.4rem 0 0">Besuche werden seit {{ vz.from }} gezählt — ein Besuch
+     zählt, sobald 30 Minuten nichts mehr von ihm kam.</p>
+  {% endif %}
+  {% set peak = s.days|map(attribute=1)|max %}
+  <div class="st-bars" role="img" aria-label="Seitenaufrufe je Tag">
+    {% for day, v in s.days %}<span class="{{ 'zero' if not v }}" title="{{ day }}: {{ v }} Aufruf{{ 'e' if v != 1 }}"
+      style="height:{{ ((v / peak * 100) if peak else 0)|round(1) }}%"></span>{% endfor %}
+  </div>
+  <div class="st-axis"><span>{{ s.days[0][0] }}</span><span>{{ s.days[-1][0] }}</span></div>
+  {# I-81 Idee 5: zwei weitere Zeitreihen je Tag #}
+  {% for key, label, unit in (("search", "Anfragen von Suchmaschinen je Tag", "Anfrage"),
+                               ("nf", "Seite nicht gefunden (404) je Tag", "404")) %}
+  {% set row = s.series[key] %}{% set top = row|map(attribute=1)|max %}
+  <p class="muted" style="margin:.7rem 0 0">{{ label }}{% if top %} — höchstens {{ top }}{% endif %}</p>
+  <div class="st-bars st-small" role="img" aria-label="{{ label }}">
+    {% for day, v in row %}<span class="{{ 'zero' if not v }}" title="{{ day }}: {{ v }} {{ unit }}{{ 'n' if unit == 'Anfrage' and v != 1 }}"
+      style="height:{{ ((v / top * 100) if top else 0)|round(1) }}%"></span>{% endfor %}
+  </div>
+  {% endfor %}
+  {% endif %}
+</div>
+{% set ai = i.mode.ai %}
+<div class="card" id="ki-abrufer">
+  <h2>KI-Abrufer</h2>
+  {# gateway 0.2.27 (Jörg 27.11.: „Ok 2“ -- robots.txt-Schalter für KI-Bots) #}
+  <p style="margin:.2rem 0 .5rem">Jetzt: <strong>{{ ai.title }}</strong>{% if ai.level %}{% if ai.since %},
+     seit {{ ai.since }} UTC{% endif %}{% if ai.by %} (gesetzt von <strong>{{ ai.by }}</strong>){% endif %}.{% if ai.reason %}
+     Grund: {{ ai.reason }}{% endif %}{% else %} — die Plattform greift nicht ein; eine
+     eigene <code>robots.txt</code> der App geht unverändert hinaus.{% endif %}</p>
+  {% if ai.level %}<p class="muted" style="margin:0 0 .5rem">Die Plattform beantwortet
+     <code>/robots.txt</code> selbst und weist diese Kennungen mit 403 ab:
+     {{ ai.names|join(", ") }}. Suchmaschinen (Google, Bing, …) sind nie betroffen.</p>{% endif %}
+  {% if 'ai-fetchers' in may %}
+  <form method="post" action="/instances/{{ i.key }}/ai-fetchers">
+    <input type="hidden" name="tab" value="statistik">
+    {% for lv, title, text in ai.choices %}
+    <label style="display:block;margin:.2rem 0"><input type="radio" name="level" value="{{ lv }}"
+      {{ 'checked' if lv == ai.level }}> <strong>{{ title }}</strong> — <span class="muted">{{ text }}</span></label>
+    {% endfor %}
+    <label>Grund (steht im Mandantenlog)
+      <input type="text" name="reason" maxlength="300"></label>
+    <button class="secondary">Übernehmen</button>
+  </form>
+  {% endif %}
+  <p class="muted" style="margin:.5rem 0 0">Eine <code>robots.txt</code> ist eine Bitte;
+     die 403 gilt auch für Abrufer, die sie nicht lesen. Wer sich mit falscher Kennung
+     ausgibt, kommt durch — erkannt wird nur, was der Abrufer selbst angibt. Ob die
+     Sperre wirkt, zeigt die Tabelle „Suchmaschinen und KI“ in der Spalte „abgewiesen“.</p>
+</div>
+{% set sw = i.mode.watch %}
+<div class="card" id="hinweise">
+  <h2>Hinweise zur Webseite</h2>
+  {# I-81 Idee 5 (Jörg 27.11.: „Idee 5“) -- oaap.core.notifications 0.17 #}
+  <p style="margin:.2rem 0 .5rem">{% if sw.on %}<strong>An</strong>{% if sw.since %}, seit
+     {{ sw.since }} UTC{% endif %}{% if sw.by %} (gesetzt von <strong>{{ sw.by }}</strong>){% endif %}.
+     {% else %}<strong>Aus.</strong>{% endif %} Ist es an, schickt die Plattform über die
+     Verteiler des Mandanten (Nachrichten → Verteiler, Kategorie „Betrieb“) eine Mail, wenn</p>
+  <ul style="margin:0 0 .5rem">
+    <li><strong>Google lange nicht da war:</strong> Googlebot hat die Seite
+        {{ sw.google_days }} Tage nicht abgerufen — gezählt ab dem letzten Besuch, frühestens ab
+        dem Einschalten;</li>
+    <li><strong>die 404-Fehler steigen:</strong> Besucher (keine Automaten) riefen in den
+        letzten 7 Tagen mindestens 20-mal eine Seite auf, die es nicht gibt, und doppelt so oft
+        wie sonst je Woche (Vergleich mit bis zu vier Wochen davor; geurteilt wird erst nach
+        zwei Wochen Zählung).</li>
+  </ul>
+  <p class="muted" style="margin:0 0 .5rem">Je Lage eine Mail, wenn sie beginnt, und eine,
+     wenn sie vorbei ist — keine tägliche Erinnerung. Wer sie lieber nur im Wochenbericht
+     liest, stellt das am Verteiler ein.{% if not sw.production %} <strong>Diese Instanz ist
+     eine Test-Instanz</strong> — sie sendet <code>noindex</code>, Google bleibt zu Recht
+     weg; gemeldet wird erst, wenn sie produktiv ist.{% endif %}</p>
+  {% if 'site-watch' in may %}
+  <form method="post" action="/instances/{{ i.key }}/site-watch">
+    <input type="hidden" name="tab" value="statistik">
+    <input type="hidden" name="op" value="{{ 'off' if sw.on else 'on' }}">
+    <button class="secondary">{{ 'Hinweise ausschalten' if sw.on else 'Hinweise einschalten' }}</button>
+  </form>
+  {% endif %}
+</div>
+{% set scm = i.mode.check or {} %}{% set ck = i.check or {} %}
+<div class="card" id="seiten-check">
+  <h2>Seiten-Check</h2>
+  {# RFC-0141 Stufen 1–3 (Jörg 28.11.: „Ok i-83“, D1–D7 wie empfohlen) #}
+  <style>.sc-lights{display:flex;flex-wrap:wrap;gap:.5rem;margin:.4rem 0 .7rem}
+    .sc-light{display:flex;align-items:center;gap:.4rem;border:1px solid var(--oaap-border, #ddd);border-radius:999px;padding:.2rem .7rem;font-size:.9rem}
+    .sc-dot{width:.8rem;height:.8rem;border-radius:50%;display:inline-block}
+    .sc-red{background:#c62828}.sc-yellow{background:#f2b600}.sc-green{background:#2e7d32}.sc-grey{background:#9e9e9e}
+    .sc-rows{list-style:none;padding:0;margin:0}
+    .sc-rows>li{border-top:1px solid var(--oaap-border, #eee);padding:.45rem 0}
+    .sc-rows .sc-why,.sc-rows .sc-todo{display:block;font-size:.88rem}
+    .sc-rows .sc-why{color:var(--oaap-muted)}
+    .sc-tag{font-size:.75rem;border:1px solid var(--oaap-border, #ddd);border-radius:4px;padding:0 .3rem;margin-left:.3rem;white-space:nowrap}
+    .sc-rows details ul{margin:.3rem 0 0 .2rem;padding-left:1rem}
+    .sc-new{font-size:.75rem;background:#1565c0;color:#fff;border-radius:4px;padding:0 .3rem;margin-left:.3rem}
+    .sc-hist{display:block;margin:.5rem 0 .2rem}
+    .sc-hist .r{fill:#c62828}.sc-hist .y{fill:#f2b600}.sc-hist .g{fill:#9e9e9e}</style>
+  <p style="margin:.2rem 0 .5rem">{% if scm.on %}<strong>An</strong>{% if scm.since %}, seit
+     {{ scm.since }} UTC{% endif %}{% if scm.by %} (gesetzt von <strong>{{ scm.by }}</strong>){% endif %}.
+     Geprüft wird jeden <strong>{{ ck.weekday }}</strong>.{% else %}<strong>Aus.</strong>{% endif %}
+     Ist es an, liest dieser Knoten einmal pro Woche die öffentliche Startseite so, wie ein
+     Browser sie liest — die Seite, ihre eigenen Skripte, Styles und Bilder, <code>robots.txt</code>
+     und Sitemap, dazu bis zu zehn Unterseiten aus Sitemap und Links, ein paar Dutzend Anfragen
+     nacheinander. Er probiert nichts aus, ruft keine geheimen Pfade auf und speichert keinen
+     Text der Seite.</p>
+  {% if not sw.production %}<p class="muted" style="margin:0 0 .5rem"><strong>Diese Instanz
+     ist eine Test-Instanz</strong> — geprüft werden nur Produktivinstanzen.</p>{% endif %}
+  {% set last = ck.last %}
+  {% if last %}
+  <p class="muted" style="margin:0 0 .2rem">Zuletzt geprüft: {{ last.at }} UTC
+     ({{ 'Wochenlauf' if last.by == 'wochenlauf' else ('Knopf' if last.by == 'knopf' else last.by) }}),
+     <code>{{ last.host }}</code> — {{ last.n.requests }} Anfragen, {{ last.n.seconds }} s,
+     {{ last.n.kb }} KB.</p>
+  <div class="sc-lights">
+    {% for area, lv in (ck.lights or last.lights).items() %}{% if lv %}<span class="sc-light"><span class="sc-dot sc-{{ lv }}"
+      aria-hidden="true"></span>{{ area }}: <strong>{{ {'red': 'rot', 'yellow': 'gelb', 'green': 'grün', 'grey': 'grau'}[lv] }}</strong></span>{% else %}<span class="sc-light"><span class="sc-dot sc-grey"
+      aria-hidden="true"></span>{{ area }}: <span class="muted">beim nächsten Lauf</span></span>{% endif %}{% endfor %}
+  </div>
+  {% if ck.history and ck.history|length > 1 %}
+  <svg class="sc-hist" width="{{ ck.history|length * 14 }}" height="44" role="img"
+       aria-label="Verlauf der letzten {{ ck.history|length }} Läufe: rote und gelbe Punkte je Lauf">
+    {% for h in ck.history %}<g><title>{{ h.at }} UTC: {% if h.grey %}nicht erreichbar{% else %}{{ h.red }} rot, {{ h.yellow }} gelb{% endif %}</title>
+      {% if h.grey %}<rect class="g" x="{{ h.x }}" y="36" width="10" height="4"></rect>{% else %}
+      {% if h.hy %}<rect class="y" x="{{ h.x }}" y="{{ h.yy }}" width="10" height="{{ h.hy }}"></rect>{% endif %}
+      {% if h.hr %}<rect class="r" x="{{ h.x }}" y="{{ h.yr }}" width="10" height="{{ h.hr }}"></rect>{% endif %}
+      {% if not h.hr and not h.hy %}<rect class="g" x="{{ h.x }}" y="39" width="10" height="1"></rect>{% endif %}{% endif %}</g>{% endfor %}
+  </svg>
+  <p class="muted" style="margin:0 0 .4rem;font-size:.85rem">Verlauf der letzten {{ ck.history|length }} Läufe — je Lauf ein Balken, rot unten, gelb darüber.</p>
+  {% endif %}
+  {% if last.grey %}<p><strong>{{ last.grey }}</strong> Das ist kein Fehler der Seite: Der Weg
+     von diesem Knoten zum öffentlichen Namen und zurück ist versperrt (Rückschleife am Router).</p>
+  {% elif not ck.rows %}<p>Keine Punkte — in allen Bereichen ist alles grün.</p>
+  {% else %}
+  <p style="margin:.2rem 0 .3rem">{% if ck.red %}<strong>{{ ck.red }} roter Punkt{{ 'e' if ck.red != 1 }}</strong> — das schadet
+     jetzt. {% endif %}{{ ck.yellow }} gelbe{{ 'r' if ck.yellow == 1 }} Punkt{{ 'e' if ck.yellow != 1 }} — lohnt sich.
+     {% if ck.compared and ck.new %}<strong>{{ ck.new }} neu</strong> seit dem letzten Lauf. {% endif %}
+     <span class="muted">„Plattform“ heißt: ein Schalter hier im Portal; „Seite“: die Autorin oder der Autor der Seite.
+     Recht: Hinweise, keine Rechtsberatung.</span></p>
+  <ul class="sc-rows">
+    {% for row in ck.rows %}
+    {% if row.group %}
+    <li><details><summary><span class="sc-dot sc-yellow" aria-hidden="true"></span>
+      <strong>{{ row.title }}</strong> <span class="sc-tag">{{ row.area }}</span><span class="sc-tag">{{ {'plattform': 'Plattform', 'seite': 'Seite'}.get(row.fix, '—') }}</span>{% if ck.compared and row.new %}<span class="sc-new">{{ row.new }} neu</span>{% endif %}</summary>
+      <ul>{% for f in row.points %}<li>{% for t, c in f.found_parts %}{% if c %}<code>{{ t }}</code>{% else %}{{ t }}{% endif %}{% endfor %}{% if ck.compared and f.new %}<span class="sc-new">neu</span>{% endif %} <span class="muted">— {% for t, c in f.todo_parts %}{% if c %}<code>{{ t }}</code>{% else %}{{ t }}{% endif %}{% endfor %}</span></li>{% endfor %}</ul>
+    </details></li>
+    {% else %}{% set f = row.f %}
+    <li><span class="sc-dot sc-{{ f.level }}" aria-hidden="true"></span>
+      <strong>{% for t, c in f.found_parts %}{% if c %}<code>{{ t }}</code>{% else %}{{ t }}{% endif %}{% endfor %}</strong> <span class="sc-tag">{{ f.area }}</span><span class="sc-tag">{{ {'plattform': 'Plattform', 'seite': 'Seite'}.get(f.fix, '—') }}</span>{% if ck.compared and f.new %}<span class="sc-new">neu</span>{% endif %}
+      <span class="sc-why">{{ f.why }}</span>
+      <span class="sc-todo">Was tun: {% for t, c in f.todo_parts %}{% if c %}<code>{{ t }}</code>{% else %}{{ t }}{% endif %}{% endfor %}{% if f.link and f.link in tab_keys %} <a href="/instances/{{ i.key }}?tab={{ f.link }}">Zum Reiter</a>{% endif %}</span></li>
+    {% endif %}
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if ck.compared and ck.fixed %}<p style="margin:.5rem 0 .2rem"><strong>Seit dem letzten Lauf behoben:</strong></p>
+  <ul style="margin:0 0 .3rem">{% for f in ck.fixed %}<li>{% for t, c in f.found_parts %}{% if c %}<code>{{ t }}</code>{% else %}{{ t }}{% endif %}{% endfor %} <span class="muted">({{ f.area }})</span></li>{% endfor %}</ul>{% endif %}
+  {% if last.notes %}<p class="muted" style="margin:.4rem 0 0">{{ last.notes|join(" ") }}</p>{% endif %}
+  {% elif scm.on %}<p class="muted">Noch kein Ergebnis — der erste Lauf dauert etwa eine Minute.</p>
+  {% endif %}
+  <div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.6rem">
+  {% if scm.on and 'site-check:run' in may %}
+  <form method="post" action="/instances/{{ i.key }}/site-check">
+    <input type="hidden" name="tab" value="statistik"><input type="hidden" name="op" value="run">
+    <button {{ 'disabled' if ck.button_wait }}>Jetzt prüfen</button>
+  </form>
+  {% endif %}
+  {% if (scm.on or sw.production) and 'site-check' in may %}
+  <form method="post" action="/instances/{{ i.key }}/site-check">
+    <input type="hidden" name="tab" value="statistik">
+    <input type="hidden" name="op" value="{{ 'off' if scm.on else 'on' }}">
+    <button class="secondary">{{ 'Seiten-Check ausschalten' if scm.on else 'Seiten-Check einschalten' }}</button>
+  </form>
+  {% endif %}
+  </div>
+  {% if scm.on and ck.button_wait %}<p class="muted" style="margin:.3rem 0 0">„Jetzt prüfen“ geht
+     wieder in {{ ck.button_wait }} Minute{{ 'n' if ck.button_wait != 1 }} — höchstens einmal pro Stunde.</p>{% endif %}
+  <p class="muted" style="margin:.5rem 0 0">Eine Mail gibt es nur, wenn auch die „Hinweise zur
+     Webseite“ an sind, und nur bei einem neuen roten Punkt — eine, wenn er auftaucht, eine, wenn
+     ein Lauf ohne Rot ihn beendet. Gelbe Punkte stehen hier und im Wochenbericht. In der
+     Seitenstatistik zählt der Check als Automat „Seiten-Check (OAAP)“, nie als Besuch.</p>
+</div>
+{% if s %}
+<div class="st-grid">
+  <div class="card"><h2>Seiten</h2>
+    {% if s.pages %}<table>{% for p, n in s.pages[:15] %}<tr><td class="p"><code>{{ p }}</code></td><td class="n">{{ n }}</td></tr>{% endfor %}</table>
+    {% if s.pages|length > 15 %}<p class="muted">… und {{ s.pages|length - 15 }} weitere</p>{% endif %}
+    {% else %}<p class="muted">Keine Seitenaufrufe im Zeitraum.</p>{% endif %}</div>
+  <div class="card"><h2>Herkunft</h2>
+    {% if s.ref %}<table>{% for h, n in s.ref[:15] %}<tr><td class="p">{{ h }}</td><td class="n">{{ n }}</td></tr>{% endfor %}</table>
+    {% else %}<p class="muted">Kein Aufruf kam mit einem fremden Verweis — direkt
+      eingegeben, aus einem Lesezeichen oder ohne Referer.</p>{% endif %}</div>
+  <div class="card"><h2>Geräte</h2>
+    {% if s.dev %}<table>{% for d, n in s.dev %}<tr><td>{{ device_titles.get(d, d) }}</td>
+      <td class="n">{{ n }} <span class="muted">({{ (n * 100 / s.views)|round|int if s.views else 0 }} %)</span></td></tr>{% endfor %}</table>
+    {% else %}<p class="muted">—</p>{% endif %}</div>
+  <div class="card"><h2>Suchmaschinen und KI</h2>
+    {% if s.bots %}<table><tr><th>Wer</th><th>Art</th><th class="n">Anfragen</th><th class="n">abgewiesen</th><th class="n">nicht echt</th><th>zuletzt</th></tr>
+    {% for name, kind, n, last in s.bots %}<tr><td>{{ name }}</td><td class="muted">{{ kind_titles.get(kind, kind) }}</td>
+      <td class="n">{{ n }}</td><td class="n">{{ s.denied.get(name, 0) or "—" }}</td><td class="n">{{ (s.fake or {}).get(name, 0) or "—" }}</td><td class="muted">{{ last or "—" }}</td></tr>{% endfor %}</table>
+    {% else %}<p class="muted">Noch keine Suchmaschine und kein KI-Abrufer.</p>{% endif %}
+    <p class="muted" style="margin:.5rem 0 0">Erkannt an der Kennung (User-Agent), die
+      jeder Abrufer selbst angibt. Google, Bing, Apple, Yandex und Baidu werden zusätzlich
+      per Rückwärts-DNS geprüft: Wer sich nur als eine von ihnen ausgibt, steht unter
+      „angebliche Suchmaschine“ und in der Spalte „nicht echt“. KI-Abrufer sind ungeprüft.
+      „Zuletzt“ gilt über alle gespeicherten Tage.</p></div>
+  <div class="card"><h2>Nicht gefunden (404)</h2>
+    {% if s.nf %}<table>{% for p, n in s.nf[:15] %}<tr><td class="p"><code>{{ p }}</code></td><td class="n">{{ n }}</td></tr>{% endfor %}</table>
+    {% else %}<p class="muted">Keine 404 im Zeitraum.</p>{% endif %}</div>
+</div>
+{% endif %}
+<p class="muted">Gezählt wird aus dem Zugriffsprotokoll des Gateways, <strong>ohne
+Cookie und ohne Skript</strong> — beim Besucher wird nichts gespeichert. Ein Aufruf
+ist eine HTML-Seite, die mit Erfolg ausgeliefert wurde (keine Bilder, Skripte,
+Anmeldeseiten der Plattform). Abgelegt werden nur Zahlen je Tag: keine IP-Adresse,
+kein Benutzer, kein Suchteil der Adresse. Aufbewahrt werden {{ site_keep_days }} Tage.
+Ein <strong>Besuch</strong> sind die Aufrufe eines Browsers mit höchstens 30 Minuten
+Pause. Wiedererkannt wird er nur an einem Prüfwert aus Adresse und Browserkennung mit
+einem Zufallssalz, das jeden Tag neu ist und nur im Arbeitsspeicher des Servers liegt —
+niemand lässt sich über Tage verfolgen, und abgelegt wird nur die Zahl. Die Dauer reicht
+von der ersten bis zur letzten Seite; wie lange die letzte gelesen wurde, sieht kein
+Protokoll. Mehrere Menschen hinter einem Anschluss mit demselben Browser zählen als
+einer.</p>
+"""
+
+
+DIAG_FACTS = """
+<div class="card">
+  <h2>Zustand</h2>
+  {% if not i.diag.state_known %}
+  <p class="muted">Der Knoten hat dem Portal noch nicht mitgeteilt, wie es
+     den Containern dieser Instanz geht. Das sagt <em>nichts</em> darüber,
+     ob die App läuft — nur, dass diese Seite es nicht weiß. Die Angabe
+     wird jede Minute erneuert.</p>
+  {% else %}
+  <table class="mini">
+    <tr><th>Dienst</th><th>Zustand</th><th>Seit</th><th>Neustarts</th></tr>
+    {% for s in i.diag.state %}
+    <tr>
+      <td><code>{{ s.service or "(einziger)" }}</code></td>
+      <td>{{ s.label }}{% if s.state == 'exited' %} (Exit-Code {{ s.exit_code }}){% endif %}
+          {% if s.oom %} <span class="badge todo">Speichermangel</span>{% endif %}
+          {% if s.health %}<br><span class="muted">{{ s.health }}</span>{% endif %}</td>
+      <td>{{ s.since or "—" }}</td>
+      <td>{{ s.restarts }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  <p class="muted">Das sind Tatsachen über den Container, nicht Inhalte der
+     App — deshalb brauchen sie keine Freischaltung. Stand:
+     {{ i.diag.state_written or "unbekannt" }} UTC.</p>
+  {% endif %}
+</div>
+
+<div class="card" id="neustarts">
+  <h2>Neustarts</h2>
+  {% if i.restarts %}
+  <table class="mini">
+    <tr><th>Zeit (UTC)</th><th>Ursache</th><th>Dienst</th><th>Wer</th><th>Hinweis</th></tr>
+    {% for r in i.restarts %}
+    <tr>
+      <td style="white-space:nowrap">{{ r.when }}</td>
+      <td>{% if r.outside %}<span class="badge todo">{{ r.label }}</span>{% else %}{{ r.label }}{% endif %}</td>
+      <td>{% if r.service %}<code>{{ r.service }}</code>{% else %}<span class="muted">alle</span>{% endif %}</td>
+      <td>{{ r.by or "—" }}</td>
+      <td>{{ r.detail }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  <p class="muted">Jeder Neustart durch die Plattform steht hier mit Grund und
+     Person. Starts von außen — ein Absturz, den Docker neu gestartet hat, ein
+     Neustart des Knotens, ein <code>docker restart</code> — findet der
+     Minutentakt und markiert sie. Die letzten {{ i.restarts|length }} Einträge.</p>
+  {% else %}
+  <p class="muted">Noch nichts aufgezeichnet. Der Knoten schreibt jeden Neustart
+     ab Version 0.1.374 auf; frühere kennt diese Seite nicht.</p>
+  {% endif %}
+</div>
+
+"""
+
+
+BOUND_BODY = """
+<a class="back" href="/meine-instanzen">← Meine Instanzen</a>
+<div class="objhead">
+  <div class="titleline">
+    <h1>{{ i.name }}</h1>
+    <span class="badge {{ 'test' if i.is_test else 'off' }}">{{ i.channel_label }}</span>
+    <span class="badge">{{ i.title }}</span>
+  </div>
+  <p class="sub">{{ i.app_name }} {{ i.version }}{% if i.via_name %} · zuständig über die
+     Produktivinstanz <strong>{{ i.via_name }}</strong>{% endif %}</p>
+  <div class="facts">
+    <div><span class="k">Adresse</span><span class="v">
+      {% if i.address_url %}<a href="{{ i.address_url }}" target="_blank" rel="noopener">{{ i.address_host }} <span aria-hidden="true">&#8599;</span></a>
+      {% else %}— <span class="muted">(kein externer Name)</span>{% endif %}</span></div>
+    {% if i.diag %}<div><span class="k">Zustand</span><span class="v">
+      {% if not i.diag.state_known %}<span class="muted">unbekannt</span>
+      {% else %}{% for s in i.diag.state %}{{ "" if loop.first else " · " }}{{
+        s.label }}{% if s.service %} ({{ s.service }}){% endif %}{% endfor %}
+      {% endif %}</span></div>{% endif %}
+    <div><span class="k">Zuletzt gestartet</span><span class="v">
+      {% if i.last_start %}<a href="?tab=diagnose#neustarts">{{ i.last_start }}</a>
+      {% else %}<span class="muted">noch nichts aufgezeichnet</span>{% endif %}</span></div>
+    <div><span class="k">Wartung</span><span class="v">{{ "an" if i.mode.maintenance else "aus" }}</span></div>
+  </div>
+</div>
+{% if error %}<p class="err">{{ error }}</p>{% endif %}
+{% if msg %}<p class="ok">{{ msg }}</p>{% endif %}
+{% if i.diag and i.diag.warning %}
+<div class="card warn">
+  <h2>Der Zustand dieser Instanz</h2>
+  <p>{{ i.diag.warning }}</p>
+  <p><a class="btn" href="/instances/{{ i.key }}?tab=diagnose">Zur Diagnose</a></p>
+</div>
+{% endif %}
+<nav class="tabs">
+  {% for key, label in tabs %}
+  <a href="/instances/{{ i.key }}?tab={{ key }}" class="{{ 'active' if key == tab }}">{{ label }}</a>
+  {% endfor %}
+</nav>
+
+<section class="panel {{ 'active' if tab == 'ueberblick' }}">
+<div class="card">
+  <h2>Was du hier tun kannst</h2>
+  <p class="muted">Du bist für diese Instanz <strong>{{ i.title }}</strong>.
+  {% if i.role == 'observer' %}Als Beobachter siehst du Zustand, Seitenstatistik und Diagnose,
+     schalten kannst du hier nichts.{% else %}Konfiguration, Adressen, Zugriff und das Entfernen
+     bleiben bei der Mandantenverwaltung; sie hat dich gebunden und ändert deine Rolle.{% endif %}</p>
+  {% if 'wake' in may and i.mode.state %}
+  <hr>
+  <p><span class="badge todo">Standby</span> Die Instanz schläft{% if i.mode.since %}
+     seit {{ i.mode.since }} UTC{% endif %}.</p>
+  <form method="post" action="/instances/{{ i.key }}/wake">
+    <input type="hidden" name="tab" value="ueberblick">
+    <button {{ 'disabled' if i.mode.state == 'waking' }}>{{ 'Wird geweckt …' if i.mode.state == 'waking' else 'Jetzt aufwecken' }}</button>
+  </form>
+  {% endif %}
+  {% if 'maintenance' in may %}
+  <hr>
+  {% if i.mode.maintenance %}
+  <p><span class="badge todo">Wartung</span> Nur Verwalter kommen hinein{% if i.mode.m_since %},
+     seit {{ i.mode.m_since }} UTC{% endif %}{% if i.mode.m_by %} (gesetzt von
+     <strong>{{ i.mode.m_by }}</strong>){% endif %}. Alle anderen sehen:
+     „{{ i.mode.m_message or 'Wir sind in Kürze wieder da.' }}“</p>
+  <form method="post" action="/instances/{{ i.key }}/maintenance">
+    <input type="hidden" name="tab" value="ueberblick">
+    <input type="hidden" name="op" value="off">
+    <button>Wartungsmodus beenden</button>
+  </form>
+  {% else %}
+  <p>Im <strong>Wartungsmodus</strong> läuft die Instanz weiter, aber nur
+     Verwalter kommen hinein. Alle anderen sehen den Text unten.</p>
+  <form method="post" action="/instances/{{ i.key }}/maintenance">
+    <input type="hidden" name="tab" value="ueberblick">
+    <input type="hidden" name="op" value="on">
+    <label>Text für Besucher
+      <input type="text" name="message" maxlength="500" placeholder="Wir sind in Kürze wieder da."></label>
+    <button class="secondary">Wartungsmodus einschalten</button>
+  </form>
+  {% endif %}
+  {% endif %}
+  {% if 'login-required' in may and not i.mode.rehearsal %}
+  <hr>
+  {% if i.mode.strict %}
+  <p><span class="badge todo">Nur mit Anmeldung</span> Jede Route verlangt
+     eine Anmeldung, auch die öffentlichen des Pakets{% if i.mode.s_since %},
+     seit {{ i.mode.s_since }} UTC{% endif %}.{% if i.mode.s_reason %}
+     Grund: {{ i.mode.s_reason }}{% endif %}</p>
+  <form method="post" action="/instances/{{ i.key }}/login-required">
+    <input type="hidden" name="tab" value="ueberblick">
+    <input type="hidden" name="op" value="off">
+    <button>Wieder wie im Paket</button>
+  </form>
+  {% elif i.mode.public_routes %}
+  <p><strong>Anmeldung auf allen Routen:</strong> Danach ohne Anmeldung nicht mehr erreichbar:
+     {% for p in i.mode.public_routes %}<code>{{ p }}</code>{{ ', ' if not loop.last }}{% endfor %}.</p>
+  <form method="post" action="/instances/{{ i.key }}/login-required">
+    <input type="hidden" name="tab" value="ueberblick">
+    <input type="hidden" name="op" value="on">
+    <label>Grund (steht im Mandantenlog)
+      <input type="text" name="reason" maxlength="300"></label>
+    <button class="secondary">Anmeldung auf allen Routen einschalten</button>
+  </form>
+  {% endif %}
+  {% endif %}
+  {% if 'restart' in may %}
+  <hr>
+  <p><strong>Neu starten:</strong> Die App ist einige Sekunden nicht erreichbar; Daten,
+     Adresse, Version und Konfiguration bleiben.</p>
+  <form method="post" action="/instances/{{ i.key }}/restart">
+    <input type="hidden" name="tab" value="ueberblick">
+    <button class="secondary" {{ 'disabled' if i.diag and i.diag.deploy_running }}>Jetzt neu starten</button>
+  </form>
+  {% endif %}
+</div>
+{% if ('promote' in may and i.promote) or ('rollback' in may and i.packages) %}
+<div class="card" id="version">
+  <h2>Version</h2>
+  {% if 'promote' in may and i.promote %}{% set p = i.promote %}
+  <p><strong>Getestete Version übernehmen:</strong> Die Test-Instanz
+     <strong>{{ p.from_name }}</strong> läuft Version <strong>{{ p.from_version }}</strong>{% if
+     p.commit %} (Commit <code>{{ p.commit }}</code>){% endif %}, die Produktivinstanz
+     <strong>{{ p.to_name }}</strong> Version <strong>{{ p.to_version }}</strong>.
+     „Übernehmen“ installiert in {{ p.to_name }} <strong>genau das, was in der
+     Test-Instanz läuft</strong> — dieselben Bytes, nichts Neueres.</p>
+  {% if p.same %}<p class="muted">Beide laufen dieselbe Version; Übernehmen baut sie noch einmal.</p>{% endif %}
+  <form method="post" action="/instances/{{ p.from_key }}/promote">
+    <input type="hidden" name="tab" value="ueberblick">
+    <input type="hidden" name="target" value="{{ p.to_name }}">
+    <button class="secondary">Nach {{ p.to_name }} übernehmen</button>
+  </form>
+  <p class="muted">Darf die neue Version mehr als die laufende (andere Rechte,
+     Netze, Datenzugriffe), bricht die Übernahme ab und nennt jeden Grund.
+     Bestätigen kann das nur die Mandantenverwaltung.</p>
+  {% endif %}
+  {% if 'rollback' in may and i.packages %}
+  {% if 'promote' in may and i.promote %}<hr>{% endif %}
+  <p><strong>Zurück auf eine frühere Version:</strong> Diese Instanz läuft aus
+     einem Paket, das hier liegt. Jedes frühere Paket lässt sich wieder
+     ausrollen; Daten und Konfiguration bleiben.</p>
+  <table>
+    <tr><th>Paket</th><th>Empfangen</th><th></th></tr>
+    {% for a in i.packages %}
+    <tr>
+      <td><code>{{ a.file }}</code>{% if a.running %} <span class="badge">in Betrieb</span>{% endif %}</td>
+      <td>{{ a.received }}</td>
+      <td>{% if not a.running %}
+        <form method="post" action="/instances/{{ i.key }}/rollback" style="display:inline">
+          <input type="hidden" name="tab" value="ueberblick">
+          <input type="hidden" name="artifact" value="{{ a.file }}">
+          <button class="secondary">Hierauf zurück</button>
+        </form>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+</div>
+{% endif %}
+</section>
+
+<section class="panel {{ 'active' if tab == 'statistik' }}">
+""" + SITE_PANEL + """
+</section>
+
+<section class="panel {{ 'active' if tab == 'diagnose' }}">
+{% if i.history %}{{ i.mx_style }}{{ i.history }}{% endif %}
+{% if i.diag %}
+""" + DIAG_FACTS + """
+{% endif %}
+</section>
+"""
+
+
 INSTANCE_EDIT_BODY = """
 <a class="back" href="/instances?back=1">← Zurück zur Liste</a>
 <div class="objhead">
@@ -4474,324 +4975,13 @@ INSTANCE_EDIT_BODY = """
 </section>
 
 <section class="panel {{ 'active' if tab == 'statistik' }}">
-{# I-81 Idee 2+3 (Jörg 27.11.: "Bau die Seitenstatistik aus I-81") #}
-<style>.st-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:.6rem;margin:.4rem 0 .8rem}
-  .st-tile{border:1px solid var(--oaap-border, #ddd);border-radius:8px;padding:.5rem .7rem}
-  .st-tile .v{font-size:1.4rem;font-weight:600;display:block}
-  .st-tile .k{font-size:.8rem;color:var(--oaap-muted)}
-  .st-bars{display:flex;align-items:flex-end;gap:2px;height:7rem;margin:.6rem 0 .2rem}
-  .st-bars span{flex:1;background:var(--oaap-accent, #3b6fd8);min-height:1px;border-radius:2px 2px 0 0;opacity:.85}
-  .st-bars span.zero{background:var(--oaap-border, #ddd)}
-  .st-bars.st-small{height:3rem;margin-top:.2rem}
-  .st-axis{display:flex;justify-content:space-between;font-size:.75rem;color:var(--oaap-muted)}
-  .st-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(18rem,1fr));gap:.8rem}
-  .st-grid td.n{text-align:right;white-space:nowrap}
-  .st-grid td.p{word-break:break-all}</style>
-<div class="card">
-  <h2>Seitenstatistik</h2>
-  <p style="margin:.2rem 0 .6rem">Zeitraum:
-    {% for d in (7, 30, 90) %}{% if i.site_days == d %}<strong>{{ d }} Tage</strong>{% else %}<a
-      href="/instances/{{ i.key }}?tab=statistik&amp;sd={{ d }}">{{ d }} Tage</a>{% endif %}{% if not loop.last %} · {% endif %}{% endfor %}
-    <span class="muted">(Tage nach UTC)</span></p>
-  {% set s = i.site %}
-  {% if not s %}
-  <p class="muted" style="margin:0">Noch nichts gezählt. Gezählt wird, was über die
-     Adressen dieser Instanz <strong>von außen</strong> kommt (eigener Name, Alias,
-     automatische Adresse) — nicht der LAN-Port. Die Zählung beginnt mit dieser
-     Version; frühere Tage gibt es nicht.</p>
-  {% else %}
-  <div class="st-tiles">
-    <div class="st-tile"><span class="v">{{ s.views }}</span><span class="k">Seitenaufrufe</span></div>
-    <div class="st-tile"><span class="v">{{ (s.views / i.site_days)|round(1) }}</span><span class="k">pro Tag im Mittel</span></div>
-    <div class="st-tile"><span class="v">{{ s.nf|sum(attribute=1) }}</span><span class="k">Seite nicht gefunden (404)</span></div>
-    <div class="st-tile"><span class="v">{{ s.bots|selectattr(1, "equalto", "search")|sum(attribute=2) }}</span><span class="k">Anfragen von Suchmaschinen</span></div>
-    <div class="st-tile"><span class="v">{{ s.bots|selectattr(1, "equalto", "ai")|sum(attribute=2) }}</span><span class="k">Anfragen von KI-Abrufern</span></div>
-  </div>
-  {# 0.1.399: Besuche (Tagessalz, 30 Min Pause) #}
-  {% set vz = s.visits %}
-  {% if vz and vz.n %}
-  {% set mean = (vz.dur / vz.multi)|int if vz.multi else 0 %}
-  <div class="st-tiles">
-    <div class="st-tile"><span class="v">{{ vz.n }}</span><span class="k">Besuche</span></div>
-    <div class="st-tile"><span class="v">{{ (vz.multi * 100 / vz.n)|round|int }} %</span><span class="k">mit mehr als einer Seite</span></div>
-    <div class="st-tile"><span class="v">{% if vz.multi %}{{ mean // 60 }} Min {{ mean % 60 }} s{% else %}—{% endif %}</span><span class="k">Dauer im Mittel (ab zwei Seiten)</span></div>
-    <div class="st-tile"><span class="v">{{ (vz.pages / vz.n)|round(1) }}</span><span class="k">Seiten je Besuch</span></div>
-  </div>
-  {% elif vz and vz.from %}
-  <p class="muted" style="margin:.4rem 0 0">Besuche werden seit {{ vz.from }} gezählt — ein Besuch
-     zählt, sobald 30 Minuten nichts mehr von ihm kam.</p>
-  {% endif %}
-  {% set peak = s.days|map(attribute=1)|max %}
-  <div class="st-bars" role="img" aria-label="Seitenaufrufe je Tag">
-    {% for day, v in s.days %}<span class="{{ 'zero' if not v }}" title="{{ day }}: {{ v }} Aufruf{{ 'e' if v != 1 }}"
-      style="height:{{ ((v / peak * 100) if peak else 0)|round(1) }}%"></span>{% endfor %}
-  </div>
-  <div class="st-axis"><span>{{ s.days[0][0] }}</span><span>{{ s.days[-1][0] }}</span></div>
-  {# I-81 Idee 5: zwei weitere Zeitreihen je Tag #}
-  {% for key, label, unit in (("search", "Anfragen von Suchmaschinen je Tag", "Anfrage"),
-                               ("nf", "Seite nicht gefunden (404) je Tag", "404")) %}
-  {% set row = s.series[key] %}{% set top = row|map(attribute=1)|max %}
-  <p class="muted" style="margin:.7rem 0 0">{{ label }}{% if top %} — höchstens {{ top }}{% endif %}</p>
-  <div class="st-bars st-small" role="img" aria-label="{{ label }}">
-    {% for day, v in row %}<span class="{{ 'zero' if not v }}" title="{{ day }}: {{ v }} {{ unit }}{{ 'n' if unit == 'Anfrage' and v != 1 }}"
-      style="height:{{ ((v / top * 100) if top else 0)|round(1) }}%"></span>{% endfor %}
-  </div>
-  {% endfor %}
-  {% endif %}
-</div>
-{% set ai = i.mode.ai %}
-<div class="card" id="ki-abrufer">
-  <h2>KI-Abrufer</h2>
-  {# gateway 0.2.27 (Jörg 27.11.: „Ok 2“ -- robots.txt-Schalter für KI-Bots) #}
-  <p style="margin:.2rem 0 .5rem">Jetzt: <strong>{{ ai.title }}</strong>{% if ai.level %}{% if ai.since %},
-     seit {{ ai.since }} UTC{% endif %}{% if ai.by %} (gesetzt von <strong>{{ ai.by }}</strong>){% endif %}.{% if ai.reason %}
-     Grund: {{ ai.reason }}{% endif %}{% else %} — die Plattform greift nicht ein; eine
-     eigene <code>robots.txt</code> der App geht unverändert hinaus.{% endif %}</p>
-  {% if ai.level %}<p class="muted" style="margin:0 0 .5rem">Die Plattform beantwortet
-     <code>/robots.txt</code> selbst und weist diese Kennungen mit 403 ab:
-     {{ ai.names|join(", ") }}. Suchmaschinen (Google, Bing, …) sind nie betroffen.</p>{% endif %}
-  <form method="post" action="/instances/{{ i.key }}/ai-fetchers">
-    <input type="hidden" name="tab" value="statistik">
-    {% for lv, title, text in ai.choices %}
-    <label style="display:block;margin:.2rem 0"><input type="radio" name="level" value="{{ lv }}"
-      {{ 'checked' if lv == ai.level }}> <strong>{{ title }}</strong> — <span class="muted">{{ text }}</span></label>
-    {% endfor %}
-    <label>Grund (steht im Mandantenlog)
-      <input type="text" name="reason" maxlength="300"></label>
-    <button class="secondary">Übernehmen</button>
-  </form>
-  <p class="muted" style="margin:.5rem 0 0">Eine <code>robots.txt</code> ist eine Bitte;
-     die 403 gilt auch für Abrufer, die sie nicht lesen. Wer sich mit falscher Kennung
-     ausgibt, kommt durch — erkannt wird nur, was der Abrufer selbst angibt. Ob die
-     Sperre wirkt, zeigt die Tabelle „Suchmaschinen und KI“ in der Spalte „abgewiesen“.</p>
-</div>
-{% set sw = i.mode.watch %}
-<div class="card" id="hinweise">
-  <h2>Hinweise zur Webseite</h2>
-  {# I-81 Idee 5 (Jörg 27.11.: „Idee 5“) -- oaap.core.notifications 0.17 #}
-  <p style="margin:.2rem 0 .5rem">{% if sw.on %}<strong>An</strong>{% if sw.since %}, seit
-     {{ sw.since }} UTC{% endif %}{% if sw.by %} (gesetzt von <strong>{{ sw.by }}</strong>){% endif %}.
-     {% else %}<strong>Aus.</strong>{% endif %} Ist es an, schickt die Plattform über die
-     Verteiler des Mandanten (Nachrichten → Verteiler, Kategorie „Betrieb“) eine Mail, wenn</p>
-  <ul style="margin:0 0 .5rem">
-    <li><strong>Google lange nicht da war:</strong> Googlebot hat die Seite
-        {{ sw.google_days }} Tage nicht abgerufen — gezählt ab dem letzten Besuch, frühestens ab
-        dem Einschalten;</li>
-    <li><strong>die 404-Fehler steigen:</strong> Besucher (keine Automaten) riefen in den
-        letzten 7 Tagen mindestens 20-mal eine Seite auf, die es nicht gibt, und doppelt so oft
-        wie sonst je Woche (Vergleich mit bis zu vier Wochen davor; geurteilt wird erst nach
-        zwei Wochen Zählung).</li>
-  </ul>
-  <p class="muted" style="margin:0 0 .5rem">Je Lage eine Mail, wenn sie beginnt, und eine,
-     wenn sie vorbei ist — keine tägliche Erinnerung. Wer sie lieber nur im Wochenbericht
-     liest, stellt das am Verteiler ein.{% if not sw.production %} <strong>Diese Instanz ist
-     eine Test-Instanz</strong> — sie sendet <code>noindex</code>, Google bleibt zu Recht
-     weg; gemeldet wird erst, wenn sie produktiv ist.{% endif %}</p>
-  <form method="post" action="/instances/{{ i.key }}/site-watch">
-    <input type="hidden" name="tab" value="statistik">
-    <input type="hidden" name="op" value="{{ 'off' if sw.on else 'on' }}">
-    <button class="secondary">{{ 'Hinweise ausschalten' if sw.on else 'Hinweise einschalten' }}</button>
-  </form>
-</div>
-{% set scm = i.mode.check or {} %}{% set ck = i.check or {} %}
-<div class="card" id="seiten-check">
-  <h2>Seiten-Check</h2>
-  {# RFC-0141 Stufen 1–3 (Jörg 28.11.: „Ok i-83“, D1–D7 wie empfohlen) #}
-  <style>.sc-lights{display:flex;flex-wrap:wrap;gap:.5rem;margin:.4rem 0 .7rem}
-    .sc-light{display:flex;align-items:center;gap:.4rem;border:1px solid var(--oaap-border, #ddd);border-radius:999px;padding:.2rem .7rem;font-size:.9rem}
-    .sc-dot{width:.8rem;height:.8rem;border-radius:50%;display:inline-block}
-    .sc-red{background:#c62828}.sc-yellow{background:#f2b600}.sc-green{background:#2e7d32}.sc-grey{background:#9e9e9e}
-    .sc-rows{list-style:none;padding:0;margin:0}
-    .sc-rows>li{border-top:1px solid var(--oaap-border, #eee);padding:.45rem 0}
-    .sc-rows .sc-why,.sc-rows .sc-todo{display:block;font-size:.88rem}
-    .sc-rows .sc-why{color:var(--oaap-muted)}
-    .sc-tag{font-size:.75rem;border:1px solid var(--oaap-border, #ddd);border-radius:4px;padding:0 .3rem;margin-left:.3rem;white-space:nowrap}
-    .sc-rows details ul{margin:.3rem 0 0 .2rem;padding-left:1rem}
-    .sc-new{font-size:.75rem;background:#1565c0;color:#fff;border-radius:4px;padding:0 .3rem;margin-left:.3rem}
-    .sc-hist{display:block;margin:.5rem 0 .2rem}
-    .sc-hist .r{fill:#c62828}.sc-hist .y{fill:#f2b600}.sc-hist .g{fill:#9e9e9e}</style>
-  <p style="margin:.2rem 0 .5rem">{% if scm.on %}<strong>An</strong>{% if scm.since %}, seit
-     {{ scm.since }} UTC{% endif %}{% if scm.by %} (gesetzt von <strong>{{ scm.by }}</strong>){% endif %}.
-     Geprüft wird jeden <strong>{{ ck.weekday }}</strong>.{% else %}<strong>Aus.</strong>{% endif %}
-     Ist es an, liest dieser Knoten einmal pro Woche die öffentliche Startseite so, wie ein
-     Browser sie liest — die Seite, ihre eigenen Skripte, Styles und Bilder, <code>robots.txt</code>
-     und Sitemap, dazu bis zu zehn Unterseiten aus Sitemap und Links, ein paar Dutzend Anfragen
-     nacheinander. Er probiert nichts aus, ruft keine geheimen Pfade auf und speichert keinen
-     Text der Seite.</p>
-  {% if not sw.production %}<p class="muted" style="margin:0 0 .5rem"><strong>Diese Instanz
-     ist eine Test-Instanz</strong> — geprüft werden nur Produktivinstanzen.</p>{% endif %}
-  {% set last = ck.last %}
-  {% if last %}
-  <p class="muted" style="margin:0 0 .2rem">Zuletzt geprüft: {{ last.at }} UTC
-     ({{ 'Wochenlauf' if last.by == 'wochenlauf' else ('Knopf' if last.by == 'knopf' else last.by) }}),
-     <code>{{ last.host }}</code> — {{ last.n.requests }} Anfragen, {{ last.n.seconds }} s,
-     {{ last.n.kb }} KB.</p>
-  <div class="sc-lights">
-    {% for area, lv in (ck.lights or last.lights).items() %}{% if lv %}<span class="sc-light"><span class="sc-dot sc-{{ lv }}"
-      aria-hidden="true"></span>{{ area }}: <strong>{{ {'red': 'rot', 'yellow': 'gelb', 'green': 'grün', 'grey': 'grau'}[lv] }}</strong></span>{% else %}<span class="sc-light"><span class="sc-dot sc-grey"
-      aria-hidden="true"></span>{{ area }}: <span class="muted">beim nächsten Lauf</span></span>{% endif %}{% endfor %}
-  </div>
-  {% if ck.history and ck.history|length > 1 %}
-  <svg class="sc-hist" width="{{ ck.history|length * 14 }}" height="44" role="img"
-       aria-label="Verlauf der letzten {{ ck.history|length }} Läufe: rote und gelbe Punkte je Lauf">
-    {% for h in ck.history %}<g><title>{{ h.at }} UTC: {% if h.grey %}nicht erreichbar{% else %}{{ h.red }} rot, {{ h.yellow }} gelb{% endif %}</title>
-      {% if h.grey %}<rect class="g" x="{{ h.x }}" y="36" width="10" height="4"></rect>{% else %}
-      {% if h.hy %}<rect class="y" x="{{ h.x }}" y="{{ h.yy }}" width="10" height="{{ h.hy }}"></rect>{% endif %}
-      {% if h.hr %}<rect class="r" x="{{ h.x }}" y="{{ h.yr }}" width="10" height="{{ h.hr }}"></rect>{% endif %}
-      {% if not h.hr and not h.hy %}<rect class="g" x="{{ h.x }}" y="39" width="10" height="1"></rect>{% endif %}{% endif %}</g>{% endfor %}
-  </svg>
-  <p class="muted" style="margin:0 0 .4rem;font-size:.85rem">Verlauf der letzten {{ ck.history|length }} Läufe — je Lauf ein Balken, rot unten, gelb darüber.</p>
-  {% endif %}
-  {% if last.grey %}<p><strong>{{ last.grey }}</strong> Das ist kein Fehler der Seite: Der Weg
-     von diesem Knoten zum öffentlichen Namen und zurück ist versperrt (Rückschleife am Router).</p>
-  {% elif not ck.rows %}<p>Keine Punkte — in allen Bereichen ist alles grün.</p>
-  {% else %}
-  <p style="margin:.2rem 0 .3rem">{% if ck.red %}<strong>{{ ck.red }} roter Punkt{{ 'e' if ck.red != 1 }}</strong> — das schadet
-     jetzt. {% endif %}{{ ck.yellow }} gelbe{{ 'r' if ck.yellow == 1 }} Punkt{{ 'e' if ck.yellow != 1 }} — lohnt sich.
-     {% if ck.compared and ck.new %}<strong>{{ ck.new }} neu</strong> seit dem letzten Lauf. {% endif %}
-     <span class="muted">„Plattform“ heißt: ein Schalter hier im Portal; „Seite“: die Autorin oder der Autor der Seite.
-     Recht: Hinweise, keine Rechtsberatung.</span></p>
-  <ul class="sc-rows">
-    {% for row in ck.rows %}
-    {% if row.group %}
-    <li><details><summary><span class="sc-dot sc-yellow" aria-hidden="true"></span>
-      <strong>{{ row.title }}</strong> <span class="sc-tag">{{ row.area }}</span><span class="sc-tag">{{ {'plattform': 'Plattform', 'seite': 'Seite'}.get(row.fix, '—') }}</span>{% if ck.compared and row.new %}<span class="sc-new">{{ row.new }} neu</span>{% endif %}</summary>
-      <ul>{% for f in row.points %}<li>{% for t, c in f.found_parts %}{% if c %}<code>{{ t }}</code>{% else %}{{ t }}{% endif %}{% endfor %}{% if ck.compared and f.new %}<span class="sc-new">neu</span>{% endif %} <span class="muted">— {% for t, c in f.todo_parts %}{% if c %}<code>{{ t }}</code>{% else %}{{ t }}{% endif %}{% endfor %}</span></li>{% endfor %}</ul>
-    </details></li>
-    {% else %}{% set f = row.f %}
-    <li><span class="sc-dot sc-{{ f.level }}" aria-hidden="true"></span>
-      <strong>{% for t, c in f.found_parts %}{% if c %}<code>{{ t }}</code>{% else %}{{ t }}{% endif %}{% endfor %}</strong> <span class="sc-tag">{{ f.area }}</span><span class="sc-tag">{{ {'plattform': 'Plattform', 'seite': 'Seite'}.get(f.fix, '—') }}</span>{% if ck.compared and f.new %}<span class="sc-new">neu</span>{% endif %}
-      <span class="sc-why">{{ f.why }}</span>
-      <span class="sc-todo">Was tun: {% for t, c in f.todo_parts %}{% if c %}<code>{{ t }}</code>{% else %}{{ t }}{% endif %}{% endfor %}{% if f.link %} <a href="/instances/{{ i.key }}?tab={{ f.link }}">Zum Reiter</a>{% endif %}</span></li>
-    {% endif %}
-    {% endfor %}
-  </ul>
-  {% endif %}
-  {% if ck.compared and ck.fixed %}<p style="margin:.5rem 0 .2rem"><strong>Seit dem letzten Lauf behoben:</strong></p>
-  <ul style="margin:0 0 .3rem">{% for f in ck.fixed %}<li>{% for t, c in f.found_parts %}{% if c %}<code>{{ t }}</code>{% else %}{{ t }}{% endif %}{% endfor %} <span class="muted">({{ f.area }})</span></li>{% endfor %}</ul>{% endif %}
-  {% if last.notes %}<p class="muted" style="margin:.4rem 0 0">{{ last.notes|join(" ") }}</p>{% endif %}
-  {% elif scm.on %}<p class="muted">Noch kein Ergebnis — der erste Lauf dauert etwa eine Minute.</p>
-  {% endif %}
-  <div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.6rem">
-  {% if scm.on %}
-  <form method="post" action="/instances/{{ i.key }}/site-check">
-    <input type="hidden" name="tab" value="statistik"><input type="hidden" name="op" value="run">
-    <button {{ 'disabled' if ck.button_wait }}>Jetzt prüfen</button>
-  </form>
-  {% endif %}
-  {% if scm.on or sw.production %}
-  <form method="post" action="/instances/{{ i.key }}/site-check">
-    <input type="hidden" name="tab" value="statistik">
-    <input type="hidden" name="op" value="{{ 'off' if scm.on else 'on' }}">
-    <button class="secondary">{{ 'Seiten-Check ausschalten' if scm.on else 'Seiten-Check einschalten' }}</button>
-  </form>
-  {% endif %}
-  </div>
-  {% if scm.on and ck.button_wait %}<p class="muted" style="margin:.3rem 0 0">„Jetzt prüfen“ geht
-     wieder in {{ ck.button_wait }} Minute{{ 'n' if ck.button_wait != 1 }} — höchstens einmal pro Stunde.</p>{% endif %}
-  <p class="muted" style="margin:.5rem 0 0">Eine Mail gibt es nur, wenn auch die „Hinweise zur
-     Webseite“ an sind, und nur bei einem neuen roten Punkt — eine, wenn er auftaucht, eine, wenn
-     ein Lauf ohne Rot ihn beendet. Gelbe Punkte stehen hier und im Wochenbericht. In der
-     Seitenstatistik zählt der Check als Automat „Seiten-Check (OAAP)“, nie als Besuch.</p>
-</div>
-{% if s %}
-<div class="st-grid">
-  <div class="card"><h2>Seiten</h2>
-    {% if s.pages %}<table>{% for p, n in s.pages[:15] %}<tr><td class="p"><code>{{ p }}</code></td><td class="n">{{ n }}</td></tr>{% endfor %}</table>
-    {% if s.pages|length > 15 %}<p class="muted">… und {{ s.pages|length - 15 }} weitere</p>{% endif %}
-    {% else %}<p class="muted">Keine Seitenaufrufe im Zeitraum.</p>{% endif %}</div>
-  <div class="card"><h2>Herkunft</h2>
-    {% if s.ref %}<table>{% for h, n in s.ref[:15] %}<tr><td class="p">{{ h }}</td><td class="n">{{ n }}</td></tr>{% endfor %}</table>
-    {% else %}<p class="muted">Kein Aufruf kam mit einem fremden Verweis — direkt
-      eingegeben, aus einem Lesezeichen oder ohne Referer.</p>{% endif %}</div>
-  <div class="card"><h2>Geräte</h2>
-    {% if s.dev %}<table>{% for d, n in s.dev %}<tr><td>{{ device_titles.get(d, d) }}</td>
-      <td class="n">{{ n }} <span class="muted">({{ (n * 100 / s.views)|round|int if s.views else 0 }} %)</span></td></tr>{% endfor %}</table>
-    {% else %}<p class="muted">—</p>{% endif %}</div>
-  <div class="card"><h2>Suchmaschinen und KI</h2>
-    {% if s.bots %}<table><tr><th>Wer</th><th>Art</th><th class="n">Anfragen</th><th class="n">abgewiesen</th><th class="n">nicht echt</th><th>zuletzt</th></tr>
-    {% for name, kind, n, last in s.bots %}<tr><td>{{ name }}</td><td class="muted">{{ kind_titles.get(kind, kind) }}</td>
-      <td class="n">{{ n }}</td><td class="n">{{ s.denied.get(name, 0) or "—" }}</td><td class="n">{{ (s.fake or {}).get(name, 0) or "—" }}</td><td class="muted">{{ last or "—" }}</td></tr>{% endfor %}</table>
-    {% else %}<p class="muted">Noch keine Suchmaschine und kein KI-Abrufer.</p>{% endif %}
-    <p class="muted" style="margin:.5rem 0 0">Erkannt an der Kennung (User-Agent), die
-      jeder Abrufer selbst angibt. Google, Bing, Apple, Yandex und Baidu werden zusätzlich
-      per Rückwärts-DNS geprüft: Wer sich nur als eine von ihnen ausgibt, steht unter
-      „angebliche Suchmaschine“ und in der Spalte „nicht echt“. KI-Abrufer sind ungeprüft.
-      „Zuletzt“ gilt über alle gespeicherten Tage.</p></div>
-  <div class="card"><h2>Nicht gefunden (404)</h2>
-    {% if s.nf %}<table>{% for p, n in s.nf[:15] %}<tr><td class="p"><code>{{ p }}</code></td><td class="n">{{ n }}</td></tr>{% endfor %}</table>
-    {% else %}<p class="muted">Keine 404 im Zeitraum.</p>{% endif %}</div>
-</div>
-{% endif %}
-<p class="muted">Gezählt wird aus dem Zugriffsprotokoll des Gateways, <strong>ohne
-Cookie und ohne Skript</strong> — beim Besucher wird nichts gespeichert. Ein Aufruf
-ist eine HTML-Seite, die mit Erfolg ausgeliefert wurde (keine Bilder, Skripte,
-Anmeldeseiten der Plattform). Abgelegt werden nur Zahlen je Tag: keine IP-Adresse,
-kein Benutzer, kein Suchteil der Adresse. Aufbewahrt werden {{ site_keep_days }} Tage.
-Ein <strong>Besuch</strong> sind die Aufrufe eines Browsers mit höchstens 30 Minuten
-Pause. Wiedererkannt wird er nur an einem Prüfwert aus Adresse und Browserkennung mit
-einem Zufallssalz, das jeden Tag neu ist und nur im Arbeitsspeicher des Servers liegt —
-niemand lässt sich über Tage verfolgen, und abgelegt wird nur die Zahl. Die Dauer reicht
-von der ersten bis zur letzten Seite; wie lange die letzte gelesen wurde, sieht kein
-Protokoll. Mehrere Menschen hinter einem Anschluss mit demselben Browser zählen als
-einer.</p>
+""" + SITE_PANEL + """
 </section>
 
 <section class="panel {{ 'active' if tab == 'diagnose' }}">
 {% if i.history %}{{ i.mx_style }}{{ i.history }}{% endif %}
 {% if i.diag %}
-<div class="card">
-  <h2>Zustand</h2>
-  {% if not i.diag.state_known %}
-  <p class="muted">Der Knoten hat dem Portal noch nicht mitgeteilt, wie es
-     den Containern dieser Instanz geht. Das sagt <em>nichts</em> darüber,
-     ob die App läuft — nur, dass diese Seite es nicht weiß. Die Angabe
-     wird jede Minute erneuert.</p>
-  {% else %}
-  <table class="mini">
-    <tr><th>Dienst</th><th>Zustand</th><th>Seit</th><th>Neustarts</th></tr>
-    {% for s in i.diag.state %}
-    <tr>
-      <td><code>{{ s.service or "(einziger)" }}</code></td>
-      <td>{{ s.label }}{% if s.state == 'exited' %} (Exit-Code {{ s.exit_code }}){% endif %}
-          {% if s.oom %} <span class="badge todo">Speichermangel</span>{% endif %}
-          {% if s.health %}<br><span class="muted">{{ s.health }}</span>{% endif %}</td>
-      <td>{{ s.since or "—" }}</td>
-      <td>{{ s.restarts }}</td>
-    </tr>
-    {% endfor %}
-  </table>
-  <p class="muted">Das sind Tatsachen über den Container, nicht Inhalte der
-     App — deshalb brauchen sie keine Freischaltung. Stand:
-     {{ i.diag.state_written or "unbekannt" }} UTC.</p>
-  {% endif %}
-</div>
-
-<div class="card" id="neustarts">
-  <h2>Neustarts</h2>
-  {% if i.restarts %}
-  <table class="mini">
-    <tr><th>Zeit (UTC)</th><th>Ursache</th><th>Dienst</th><th>Wer</th><th>Hinweis</th></tr>
-    {% for r in i.restarts %}
-    <tr>
-      <td style="white-space:nowrap">{{ r.when }}</td>
-      <td>{% if r.outside %}<span class="badge todo">{{ r.label }}</span>{% else %}{{ r.label }}{% endif %}</td>
-      <td>{% if r.service %}<code>{{ r.service }}</code>{% else %}<span class="muted">alle</span>{% endif %}</td>
-      <td>{{ r.by or "—" }}</td>
-      <td>{{ r.detail }}</td>
-    </tr>
-    {% endfor %}
-  </table>
-  <p class="muted">Jeder Neustart durch die Plattform steht hier mit Grund und
-     Person. Starts von außen — ein Absturz, den Docker neu gestartet hat, ein
-     Neustart des Knotens, ein <code>docker restart</code> — findet der
-     Minutentakt und markiert sie. Die letzten {{ i.restarts|length }} Einträge.</p>
-  {% else %}
-  <p class="muted">Noch nichts aufgezeichnet. Der Knoten schreibt jeden Neustart
-     ab Version 0.1.374 auf; frühere kennt diese Seite nicht.</p>
-  {% endif %}
-</div>
-
+""" + DIAG_FACTS + """
 <div class="card">
   <h2>Standby und Wartung</h2>
   {% if i.mode.state %}
@@ -11234,10 +11424,111 @@ def _inst_back(name, msg="", err="", keep=(), extra=()):
                     code=303)
 
 
+class _Everything:
+    """`may` of the administrators' page: every form is offered (the doors
+    and the host judge each one again)."""
+
+    def __contains__(self, _act):
+        return True
+
+
+_EVERYTHING = _Everything()
+
+
+def _instance_numbers(name, inst, i):
+    """What both instance pages show from the node's files: the restart
+    history and the last start (Portal 0.3.61), the load history (RFC-0108),
+    the page statistics (I-81) and the last site check (RFC-0141). Fills `i`,
+    returns the tenant id ('' if none)."""
+    i["restarts"] = rv.read(RESTARTS_DIR, name)
+    i["last_start"] = rv.last_sentence(i["restarts"])
+    tid = resolve_tenant(inst.get("tenant")) or ""
+    if tid:
+        wkey = metrics_view.clean_window(request.args.get("w", ""))
+        now = int(_time.time())
+        i["history"] = Markup(thv.history_block(
+            instance_metrics.window(METRICS_DIR, tid, name, wkey, now=now), wkey, now,
+            f"/instances/{quote(name)}?tab=diagnose&", "Verlauf", "verlauf"))
+        i["mx_style"] = Markup(metrics_view.STYLE)
+    try:
+        sd = int(request.args.get("sd", "30"))
+    except ValueError:
+        sd = 30
+    i["site_days"] = sd if sd in (7, 30, 90) else 30
+    i["site"] = (site_stats.read(instance_metrics.instance_dir(METRICS_DIR, tid, name),
+                                 i["site_days"]) if tid else None)
+    i["check"] = site_check.view(instance_metrics.instance_dir(METRICS_DIR, tid, name)
+                                 if tid else "", name)
+    return tid
+
+
+# RFC-0143 §5: the tabs a bound person reaches -- without Zugang, Netz &
+# Adressen, Deployment, Konfiguration, Fernzugang, Verwaltung.
+BOUND_TABS = (("ueberblick", "Überblick"), ("statistik", "Seitenstatistik"),
+              ("diagnose", "Diagnose"))
+BOUND_TAB_KEYS = tuple(k for k, _t in BOUND_TABS)
+
+
+def _bound_role(name):
+    """(binding, via) when the caller is a person bound to the instance
+    whose binding works (active account, the instance's tenant) -- judged
+    by the same rule as every door (`bindings.judge`); ({}, '') otherwise.
+    `people:self` is the action every role has."""
+    me = caller_name()
+    if not me:
+        return {}, ""
+    insts = load_instances()
+    ok, why = bindings.judge(me, name, "people:self", insts, identity_users(),
+                             resolve_tenant)
+    if not ok or not why.startswith("bound:"):
+        return {}, ""
+    return bindings.binding_of(insts, name, me, resolve_tenant)
+
+
+def _bound_page(name, inst, binding, via):
+    """RFC-0143 §5: the instance page of a bound person -- Überblick
+    (state, the role's actions), Seitenstatistik (with the site check),
+    Diagnose (load history, state, restarts). The forms are only those the
+    role allows; each door asks again (`require_instance_may`), the host
+    judges again (`may()`)."""
+    address = inst.get("address", "")
+    auto = instance_auto_host(name, inst)
+    insts = load_instances()
+    i = {"key": name, "name": local_name(name, inst),
+         "app_name": inst.get("app_name", name),
+         "version": inst.get("version", "?"),
+         "channel_label": CHANNEL_LABELS.get(inst.get("channel", ""),
+                                             inst.get("channel", "?")),
+         "is_test": inst.get("channel") == "test",
+         "address_host": address or auto,
+         "address_url": f"https://{address or auto}" if (address or auto) else "",
+         "role": binding["role"], "title": bindings.TITLES[binding["role"]],
+         "via_name": local_name(via, insts.get(via) or {}) if via and via != name else "",
+         "diag": _diagnose_page(name, inst),
+         "mode": _mode_view(inst)}
+    acts = bindings.ACTIONS[binding["role"]]
+    i["promote"] = _bound_promote(name, inst) if "promote" in acts else None
+    i["packages"] = _artifacts(name, inst) if "rollback" in acts else []
+    _instance_numbers(name, inst, i)
+    tab = request.values.get("tab") or ""
+    return page(BOUND_BODY, f"Instanz {i['name']}", "mine", i=i,
+                tabs=BOUND_TABS, tab=tab if tab in BOUND_TAB_KEYS else BOUND_TAB_KEYS[0],
+                may=bindings.ACTIONS[binding["role"]], tab_keys=BOUND_TAB_KEYS,
+                device_titles=site_stats.DEVICE_TITLES,
+                kind_titles=site_stats.KIND_TITLES, site_keep_days=site_stats.DAYS,
+                msg=request.args.get("msg"), error=request.args.get("err"))
+
+
 @app.get("/instances/<name>")
 def instance_detail(name):
     denied = require_instance_admin(name)
     if denied:
+        # RFC-0143 §5: a bound person gets the reduced page, everybody
+        # else the same answer as before
+        inst = load_instances().get(name)
+        binding, via = _bound_role(name) if inst else ({}, "")
+        if binding:
+            return _bound_page(name, inst, binding, via)
         return denied
     inst = load_instances().get(name)
     if not inst:
@@ -11374,34 +11665,13 @@ def _instance_page(name, inst, fresh=None, typed=None, msg=None, error=None,
          "backup_out": (_backup_class()["skip_test"]
                         and (inst.get("channel") == "test" or bool(inst.get("rehearsal")))),
          **_throttle_view(inst)}
-    # Portal 0.3.61 (2.19): the restart history, the last start in the
-    # head, and on the tab Konfiguration the search and the upload's marks.
-    i["restarts"] = rv.read(RESTARTS_DIR, name)
-    i["last_start"] = rv.last_sentence(i["restarts"])
+    # Portal 0.3.61 (2.19): on the tab Konfiguration the search and the
+    # upload's marks.
     i["cfg_q"] = (request.args.get("q") or "").strip()[:100]
     i["cfg_hits"] = cfgf.search(i["config"], i["cfg_q"])
     i["cfg_changed"] = list(cfg_changed)
     i["cfg_unknown"] = list(cfg_unknown)
-    # RFC-0108: the history of this instance on the tab Diagnose.
-    tid = resolve_tenant(inst.get("tenant")) or ""
-    if tid:
-        wkey = metrics_view.clean_window(request.args.get("w", ""))
-        now = int(_time.time())
-        i["history"] = Markup(thv.history_block(
-            instance_metrics.window(METRICS_DIR, tid, name, wkey, now=now), wkey, now,
-            f"/instances/{quote(name)}?tab=diagnose&", "Verlauf", "verlauf"))
-        i["mx_style"] = Markup(metrics_view.STYLE)
-    # I-81: the page statistics on the tab Seitenstatistik
-    try:
-        sd = int(request.args.get("sd", "30"))
-    except ValueError:
-        sd = 30
-    i["site_days"] = sd if sd in (7, 30, 90) else 30
-    i["site"] = (site_stats.read(instance_metrics.instance_dir(METRICS_DIR, tid, name),
-                                 i["site_days"]) if tid else None)
-    # RFC-0141: the last site check, its lights and points
-    i["check"] = site_check.view(instance_metrics.instance_dir(METRICS_DIR, tid, name)
-                                 if tid else "", name)
+    tid = _instance_numbers(name, inst, i)
     # RFC-0109 §7 (stage 3): "Einrichten…" -- the recipes that need this
     # app, for whoever may run them in this instance's tenant
     sc = _recipe_scope()
@@ -11410,6 +11680,7 @@ def _instance_page(name, inst, fresh=None, typed=None, msg=None, error=None,
         if sc and sc[0] == tid and not inst.get("rehearsal") else [])
     return page(INSTANCE_EDIT_BODY, f"Instanz {name}", "instances", i=i,
                 tabs=iv.TABS, tab=_tab(iv.DEFAULT_TAB),
+                may=_EVERYTHING, tab_keys=iv.TAB_KEYS,
                 device_titles=site_stats.DEVICE_TITLES,
                 kind_titles=site_stats.KIND_TITLES, site_keep_days=site_stats.DAYS,
                 # Carried back by _inst_back after a refused removal, so
@@ -11954,6 +12225,53 @@ def _sideload_offer(name, inst):
     return {"on": True, "name": local_name(name, inst)}
 
 
+def _promotable_commit(inst):
+    """A test instance whose tested bytes can be promoted: '' for a
+    retained package, the 40-hex commit of a Git install; None otherwise.
+    A retained package, or (0.1.253) the recorded commit of a Git install:
+    both prove "the same bytes". Without the Git case a store app with a
+    test instance could not be updated at all (vorgaenge, 2026-11-11)."""
+    if inst.get("channel") != "test":
+        return None
+    src = inst.get("source") or {}
+    git_commit = (str(src.get("commit") or "") if src.get("kind") == "git" else "")
+    if src.get("kind") != "artifact" and not _re.fullmatch(r"[0-9a-f]{40}", git_commit):
+        return None
+    return git_commit
+
+
+def _bound_promote(name, inst):
+    """RFC-0143 §13: the one promotion a bound Verantwortliche may make --
+    the test instance a production instance was promoted from, into that
+    production instance. Offered on both pages (the production instance's
+    and, through it, the test instance's); never a new instance, never
+    another target. None when the caller's binding does not allow it on
+    the production instance -- that is where the host judges it."""
+    insts = load_instances()
+    if inst.get("channel") == "test":
+        pkey, pinst = bindings.production_of(insts, name, resolve_tenant)
+        if not pkey or (pinst.get("source") or {}).get("promoted_from") != name:
+            return None
+        tkey, tinst = name, inst
+    else:
+        pkey, pinst = name, inst
+        tkey = str((inst.get("source") or {}).get("promoted_from") or "")
+        tinst = insts.get(tkey)
+        if (not tinst or resolve_tenant(tinst.get("tenant"))
+                != resolve_tenant(inst.get("tenant"))):
+            return None
+    commit = _promotable_commit(tinst)
+    me = caller_name()
+    if (commit is None or not me
+            or not bindings.judge(me, pkey, "promote", insts, identity_users(),
+                                  resolve_tenant)[0]):
+        return None
+    return {"from_key": tkey, "from_name": local_name(tkey, tinst),
+            "from_version": tinst.get("version", "?"),
+            "to_name": local_name(pkey, pinst), "to_version": pinst.get("version", "?"),
+            "commit": commit[:12], "same": tinst.get("version") == pinst.get("version")}
+
+
 def _promote_view(name, inst):
     """The promotion offer for a test instance (RFC-0020), or None.
 
@@ -11970,14 +12288,8 @@ def _promote_view(name, inst):
     customer types is the word they read everywhere else, and the node
     composes `<slug>-<name>` itself (RFC-0025 8.1).
     """
-    if inst.get("channel") != "test":
-        return None
-    src = inst.get("source") or {}
-    # A retained package, or (0.1.253) the recorded commit of a Git install:
-    # both prove "the same bytes". Without the Git case a store app with a
-    # test instance could not be updated at all (vorgaenge, 2026-11-11).
-    git_commit = (str(src.get("commit") or "") if src.get("kind") == "git" else "")
-    if src.get("kind") != "artifact" and not _re.fullmatch(r"[0-9a-f]{40}", git_commit):
+    git_commit = _promotable_commit(inst)
+    if git_commit is None:
         return None
     app_id = inst.get("app_id", "")
     mine = resolve_tenant(inst.get("tenant")) or ""
@@ -12058,8 +12370,20 @@ def instance_promote(name):
     app id, version and envelope before it installs.
     """
     denied = require_instance_admin(name)
+    bound = False
     if denied:
-        return denied
+        # RFC-0143 §13: a bound Verantwortliche, into the production
+        # instance this test instance was promoted into -- nothing else
+        inst = load_instances().get(name)
+        offer = _bound_promote(name, inst) if inst else None
+        if not offer:
+            return denied
+        if ((request.form.get("new_target") or "").strip()
+                or (request.form.get("target") or "").strip() != offer["to_name"]):
+            return _inst_back(name, err="Als Verantwortliche übernimmst du nur in die "
+                                        "Produktivinstanz, aus der diese Test-Instanz "
+                                        "stammt.")
+        bound = True
     inst = load_instances().get(name)
     if not inst:
         return redirect(f"/instances?back=1&err={quote('Instanz nicht gefunden.')}", code=303)
@@ -12084,7 +12408,8 @@ def instance_promote(name):
     # under no tenant, and it would ask the customer to type a prefix
     # that is the node's business.
     res = _queue_and_wait(target, {"action": "promote", "from": name,
-                                   "confirmed": bool(request.form.get("confirm"))},
+                                   "confirmed": bool(request.form.get("confirm"))
+                                   and not bound},
                           PROMOTE_WAIT_SECONDS)
     if res is None:
         return _inst_back(name, err="Die Übernahme läuft noch — sieh gleich in "
@@ -12124,8 +12449,9 @@ def instance_catalog_put(name):
 
 @app.post("/instances/<name>/rollback")
 def instance_rollback(name):
-    """Reinstall a retained package (RFC-0019 §4)."""
-    denied = require_instance_admin(name)
+    """Reinstall a retained package (RFC-0019 §4) -- an administrator, or
+    a bound Verantwortliche (RFC-0143 §13)."""
+    denied = require_instance_may(name, "rollback")
     if denied:
         return denied
     if not load_instances().get(name):
@@ -13384,7 +13710,7 @@ MINE_BODY = """
 {% endif %}
 {% for r in rows %}
 <div class="card" id="i-{{ r.key }}">
-  <h2>{{ r.name }} <span class="badge">{{ r.title }}</span>
+  <h2><a href="/instances/{{ r.key }}">{{ r.name }}</a> <span class="badge">{{ r.title }}</span>
       {% if r.channel_label %}<span class="muted" style="font-size:.8em">{{ r.channel_label }}</span>{% endif %}</h2>
   {% if r.via %}<p class="muted" style="margin-top:0">Zuständig über die Produktivinstanz
      <strong>{{ r.via_name }}</strong>.</p>{% endif %}

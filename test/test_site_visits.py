@@ -245,13 +245,13 @@ try:
     tpl = Environment(autoescape=True).from_string(src[a:b])
     html = tpl.render(i={"key": "web", "site": r, "site_days": 7, "mode": portal._mode_view({})},
                       tab="statistik", device_titles=ss.DEVICE_TITLES, kind_titles=ss.KIND_TITLES,
-                      site_keep_days=ss.DAYS)
+                      site_keep_days=ss.DAYS, may=portal._EVERYTHING, tab_keys=portal.iv.TAB_KEYS)
     ok("Portal: Kacheln Besuche, mehr als eine Seite, Dauer, Seiten je Besuch",
        "Besuche" in html and "mehr als einer Seite" in html and "10 Min 0 s" in html and "Seiten je Besuch" in html
        and "Min" in html, html[html.find("st-tiles"):html.find("st-tiles") + 1400])
     html4 = tpl.render(i={"key": "web", "site": r4r, "site_days": 7, "mode": portal._mode_view({})},
                        tab="statistik", device_titles=ss.DEVICE_TITLES, kind_titles=ss.KIND_TITLES,
-                       site_keep_days=ss.DAYS)
+                       site_keep_days=ss.DAYS, may=portal._EVERYTHING, tab_keys=portal.iv.TAB_KEYS)
     ok("Portal: Spalte „nicht echt“ und die angebliche Suchmaschine",
        "nicht echt" in html4 and ss.FAKE_NAME in html4 and "Rückwärts-DNS" in html4, "")
 except ImportError as e:

@@ -41002,9 +41002,13 @@ def cmd_process_deploys(_args):
             # between showing and clicking, a deployment may have
             # changed what the test instance runs.
             try:
+                # RFC-0143 §13: a widening of what the production
+                # instance may do stays the administrators' decision --
+                # a bound owner's tick counts for nothing.
                 version, sha, notes, _key = promote_artifact(
                     str(req.get("from") or ""), local_name,
-                    confirmed=bool(req.get("confirmed")))
+                    confirmed=(bool(req.get("confirmed"))
+                               and not act_role.startswith("bound:")))
                 revision = sha[:12]
                 ok = True
                 msg = (f"promoted {version} from '{req.get('from')}'"

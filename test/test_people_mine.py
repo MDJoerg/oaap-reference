@@ -329,8 +329,32 @@ if portal is not None:
     r = c.post("/instances/shop/maintenance", data={"op": "on"}, headers=H())
     ok("nicht gebundene Instanz: wie bisher abgewiesen", r.status_code in (403, 404)
        and len(QUEUED) == n, r.status_code)
+    # RFC-0143 §5: the reduced instance page for a bound person
     r = c.get("/instances/web", headers=H())
-    ok("die Instanzseite der Verwaltung bleibt zu", r.status_code in (403, 404), r.status_code)
+    html = r.get_data(as_text=True)
+    ok("Instanzseite für Gebundene: 200, Rolle, drei Reiter",
+       r.status_code == 200 and "Betreuer" in html and "?tab=ueberblick" in html
+       and "?tab=statistik" in html and "?tab=diagnose" in html, (r.status_code, html[:400]))
+    ok("ohne Zugang, Netz, Deployment, Konfiguration, Fernzugang, Verwaltung",
+       not any(f"?tab={t}" in html for t in ("zugang", "netz", "deployment", "konfiguration",
+                                               "fernzugang", "verwaltung")))
+    ok("Betreuer: Wartung, Neu starten, Jetzt prüfen, KI-Abrufer",
+       "Wartungsmodus einschalten" in html and "Jetzt neu starten" in html
+       and 'name="op" value="run"' in html and "/ai-fetchers" in html)
+    ok("Betreuer: kein Seiten-Check-Schalter, keine Hinweise-Schalter",
+       "Seiten-Check ausschalten" not in html and "/site-watch" not in html)
+    ok("Seitenstatistik und Diagnose sind da", "Seitenstatistik" in html and "Neustarts" in html
+       and 'id="seiten-check"' in html)
+    ok("zurück zu Meine Instanzen", 'href="/meine-instanzen"' in html)
+    r = c.get("/instances/web-test", headers=H())
+    ok("Test-Instanz über die Produktivinstanz: 200 mit Hinweis",
+       r.status_code == 200 and "über die" in r.get_data(as_text=True), r.status_code)
+    r = c.get("/instances/shop", headers=H())
+    ok("nicht gebundene Instanz: die Seite bleibt zu", r.status_code in (403, 404), r.status_code)
+    r = c.post("/instances/web/restart", data={"tab": "ueberblick"}, headers=H())
+    ok("Neu starten von der Seite: zurück auf dieselbe Seite",
+       r.status_code == 303 and r.headers["Location"].startswith("/instances/web")
+       and "tab=ueberblick" in r.headers["Location"], (r.status_code, r.headers.get("Location")))
     r = c.post("/meine-instanzen/web/notify", data={"type": "site.google", "op": "on",
                                                     "back": "mine"}, headers=H())
     ok("eigener Schalter: Spool-Auftrag mit der eigenen Person",
@@ -340,6 +364,86 @@ if portal is not None:
     WHO.update(user="olga", roles="partner")
     html = c.get("/meine-instanzen", headers=H()).get_data(as_text=True)
     ok("Verantwortliche: zusätzlich Seiten-Check schalten", "Seiten-Check aus" in html)
+    html = c.get("/instances/web", headers=H()).get_data(as_text=True)
+    ok("Instanzseite Verantwortliche: Seiten-Check- und Hinweise-Schalter",
+       "Seiten-Check ausschalten" in html and "/site-watch" in html)
+    ok("ohne prüfbare Test-Fassung: kein Übernehmen, ohne Pakete kein Zurück",
+       "übernehmen</button>" not in html and "Hierauf zurück" not in html)
+    # RFC-0143 §13: promote and rollback for the Verantwortliche
+    regnow["web-test"] = dict(regnow["web-test"], version="1.2.0",
+                              source={"kind": "artifact", "stored": "t-3.zip"})
+    regnow["web"] = dict(regnow["web"], version="1.1.0",
+                         source=dict(regnow["web"]["source"], stored="w-2.zip"))
+    idx = os.path.join(DATA, "artifacts.json")
+    with open(idx, "w", encoding="utf-8") as f:
+        json.dump({"instances": {"web": [{"file": "w-2.zip", "bytes": 1000},
+                                         {"file": "w-1.zip", "bytes": 900}]}}, f)
+    portal.ARTIFACT_INDEX = idx
+    html = c.get("/instances/web", headers=H()).get_data(as_text=True)
+    ok("Verantwortliche: Übernehmen aus web-test nach web, mit beiden Versionen",
+       'action="/instances/web-test/promote"' in html and "Nach web übernehmen" in html
+       and "1.2.0" in html and "1.1.0" in html, html[html.find('id="version"'):][:900])
+    ok("Verantwortliche: „Hierauf zurück“ für das frühere Paket, nicht für das laufende",
+       html.count("Hierauf zurück") == 1 and 'value="w-1.zip"' in html
+       and 'value="w-2.zip"' not in html)
+    ok("das Formular hat kein Feld für eine Bestätigung der Rahmenerweiterung",
+       'name="confirm"' not in html)
+    html = c.get("/instances/web-test", headers=H()).get_data(as_text=True)
+    ok("auch auf der Seite der Test-Instanz (über die Produktivinstanz)",
+       'action="/instances/web-test/promote"' in html and "Nach web übernehmen" in html)
+    n = len(QUEUED)
+    r = c.post("/instances/web-test/promote", data={"target": "web", "confirm": "1",
+                                                    "tab": "ueberblick"}, headers=H())
+    ok("Verantwortliche übernimmt: Spool-Auftrag an web, Häkchen zählt nicht",
+       r.status_code == 303 and len(QUEUED) == n + 1
+       and QUEUED[-1] == ("web", {"action": "promote", "from": "web-test", "confirmed": False}),
+       (r.status_code, QUEUED[-1:]))
+    ok("… danach auf der Seite von web", r.headers.get("Location", "").startswith("/instances/web?"),
+       r.headers.get("Location"))
+    n = len(QUEUED)
+    for form, label in (({"target": "shop"}, "in eine andere Produktivinstanz"),
+                        ({"new_target": "web-neu"}, "in eine neue Instanz"),
+                        ({"target": "web", "new_target": "web"}, "mit neuem Namen dazu")):
+        r = c.post("/instances/web-test/promote", data=dict(form, tab="ueberblick"), headers=H())
+        ok(f"Verantwortliche übernimmt nicht {label}",
+           r.status_code == 303 and "err=" in r.headers["Location"] and len(QUEUED) == n,
+           (r.status_code, r.headers.get("Location")))
+    r = c.post("/instances/web/rollback", data={"artifact": "w-1.zip", "tab": "ueberblick"},
+               headers=H())
+    ok("Verantwortliche: zurück auf w-1.zip über die Tür der Verwaltung, zurück zum Reiter",
+       r.status_code == 303 and QUEUED[-1] == ("web", {"action": "rollback",
+                                                      "artifact": "w-1.zip"})
+       and "tab=ueberblick" in r.headers["Location"], (r.status_code, QUEUED[-1:]))
+    WHO.update(user="uli", roles="user")
+    html = c.get("/instances/web", headers=H()).get_data(as_text=True)
+    ok("Betreuer: kein Übernehmen, kein Zurück",
+       "übernehmen</button>" not in html and "Hierauf zurück" not in html)
+    n = len(QUEUED)
+    r1 = c.post("/instances/web-test/promote", data={"target": "web"}, headers=H())
+    r2 = c.post("/instances/web/rollback", data={"artifact": "w-1.zip"}, headers=H())
+    ok("Betreuer: Übernehmen und Zurück schon im Portal abgewiesen",
+       r1.status_code in (403, 404) and r2.status_code in (403, 404) and len(QUEUED) == n,
+       (r1.status_code, r2.status_code))
+    saved_ct = bindings.ACTIONS["caretaker"]
+    bindings.ACTIONS["caretaker"] = bindings.ACTIONS["owner"]
+    html = c.get("/instances/web", headers=H()).get_data(as_text=True)
+    bindings.ACTIONS["caretaker"] = saved_ct
+    ok("Mutation: mit den Rechten der Verantwortlichen sieht der Betreuer beide Knöpfe",
+       "Nach web übernehmen" in html and "Hierauf zurück" in html)
+    WHO.update(user="olga", roles="partner")
+    WHO.update(user="bea", roles="user")
+    r = c.get("/instances/web", headers=H())
+    html = r.get_data(as_text=True)
+    ok("Instanzseite Beobachter: 200, sehen ohne Schalter",
+       r.status_code == 200 and "Als Beobachter" in html
+       and "Wartungsmodus einschalten" not in html and "Jetzt neu starten" not in html
+       and "/ai-fetchers" not in html and 'value="run"' not in html, r.status_code)
+    saved_obs = bindings.ACTIONS["observer"]
+    bindings.ACTIONS["observer"] = bindings.ACTIONS["owner"]
+    html = c.get("/instances/web", headers=H()).get_data(as_text=True)
+    bindings.ACTIONS["observer"] = saved_obs
+    ok("Mutation: Knöpfe folgen der Rolle (Beobachter mit Rechten des Verantwortlichen)",
+       "Wartungsmodus einschalten" in html and "Seiten-Check ausschalten" in html)
     WHO.update(user="nomail", roles="user")
     html = c.get("/meine-instanzen", headers=H()).get_data(as_text=True)
     ok("ohne E-Mail-Adresse: der Hinweis", "keine E-Mail-Adresse" in html)
@@ -347,6 +451,19 @@ if portal is not None:
     html = c.get("/meine-instanzen", headers=H()).get_data(as_text=True)
     ok("nicht gebunden: leere Seite mit Satz, kein Menüeintrag",
        "an keine Instanz gebunden" in html and 'href="/meine-instanzen"' not in html)
+    r = c.get("/instances/web", headers=H())
+    html = r.get_data(as_text=True)
+    ok("Verwaltung: die volle Instanzseite wie bisher, mit allen Schaltern",
+       r.status_code == 200 and "?tab=konfiguration" in html and "?tab=verwaltung" in html
+       and "Seiten-Check ausschalten" in html and "/site-watch" in html
+       and "Neustarts" in html and "Als Beobachter" not in html, (r.status_code, html[:300]))
+    portal.visible_instances = lambda: regnow
+    r = c.post("/instances/web-test/promote", data={"target": "web", "confirm": "1"},
+               headers=H())
+    ok("Verwaltung: Häkchen der Rahmenerweiterung wie bisher",
+       r.status_code == 303 and QUEUED[-1] == ("web", {"action": "promote", "from": "web-test",
+                                                      "confirmed": True}),
+       (r.status_code, QUEUED[-1:]))
 
 print()
 print("OK" if not fails else f"{fails} FEHLER")

@@ -51,8 +51,12 @@ m.site_check_set = lambda name, inst, on, who="", role="": (
     CALLS.append(("check-set", name, on, who, role)) or "switched")
 
 
+CONFIRMED = []
+
+
 def fake_promote(source, target, confirmed=False):
     CALLS.append(("promote", source, target))
+    CONFIRMED.append(confirmed)
     return "1.1.0", "a" * 40, [], target
 
 
@@ -186,6 +190,12 @@ ok("Verantwortliche setzt web-test produktiv", r.get("ok")
 r = queue(action="promote", instance="web", **{"from": "lab-test"}, by="olga")
 ok("… aber nicht aus einer fremden Test-Instanz", not r.get("ok")
    and "promotes only the test instance" in r["message"], r)
+r = queue(action="promote", instance="web", **{"from": "web-test"}, confirmed=True, by="olga")
+ok("§13: das Häkchen der Verantwortlichen bestätigt keine Rahmenerweiterung",
+   r.get("ok") and CONFIRMED[-1] is False, (r, CONFIRMED[-1:]))
+r = queue(action="promote", instance="web", **{"from": "web-test"}, confirmed=True, by="tina")
+ok("… das der Mandantenverwaltung schon", r.get("ok") and CONFIRMED[-1] is True,
+   (r, CONFIRMED[-1:]))
 r = queue(action="site-check", instance="web", on=True, by="olga")
 ok("Verantwortliche schaltet den Seiten-Check (D5)", r.get("ok") and CALLS[-1][0] == "check-set", r)
 r = queue(action="remove", instance="web", by="olga")

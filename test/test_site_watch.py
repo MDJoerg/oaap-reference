@@ -223,7 +223,7 @@ try:
     bb = src.index("</section>", a) + len("</section>")
     t = Environment(autoescape=True).from_string(src[a:bb])
     kw = dict(tab="statistik", device_titles=ss.DEVICE_TITLES, kind_titles=ss.KIND_TITLES,
-              site_keep_days=ss.DAYS)
+              site_keep_days=ss.DAYS, may=portal._EVERYTHING, tab_keys=portal.iv.TAB_KEYS)
     mode = portal._mode_view({"channel": "production", "site_watch": {
         "on": True, "since": "2026-11-27T10:00:00Z", "by": "joerg"}})
     html = t.render(i={"key": "web", "site": s, "site_days": 7, "mode": mode}, **kw)
