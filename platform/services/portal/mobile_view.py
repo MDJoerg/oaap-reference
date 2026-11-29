@@ -7,6 +7,12 @@ chose) and shows three screens: Lage, Instanzen, Woche; an instance opens
 its detail. The last picture is kept on the phone and shown with its age
 when there is no connection.
 
+Where am I (Jörg, 29.11.: „man erkennt am Home Icon und innerhalb der App
+nicht, wo man gerade ist“): the app carries the node's alias in its name,
+its header and the colour of its icon, so two nodes on one phone differ.
+Many tenants: the instances are grouped by tenant, each group folds.
+The store is one tap away (updates, security corrections, runs).
+
 The app lives under /m/ (with the slash): a service worker's scope is a
 prefix, and "/m" would also govern /meine-instanzen.
 
@@ -22,10 +28,15 @@ import struct
 import zlib
 
 THEME = "#0b3d5c"
-SW_VERSION = "m-1"
+SW_VERSION = "m-2"
 
 
-def manifest(name, short):
+def colour_hex(key):
+    return "#%02x%02x%02x" % icon_colour(key)
+
+
+def manifest(name, short, key=""):
+    theme = colour_hex(key) if key else THEME
     return {
         "id": "/m/",
         "name": name,
@@ -33,8 +44,8 @@ def manifest(name, short):
         "start_url": "/m/?src=app",
         "scope": "/m/",
         "display": "standalone",
-        "background_color": THEME,
-        "theme_color": THEME,
+        "background_color": theme,
+        "theme_color": theme,
         "lang": "de",
         "icons": [
             {"src": "/m/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
@@ -46,6 +57,18 @@ def manifest(name, short):
 
 
 # ------------------------------------------------------------------ icon
+
+# One background per node, chosen from the node's alias: two nodes on one
+# phone get two colours (Jörg, 29.11.). Dark enough for the white ring.
+ICON_COLOURS = [(11, 61, 92), (106, 27, 154), (0, 105, 92), (173, 20, 87),
+                (21, 101, 192), (78, 52, 46), (55, 71, 79), (130, 60, 0)]
+
+
+def icon_colour(key):
+    if not key:
+        return ICON_COLOURS[0]
+    return ICON_COLOURS[zlib.crc32(key.encode("utf-8")) % len(ICON_COLOURS)]
+
 
 def _png(size, bg=(11, 61, 92), fg=(255, 255, 255), dot=(64, 196, 120)):
     """A dark square, a light ring and a green dot -- pure Python."""
@@ -69,12 +92,14 @@ def _png(size, bg=(11, 61, 92), fg=(255, 255, 255), dot=(64, 196, 120)):
 _ICONS = {}
 
 
-def icon(size):
+def icon(size, key=""):
+    """The icon in the colour of the node `key` (its alias)."""
     if size not in (192, 512):
         return None
-    if size not in _ICONS:
-        _ICONS[size] = _png(size)
-    return _ICONS[size]
+    bg = icon_colour(key)
+    if (size, bg) not in _ICONS:
+        _ICONS[(size, bg)] = _png(size, bg=bg)
+    return _ICONS[(size, bg)]
 
 
 # ------------------------------------------------------------------ service worker
@@ -159,24 +184,46 @@ nav button.on{color:var(--fg);font-weight:600;box-shadow:inset 0 3px 0 var(--bar
 a{color:var(--info)}
 .back{border:0;background:none;color:#fff;font:inherit;padding:0 10px 0 0;font-size:20px}
 .warn{background:var(--yellow);color:#111;padding:8px 14px;font-size:14px}
+details.grp{margin:0 0 10px}
+details.grp>summary{list-style:none;cursor:pointer;background:var(--card);border:1px solid var(--line);
+border-radius:12px;padding:12px 14px;min-height:48px;display:flex;gap:10px;align-items:flex-start}
+details.grp>summary::-webkit-details-marker{display:none}
+details.grp>summary .chev{margin-left:auto;color:var(--mute);transition:transform .15s}
+details.grp[open]>summary .chev{transform:rotate(90deg)}
+details.grp>.in{padding:8px 0 0 12px}
+.links a{display:block;padding:8px 0;min-height:40px}
+label.f{display:block;margin:0 0 12px;font-size:14px;color:var(--mute)}
+label.f input,label.f select{display:block;width:100%;margin-top:4px;font:inherit;font-size:16px;
+padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--fg)}
+.btn{display:inline-block;border:0;border-radius:10px;background:var(--bar);color:#fff;font:inherit;
+padding:12px 18px;min-height:48px;margin:4px 8px 4px 0}
+.btn.sec{background:none;color:var(--fg);border:1px solid var(--line)}
+.big{font-size:20px;word-break:break-all;margin:6px 0 10px}
+.qr{width:200px;max-width:100%;background:#fff;padding:8px;border-radius:8px}
+.qr svg{width:100%;height:auto;display:block}
 </style>
 </head>
 <body>
 <header><div class="row" style="align-items:center">
 <button class="back" id="back" hidden aria-label="Zurück">‹</button>
-<div><h1 id="title">__SHORT__</h1><div class="sub" id="sub">…</div></div></div></header>
+<div><h1 id="title">__NAME__</h1><div class="sub" id="sub">__NODE__</div></div></div></header>
 <div class="warn" id="warn" hidden></div>
 <main id="main"><div class="card calm mute">Lade die Lage …</div></main>
 <nav id="nav">
 <button data-v="lage" class="on">Lage</button>
 <button data-v="inst">Instanzen</button>
 <button data-v="woche">Woche</button>
+<button data-v="link" id="navlink" hidden>Kurzlink</button>
 </nav>
 <script>
 "use strict";
 const KEY = 'oaap.m.lage';
-const SHORT = document.getElementById('title').textContent;
-let pic = null, who = null, view = 'lage', detail = null, stale = false;
+const NAME = document.getElementById('title').textContent;
+const NODE = document.getElementById('sub').textContent;
+const OPEN_KEY = 'oaap.m.open';
+let opened = {};
+try{opened=JSON.parse(localStorage.getItem(OPEN_KEY)||'{}')||{};}catch(e){}
+let pic = null, who = null, view = 'lage', detail = null, stale = false, sl = null, made = null;
 const $ = s => document.querySelector(s);
 function el(tag, cls, text){const e=document.createElement(tag);if(cls)e.className=cls;
   if(text!==undefined&&text!==null)e.textContent=String(text);return e;}
@@ -204,27 +251,85 @@ function renderLage(main){
   if(!u.length&&!d.length&&!c.length){
     const k=el('div','card calm');k.appendChild(el('div','','Alles ruhig'));
     k.appendChild(el('div','mute','Nichts Auffälliges, nichts anders als üblich.'));
-    main.appendChild(k);return;}
+    main.appendChild(k);storeCard(main);return;}
   if(u.length)section(main,'Auffällig',u);
   if(d.length)section(main,'Anders als üblich',d);
   if(c.length)section(main,'Kommt',c);
-  if(!u.length)main.insertBefore(el('div','card mute','Nichts Auffälliges.'),main.firstChild);}
+  if(!u.length)main.insertBefore(el('div','card mute','Nichts Auffälliges.'),main.firstChild);
+  storeCard(main);}
 function num(n){return (n===null||n===undefined)?'–':Number(n).toLocaleString('de-DE');}
 function renderInst(main){
   const ks=Object.keys(pic.instances||{});
   const order={red:0,yellow:1,green:2,grey:3};
   ks.sort((a,b)=>(order[pic.instances[a].light]-order[pic.instances[b].light])||a.localeCompare(b));
   if(!ks.length){main.appendChild(el('div','card mute','Keine Instanzen.'));return;}
-  const multi=pic.scope==='node'&&new Set(ks.map(k=>pic.instances[k].tenant)).size>1;
-  ks.forEach(k=>{const i=pic.instances[k];
+  const card=k=>{const i=pic.instances[k];
     const c=el('div','card row tap');c.appendChild(el('span','dot '+i.light));
     const t=el('div');t.style.flex='1';
     t.appendChild(el('div','',k+(i.channel==='test'?' (Test)':'')));
-    const m=[i.state_text];if(multi&&i.label)m.push(i.label);
+    const m=[i.state_text];
     if(i.views_today!==null)m.push('heute '+num(i.views_today)+(i.views_usual!==null?' (üblich '+num(i.views_usual)+')':''));
     if(i.cpu!==null)m.push('CPU '+Math.round(i.cpu)+' %');
     t.appendChild(el('div','mute',m.join(' · ')));c.appendChild(t);
-    c.onclick=()=>openDetail(k);main.appendChild(c);});}
+    c.onclick=()=>openDetail(k);return c;};
+  const tl=i=>i.label||(pic.tenants||{})[i.tenant]||i.tenant||'Knoten';
+  const groups={};ks.forEach(k=>{const g=tl(pic.instances[k]);(groups[g]=groups[g]||[]).push(k);});
+  const names=Object.keys(groups);
+  if(names.length<2){ks.forEach(k=>main.appendChild(card(k)));storeCard(main);return;}
+  // many tenants (Jörg, 29.11.): one folding group per tenant, the worst first
+  const worst=g=>Math.min(...groups[g].map(k=>order[pic.instances[k].light]));
+  names.sort((a,b)=>(worst(a)-worst(b))||a.localeCompare(b));
+  const word=['rot','gelb','grün','grau'];
+  names.forEach(g=>{const d=el('details','grp');if(opened[g])d.open=true;
+    const s=el('summary');s.appendChild(el('span','dot '+['red','yellow','green','grey'][worst(g)]));
+    const t=el('div');t.appendChild(el('div','',g));
+    const cnt=[0,0,0,0];groups[g].forEach(k=>cnt[order[pic.instances[k].light]]++);
+    const m=[groups[g].length+(groups[g].length===1?' Instanz':' Instanzen')];
+    cnt.forEach((n,x)=>{if(n&&x<2)m.push(n+' '+word[x]);});
+    t.appendChild(el('div','mute',m.join(' · ')));s.appendChild(t);s.appendChild(el('span','chev','›'));
+    d.appendChild(s);const inner=el('div','in');groups[g].forEach(k=>inner.appendChild(card(k)));d.appendChild(inner);
+    d.addEventListener('toggle',()=>{if(d.open)opened[g]=1;else delete opened[g];
+      try{localStorage.setItem(OPEN_KEY,JSON.stringify(opened));}catch(e){}});
+    main.appendChild(d);});
+  storeCard(main);}
+function storeCard(main){
+  main.appendChild(el('h2','','Store'));
+  const c=el('div','card links');
+  [['/store?care=update','Apps mit Update'],['/store?care=security','Apps mit offenen Sicherheitsmeldungen'],
+   ['/store/laeufe','Läufe (alle aktualisieren, übernehmen, neu bauen)']].forEach(x=>{
+    const a=el('a','',x[1]);a.href=x[0];c.appendChild(a);});
+  main.appendChild(c);}
+function renderLink(main){
+  // Jörg, 29.11.: posts entstehen am Handy -- den Link gleich hier machen und teilen
+  if(!sl||!sl.ok){main.appendChild(el('div','card mute',(sl&&sl.why)||'Hier lassen sich keine Kurzlinks anlegen.'));return;}
+  if(made){const c=el('div','card');c.appendChild(el('div','mute','Neuer Kurzlink'));
+    const u=el('div','big',made.url||made.message);c.appendChild(u);
+    if(made.qr){const q=el('div','qr');q.innerHTML=made.qr;c.appendChild(q);}
+    const row=el('div');row.style.marginTop='10px';
+    if(made.url&&navigator.share){const b=el('button','btn','Teilen');
+      b.onclick=()=>navigator.share({url:made.url,title:made.title||undefined}).catch(()=>null);row.appendChild(b);}
+    if(made.url){const b=el('button','btn sec','Kopieren');b.onclick=()=>{
+      (navigator.clipboard?navigator.clipboard.writeText(made.url):Promise.reject()).then(()=>{b.textContent='Kopiert';},
+        ()=>{const r=document.createRange();r.selectNodeContents(u);const s=getSelection();s.removeAllRanges();s.addRange(r);});};row.appendChild(b);}
+    const n=el('button','btn sec','Noch einen');n.onclick=()=>{made=null;render();};row.appendChild(n);
+    c.appendChild(row);c.appendChild(el('div','mute','Ziel: '+made.target));main.appendChild(c);return;}
+  const f=el('form','card');
+  const fld=(lab,inp)=>{const l=el('label','f',lab);l.appendChild(inp);f.appendChild(l);return inp;};
+  const t=document.createElement('input');t.type='url';t.required=true;t.placeholder='https://…';t.autocomplete='url';
+  t.inputMode='url';t.pattern='https://.+';fld('Ziel (https://…)',t);
+  const ti=document.createElement('input');ti.maxLength=200;ti.placeholder='z. B. Post Sommerfest';fld('Titel',ti);
+  const ch=document.createElement('select');(sl.channels||[]).forEach(x=>{const o=document.createElement('option');
+    o.value=x[0];o.textContent=x[1];if(x[0]==='social')o.selected=true;ch.appendChild(o);});fld('Kanal',ch);
+  const go=el('button','btn','Kurzlink anlegen');go.type='submit';f.appendChild(go);
+  f.appendChild(el('div','mute','Beim Kurzlinkdienst '+(sl.service||'')+'. Ein Link wird nie gelöscht, nur pausiert — im Portal.'));
+  f.onsubmit=async ev=>{ev.preventDefault();go.disabled=true;go.textContent='Lege an …';
+    try{const r=await fetch('/m/api/kurzlink',{method:'POST',credentials:'include',
+        headers:{'Content-Type':'application/json'},body:JSON.stringify({target:t.value,title:ti.value,channel:ch.value})});
+      const j=await r.json().catch(()=>({ok:false,error:'Fehler '+r.status}));
+      if(!j.ok){warn(j.error||('Fehler '+r.status));go.disabled=false;go.textContent='Kurzlink anlegen';return;}
+      warn('');made=Object.assign({title:ti.value},j);render();
+    }catch(e){warn('Keine Verbindung — nichts angelegt.');go.disabled=false;go.textContent='Kurzlink anlegen';}};
+  main.appendChild(f);}
 function renderWoche(main){
   section(main,'Anders als üblich',pic.deviations||[],'Nichts war anders als üblich.');
   section(main,'Was passiert ist',pic.happened||[],'Keine Aktionen in den letzten sieben Tagen.');}
@@ -262,11 +367,13 @@ function renderDetail(main,k){
 function render(){
   const main=$('#main');main.textContent='';
   if(!pic){main.appendChild(el('div','card calm mute','Noch keine Lage.'));return;}
-  $('#sub').textContent=(pic.label||'')+' · Stand '+hm(pic.measured)+(stale?' (offline)':'');
-  $('#back').hidden=!detail;$('#title').textContent=detail||SHORT;
+  const where=pic.scope==='node'?'ganzer Knoten':'Mandant '+(pic.label||pic.scope);
+  $('#sub').textContent=(NODE?NODE+' · ':'')+where+' · Stand '+hm(pic.measured)+(stale?' (offline)':'');
+  $('#back').hidden=!detail;$('#title').textContent=detail||NAME;
   document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.v===view));
   if(detail)return renderDetail(main,detail);
-  if(view==='lage')renderLage(main);else if(view==='inst')renderInst(main);else renderWoche(main);
+  if(view==='lage')renderLage(main);else if(view==='inst')renderInst(main);
+  else if(view==='link')renderLink(main);else renderWoche(main);
   window.scrollTo(0,0);}
 function openDetail(k){detail=k;history.pushState({d:k},'');render();}
 $('#back').onclick=()=>history.back();
@@ -274,19 +381,24 @@ window.onpopstate=()=>{detail=null;render();};
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{view=b.dataset.v;
   if(detail){detail=null;history.back();}render();});
 function warn(t){const w=$('#warn');w.hidden=!t;w.textContent=t||'';}
+const busy=()=>view==='link'&&!detail;
 async function load(){
   try{
     const r=await fetch('/m/api/lage',{credentials:'include',cache:'no-store'});
     const ct=r.headers.get('content-type')||'';
     if(r.redirected||!ct.includes('json')){warn('Anmeldung abgelaufen — bitte neu öffnen.');
-      const a=el('a','',' Anmelden');a.href='/m/';$('#warn').appendChild(a);stale=true;render();return;}
+      const a=el('a','',' Anmelden');a.href='/m/';$('#warn').appendChild(a);stale=true;if(!busy())render();return;}
     const j=await r.json();
-    if(!r.ok||!j.ok){warn(j.error||('Fehler '+r.status));stale=true;render();return;}
-    pic=j.view;who=j.who;stale=false;warn('');
+    if(!r.ok||!j.ok){warn(j.error||('Fehler '+r.status));stale=true;if(!busy())render();return;}
+    pic=j.view;who=j.who;sl=j.shortlinks||null;stale=false;warn('');
+    $('#navlink').hidden=!(sl&&sl.ok);if(view==='link'&&!(sl&&sl.ok))view='lage';
     try{localStorage.setItem(KEY,JSON.stringify({pic:pic,who:who}));}catch(e){}
     if(!pic){warn(j.note||'Die Lage wird gerade zum ersten Mal berechnet.');}
+    // the minute's reload must not wipe a link being typed or just made
+    if(view==='link'&&!detail&&sl&&sl.ok){if(pic)$('#sub').textContent=(NODE?NODE+' · ':'')+
+      (pic.scope==='node'?'ganzer Knoten':'Mandant '+(pic.label||pic.scope))+' · Stand '+hm(pic.measured);return;}
     render();
-  }catch(e){stale=true;warn('Keine Verbindung — letzte bekannte Lage.');render();}
+  }catch(e){stale=true;warn('Keine Verbindung — letzte bekannte Lage.');if(!busy())render();}
 }
 try{const s=JSON.parse(localStorage.getItem(KEY)||'null');if(s){pic=s.pic;who=s.who;stale=true;render();}}catch(e){}
 load();
@@ -299,16 +411,20 @@ if('serviceWorker' in navigator)navigator.serviceWorker.register('/m/sw.js',{sco
 """
 
 
-def page(name, short):
+def page(name, short, node="", key=""):
+    """The page; `key` colours its header like the icon (the node, or the
+    tenant) -- where am I, at a glance."""
     from html import escape
-    return (PAGE.replace("__THEME__", THEME).replace("__NAME__", escape(name))
-            .replace("__SHORT__", escape(short)))
+    return (PAGE.replace("__THEME__", colour_hex(key) if key else THEME).replace("__NAME__", escape(name))
+            .replace("__SHORT__", escape(short)).replace("__NODE__", escape(node)))
 
 
-def api_answer(view, scope, user, role, note=""):
-    """The JSON /m/api/lage returns."""
+def api_answer(view, scope, user, role, note="", shortlinks=None):
+    """The JSON /m/api/lage returns; `shortlinks` says whether the screen
+    *Kurzlink* can make one here ({ok, why, channels, service})."""
     return {"ok": True, "view": view, "note": note,
-            "who": {"user": user, "role": role, "scope": scope}}
+            "who": {"user": user, "role": role, "scope": scope},
+            "shortlinks": shortlinks or {"ok": False, "why": "", "channels": []}}
 
 
 def dumps(obj):

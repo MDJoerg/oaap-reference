@@ -16,6 +16,7 @@ Aufruf: python3 test/test_situation.py
 """
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -32,11 +33,14 @@ import appctl as m                                            # noqa: E402
 import situation                                              # noqa: E402
 
 fails = 0
+failed = []
 
 
 def ok(label, cond, detail=""):
     global fails
     fails += not cond
+    if not cond:
+        failed.append(label)
     print(f"{'PASS' if cond else 'FAIL'}  {label}")
     if not cond and detail:
         print(f"      {str(detail)[:600]}")
@@ -219,7 +223,7 @@ os.makedirs(os.path.join(m.APPS_DIR, "situation"), exist_ok=True)
 with open(os.path.join(m.APPS_DIR, "situation", "t-gone.json"), "w") as f:
     f.write("{}")
 m.backup_running_now = lambda now=None: False
-views = m.situation_write(force=True)
+views = m.situation_write(now=NOW, force=True)
 files = sorted(os.listdir(m.SITUATION_DIR))
 ok("Dateien je Bereich, ein entfernter Mandant verliert seine",
    files == sorted(["node.json", tid + ".json", "t-club.json"]), files)
@@ -231,15 +235,16 @@ ok("Verein: web läuft nicht → rot, app gehört nicht dazu",
    and any(e["text"] == "web: läuft nicht" for e in club["unusual"]), club)
 ok("Seitenstatistik gelesen (7 Tage)", club["instances"]["web"]["views_week"] == 350,
    club["instances"]["web"])
-ok("gleich danach nicht noch einmal (alle fünf Minuten)", m.situation_write() is None)
+ok("gleich danach nicht noch einmal (alle fünf Minuten)", m.situation_write(now=NOW + 60) is None)
 m.backup_running_now = lambda now=None: True
-ok("während des Backups nichts", m.situation_write(force=True) is None)
+ok("während des Backups nichts", m.situation_write(now=NOW + 600, force=True) is None)
 m.backup_running_now = lambda now=None: False
 
 print("=== Portal: /m/ ===")
 sys.path.insert(0, os.path.join(HERE, "..", "platform", "services", "portal"))
 try:
     import app as portal  # noqa: E402
+    import mobile_view as mv_mod  # noqa: E402
 except ImportError as e:
     portal = None
     print("SKIP  Portal (Flask fehlt):", e)
@@ -262,7 +267,7 @@ if portal is not None:
     html = r.get_data(as_text=True)
     ok("Seite: Manifest mit Anmeldung (use-credentials), kein fremdes Skript",
        r.status_code == 200 and 'crossorigin="use-credentials"' in html
-       and "<script src" not in html and "https://" not in html, html[:300])
+       and "<script src" not in html and not re.search(r"(src|href)=.https?:", html), html[:300])
     r = get("/m/manifest.webmanifest", "root", "server_admin")
     man = json.loads(r.get_data(as_text=True))
     ok("Manifest: Bereich /m/, eigenständig, zwei Symbole",
@@ -273,6 +278,29 @@ if portal is not None:
     r = get("/m/sw.js", "root", "server_admin")
     ok("Service Worker: JavaScript, fasst /m/api nicht an",
        "javascript" in r.headers["Content-Type"] and "/m/api/" in r.get_data(as_text=True))
+
+    # Where am I (Jörg, 29.11.): the node's alias for its operators only
+    portal.node_identity_view = lambda: {"alias": "oaapx07", "alias_set": True}
+    html = get("/m/", "root", "server_admin").get_data(as_text=True)
+    man = json.loads(get("/m/manifest.webmanifest", "root", "server_admin").get_data(as_text=True))
+    ok("server_admin: Knotenalias in Titel, Kopfzeile und Name unter dem Symbol",
+       "<title>Lage · oaapx07</title>" in html and 'id="sub">oaapx07<' in html
+       and man["short_name"] == "oaapx07" and man["name"] == "Lage · oaapx07", man)
+    html = get("/m/", "vera", "tenant_admin").get_data(as_text=True)
+    man = json.loads(get("/m/manifest.webmanifest", "vera", "tenant_admin").get_data(as_text=True))
+    ok("tenant_admin: sein Mandant im Namen, der Knotenalias nirgends",
+       "oaapx07" not in html and "oaapx07" not in json.dumps(man)
+       and man["name"].startswith("Lage · ") and man["name"] != "OAAP Lage", man)
+    i_root = get("/m/icon-192.png", "root", "server_admin").get_data()
+    i_vera = get("/m/icon-192.png", "vera", "tenant_admin").get_data()
+    ok("Symbol: Farbe je Ort (Knoten des Betreibers, Mandant der Verwalterin)",
+       i_root != i_vera and i_root[1:4] == b"PNG")
+    html = get("/m/", "root", "server_admin").get_data(as_text=True)
+    ok("Kopfzeile in der Farbe des Knotens", mv_mod.colour_hex("oaapx07") in html
+       and mv_mod.colour_hex("oaapx07") != mv_mod.colour_hex("oaapx01"))
+    ok("zwei Knoten, zwei Farben", mv_mod.icon_colour("oaapx01") != mv_mod.icon_colour("oaapx02"))
+    ok("Seite: Gruppen je Mandant aufklappbar, Sprung in den Store",
+       "details.grp" in html and "/store?care=update" in html and "/store/laeufe" in html)
 
     j = get("/m/api/lage", "root", "server_admin").get_json()
     ok("server_admin am Knoten: Sicht node mit beiden Instanzen",
@@ -294,6 +322,58 @@ if portal is not None:
     j = get("/m/api/lage", "root", "server_admin").get_json()
     ok("noch keine Lage: ok, ohne Sicht, mit Hinweis", j["ok"] and j["view"] is None and j["note"], j)
 
+    # The phone makes short links (Jörg, 29.11.): tenant_admin, at the tenant's service
+    print("=== Portal: Kurzlink vom Handy ===")
+    portal.REGISTRY = m.REGISTRY
+    j = get("/m/api/lage", "vera", "tenant_admin").get_json()
+    ok("ohne Kurzlinkdienst: kein Knopf, mit Satz", j["shortlinks"]["ok"] is False
+       and "Kurzlinkdienst" in j["shortlinks"]["why"], j["shortlinks"])
+    t = m.load_tenants()
+    t["t-club"]["shortlinks"] = {"instance": "web"}
+    m.save_tenants(t)
+    j = get("/m/api/lage", "vera", "tenant_admin").get_json()
+    ok("mit Kurzlinkdienst: Knopf und Kanäle", j["shortlinks"]["ok"] is True
+       and ["social", "Soziale Medien"] in j["shortlinks"]["channels"], j["shortlinks"])
+    j = get("/m/api/lage", "root", "server_admin").get_json()
+    ok("server_admin am Knoten: keine Kurzlinks (je Mandant)", j["shortlinks"]["ok"] is False, j["shortlinks"])
+    SENT = []
+
+    def fake_queue(name, payload, wait):
+        SENT.append((name, payload))
+        return {"ok": True, "message": f"new short link https://go.verein.de/v/ab12 -> {payload['target']}"}
+    portal._queue_and_wait = fake_queue
+
+    def post(user, roles, body, origin=None):
+        h = {"X-OAAP-User": user, "X-OAAP-Roles": roles}
+        if origin:
+            h["Origin"] = origin
+        return c.post("/m/api/kurzlink", json=body, headers=h)
+    r = post("vera", "tenant_admin", {"target": "https://verein.de/fest", "title": " Post  Fest ",
+                                      "channel": "social"})
+    j = r.get_json()
+    ok("tenant_admin legt an: Link, QR, beim Dienst als Quelle",
+       r.status_code == 200 and j["ok"] and j["url"] == "https://go.verein.de/v/ab12"
+       and j["qr"].startswith("<svg") and SENT and SENT[-1][0] == "web"
+       and SENT[-1][1] == {"action": "shortlinks", "op": "create", "target": "https://verein.de/fest",
+                           "channel": "social", "title": "Post Fest"}, (r.status_code, j, SENT))
+    n = len(SENT)
+    ok("fremde Herkunft: 403, nichts angelegt",
+       post("vera", "tenant_admin", {"target": "https://x.de"}, origin="https://evil.example").status_code == 403
+       and len(SENT) == n)
+    ok("ohne Verwalterrolle: 403", post("uli", "user", {"target": "https://x.de"}).status_code == 403
+       and len(SENT) == n)
+    ok("server_admin am Knoten: 409 mit Satz",
+       post("root", "server_admin", {"target": "https://x.de"}).status_code == 409 and len(SENT) == n)
+    ok("Ziel ohne https: 400", post("vera", "tenant_admin", {"target": "http://x.de"}).status_code == 400)
+    ok("unbekannter Kanal: 400",
+       post("vera", "tenant_admin", {"target": "https://x.de", "channel": "fax"}).status_code == 400
+       and len(SENT) == n)
+    portal._queue_and_wait = lambda name, payload, wait: {"ok": False, "message": "the target must be an https:// address"}
+    r = post("vera", "tenant_admin", {"target": "https://x.de"})
+    ok("Absage des Dienstes kommt als Satz an", r.status_code == 422 and "https" in r.get_json()["error"])
+    html = get("/m/", "vera", "tenant_admin").get_data(as_text=True)
+    ok("Seite: Bildschirm Kurzlink mit Teilen", 'id="navlink"' in html and "navigator.share" in html)
+
 print("=== Der Test beißt ===")
 saved = situation.views_today
 situation.views_today = lambda stats, now: (400, None, 0)
@@ -309,5 +389,7 @@ if portal is not None:
        j["who"]["scope"] == "node")
 situation.pick = saved
 
+for f in failed:
+    print("FAILED:", f)
 print(f"\n{'OK' if not fails else f'{fails} FAIL'}")
 sys.exit(1 if fails else 0)

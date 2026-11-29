@@ -144,7 +144,18 @@ def tile_entry(inst, roles):
     tile that answers 403 on click. So: if the root route lets this caller
     in (or is public, or the app declares no root route), the tile opens the
     root as always; otherwise the first route, in manifest order, that does.
-    Display only -- the gateway checks every request regardless."""
+    Display only -- the gateway checks every request regardless.
+
+    Manifest 0.25: an app that says where a person enters (`open`) is opened
+    there -- the first entry whose roles meet the caller's (no roles:
+    everyone). The Wegweiser's root is its public redirect (Jörg, 29.11.).
+    An entry nobody may take leaves the rule above."""
+    for e in inst.get("open") or []:
+        if not isinstance(e, dict):
+            continue
+        allowed = set(e.get("roles") or [])
+        if not allowed or roles & allowed:
+            return str(e.get("path") or "").strip("/")
     routes = [r for r in (inst.get("routes") or []) if isinstance(r, dict)]
     root = next((r for r in routes if (r.get("path") or "/").rstrip("/") == ""), None)
     if root is None:

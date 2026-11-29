@@ -10956,7 +10956,8 @@ def instances_page():
         st = _sleep_status(inst) or probed.get(name) or ("unknown", "Unbekannt", "")
         rows.append({
             "key": name, "name": local_name(name, inst),
-            "url": _site_url(name, inst),
+            # where a person enters (manifest 0.25 `open`, else the root)
+            "url": _site_url(name, inst) + iv.tile_entry(inst, caller_roles()),
             "status": {"state": st[0], "label": st[1], "detail": st[2]},
             "maintenance": bool(inst.get("maintenance")),
             "app_name": inst.get("app_name", name),
@@ -20413,14 +20414,42 @@ import situation  # noqa: E402  (RFC-0142 §2: the picture's rules, shared with 
 SITUATION_DIR = "/apps-registry/situation"
 
 
+def _mobile_node():
+    """The node's alias (or its hostname) -- where the phone is (Jörg,
+    29.11.: „die Aufnahme des Alias des knotens wäre schön“). For the
+    node's operators only, like the portal's header: it is how WE call
+    the node, and a tenant's people do not see it."""
+    if not (caller_roles() & {"server_admin", "support"}):
+        return ""
+    try:
+        return node_identity_view().get("alias") or ""
+    except Exception:  # noqa: BLE001 -- a name is a courtesy, never a failure
+        return ""
+
+
 def _mobile_names():
-    """(name, short name) of the installed app -- a tenant's place names
-    its tenant (D8: a club's people install "their" app)."""
+    """(name, short name, node) of the installed app. A tenant's place
+    names its tenant (D8: a club's people install "their" app); at the
+    node's address the operator's app names the node, a tenant_admin's
+    their tenant. The short name is the one under the icon."""
+    node = _mobile_node()
     tid = host_tenant_scope(request.host)[0]
+    if not tid and not node:
+        tid = caller_scope()[1] or ""
     if tid:
         t = tenant_name(tid) or tenant_label(tid) or "Lage"
-        return f"Lage · {t}", t[:14]
-    return "OAAP Lage", "Lage"
+        # under the icon: the name when it fits, else the short label
+        short = t if len(t) <= 12 else (tenant_label(tid) or t)[:12]
+        return f"Lage · {t}", short, node
+    if node:
+        return f"Lage · {node}", node[:12], node
+    return "OAAP Lage", "Lage", node
+
+
+def _mobile_icon_key():
+    """The icon's colour: the node for its operators, else the tenant --
+    two places on one phone, two colours; no name in it."""
+    return _mobile_node() or host_tenant_scope(request.host)[0] or caller_scope()[1] or ""
 
 
 def situation_view(scope):
@@ -20443,16 +20472,16 @@ def mobile_root():
 
 @app.get("/m/")
 def mobile_page():
-    name, short = _mobile_names()
-    resp = make_response(mv.page(name, short))
+    name, short, node = _mobile_names()
+    resp = make_response(mv.page(name, short, node, _mobile_icon_key()))
     resp.headers["Content-Type"] = "text/html; charset=utf-8"
     return _mobile_no_store(resp)
 
 
 @app.get("/m/manifest.webmanifest")
 def mobile_manifest():
-    name, short = _mobile_names()
-    resp = make_response(mv.dumps(mv.manifest(name, short)))
+    name, short, _node = _mobile_names()
+    resp = make_response(mv.dumps(mv.manifest(name, short, _mobile_icon_key())))
     resp.headers["Content-Type"] = "application/manifest+json; charset=utf-8"
     return _mobile_no_store(resp)
 
@@ -20466,7 +20495,7 @@ def mobile_worker():
 
 @app.get("/m/icon-<int:size>.png")
 def mobile_icon(size):
-    data = mv.icon(size)
+    data = mv.icon(size, _mobile_icon_key())
     if data is None:
         return "", 404
     resp = make_response(data)
@@ -20486,6 +20515,80 @@ def mobile_lage():
     else:
         view = situation_view(scope)
         note = "" if view else "Die Lage wird alle fünf Minuten berechnet — gleich noch einmal."
-        resp = make_response(mv.dumps(mv.api_answer(view, scope, caller_name(), role, note)))
+        resp = make_response(mv.dumps(mv.api_answer(view, scope, caller_name(), role, note,
+                                                     shortlinks=_mobile_shortlinks(scope))))
     resp.headers["Content-Type"] = "application/json; charset=utf-8"
     return _mobile_no_store(resp)
+
+
+# --- the phone makes short links (Jörg, 29.11.: „social media posts oft
+# direkt auf dem Smartphone entstehen … Als erste Stufe … das erzeugen von
+# links dem tenant_admin zu erlauben“). The tenant's short-link service
+# (RFC-0144 §1) makes the link with ITSELF as the source -- the same spool
+# action and the same rule as the tab *Kurzlinks* on its instance page;
+# the host judges again. A link is per tenant, so the node's view makes none.
+
+_MOBILE_LINK_RE = re.compile(r"^new short link (https?://\S+) -> ")
+
+
+def _mobile_shortlinks(scope):
+    """{ok, why, channels} for the app's screen *Kurzlink*."""
+    out = {"ok": False, "why": "", "channels": [list(c) for c in SHORTLINK_CHANNELS if c[0]]}
+    if not scope or scope == "node":
+        out["why"] = ("Kurzlinks entstehen je Mandant — öffne die App am Ort des Mandanten "
+                      "oder als dessen Verwalter.")
+        return out
+    sl = str(((load_tenants().get(scope) or {}).get("shortlinks") or {}).get("instance") or "")
+    if not sl or not load_instances().get(sl):
+        out["why"] = ("Dieser Mandant hat keinen Kurzlinkdienst — im Portal unter "
+                      "Mandant → Kurzlinks einen wählen.")
+        return out
+    out.update(ok=True, service=local_name(sl, load_instances()[sl]))
+    return out
+
+
+def _mobile_json(obj, status=200):
+    resp = make_response(mv.dumps(obj), status)
+    resp.headers["Content-Type"] = "application/json; charset=utf-8"
+    return _mobile_no_store(resp)
+
+
+@app.post("/m/api/kurzlink")
+def mobile_shortlink():
+    """Create one short link at the tenant's service: {target, title, channel}
+    -> {ok, url, target, qr} or {ok: false, error}."""
+    if not _same_origin():
+        return _mobile_json({"ok": False, "error": "Zugriff verweigert: fremde Herkunft."}, 403)
+    role, mine = caller_scope()
+    scope, refusal = situation.pick(role, mine, host_tenant_scope(request.host)[0], load_tenants())
+    if refusal:
+        return _mobile_json({"ok": False, "error": refusal}, 403)
+    avail = _mobile_shortlinks(scope)
+    if not avail["ok"]:
+        return _mobile_json({"ok": False, "error": avail["why"]}, 409)
+    sl = str(load_tenants()[scope]["shortlinks"]["instance"])
+    body = request.get_json(silent=True) or {}
+    target = str(body.get("target") or "").strip()[:2000]
+    if not target.startswith("https://"):
+        return _mobile_json({"ok": False, "error": "Das Ziel muss mit https:// beginnen."}, 400)
+    channel = str(body.get("channel") or "").strip()[:10]
+    if channel not in _SHORTLINK_CHANNEL_TITLE:
+        return _mobile_json({"ok": False, "error": "Unbekannter Kanal."}, 400)
+    payload = {"action": "shortlinks", "op": "create", "target": target, "channel": channel,
+               "title": " ".join(str(body.get("title") or "").split())[:200]}
+    denied = require_instance_may(sl, bindings.action("shortlinks", payload, caller_name()))
+    if denied:
+        text = denied[0] if isinstance(denied, tuple) else "Zugriff verweigert."
+        return _mobile_json({"ok": False, "error": str(text)}, 403)
+    res = _queue_and_wait(sl, payload, SHORTLINKS_WAIT)
+    if res is None:
+        return _mobile_json({"ok": False, "error": "Der Knoten hat noch nicht geantwortet — "
+                                                   "der Link steht gleich im Portal."}, 504)
+    if not res.get("ok"):
+        return _mobile_json({"ok": False, "error": str(res.get("message") or
+                                                       "Der Kurzlinkdienst hat abgelehnt.")[:400]}, 422)
+    hit = _MOBILE_LINK_RE.match(str(res.get("message") or ""))
+    url = hit.group(1) if hit else ""
+    svg = qr.svg(qr.encode(url), scale=6) if url else ""
+    return _mobile_json({"ok": True, "url": url, "target": target, "qr": svg,
+                         "message": "" if url else str(res.get("message") or "")})

@@ -6551,7 +6551,7 @@ def _read_file(path):
 # node already in the field, or every extension to the format becomes a
 # flag day for the whole fleet.
 MANIFEST_MAJOR = 0
-MANIFEST_MINOR = 24     # 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
+MANIFEST_MINOR = 25     # 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
                         # 0.3 adds data_model/contributes/consumes
                         # (RFC-0031 Schritt 2, oaap.data.model 0.1);
                         # 0.4 adds launchpad.group/embeddable
@@ -17941,6 +17941,11 @@ def validate_manifest(m):
         if "provides" in m and (not isinstance(m["provides"], list)
                                 or any(not isinstance(x, str) for x in m["provides"])):
             errs.append("provides: a list of names, e.g. [shortlinks]")
+        # Manifest 0.25: where a person enters the app from the portal (Jörg,
+        # 29.11.: the Wegweiser's root is the public redirect and shows
+        # nothing). Display only -- the gateway judges every request.
+        if "open" in m:
+            errs.extend(open_errors(m["open"]))
         # Manifest 0.21 (oaap.events.bus 0.1, RFC-0127): the events the app
         # publishes and wants. Here without the package (every schema
         # stands in as an empty object); install checks the files too
@@ -19537,6 +19542,38 @@ def _people_issue_key(name, tenant_id):
 SHORTLINKS_SCOPE = "oaap.shortlinks"
 SHORTLINKS_PRINCIPAL = "platform:shortlinks"
 SHORTLINKS_CONTRACT = "oaap.work.shortlinks"
+# Manifest 0.25: `open` -- where a person enters the app from the portal
+# (tile, instance list): a list of {path, roles?}; the portal takes the
+# first entry whose roles meet the caller's (no roles: everyone). A path is
+# an app path, never an address; the gateway still judges every request.
+OPEN_ROLES = ("admin", "keyuser", "user")
+OPEN_PATH_RE = re.compile(r"^/[A-Za-z0-9._~\-/]{0,199}$")
+
+
+def open_errors(val):
+    if not isinstance(val, list) or not val or len(val) > 8:
+        return ["open: a list of 1 to 8 entries {path, roles}"]
+    errs = []
+    for e in val:
+        if not isinstance(e, dict) or set(e) - {"path", "roles"} or "path" not in e:
+            errs.append("open: each entry {path, roles?}")
+            continue
+        if not isinstance(e["path"], str) or not OPEN_PATH_RE.match(e["path"]) or ".." in e["path"]:
+            errs.append(f"open: '{e.get('path')}' is no app path (/..., no host, no '..')")
+        roles = e.get("roles", [])
+        if not isinstance(roles, list) or any(r not in OPEN_ROLES for r in roles):
+            errs.append("open.roles: a list of " + ", ".join(OPEN_ROLES))
+    return errs
+
+
+def open_of(m):
+    """The declared entries, or [] -- only well-formed ones reach here."""
+    val = m.get("open")
+    if not isinstance(val, list) or open_errors(val):
+        return []
+    return [{"path": e["path"], "roles": list(e.get("roles") or [])} for e in val]
+
+
 # What an app may offer under `provides:` (Manifest 0.24). A list, so the
 # next contract is one more word, not a new key.
 OFFERS = ("shortlinks",)
@@ -31130,6 +31167,8 @@ def _install_from_dir(pkg, args, source):
         # the app offers to its tenant (the tenant names one provider, §1).
         "shortlinks_create": shortlinks_wanted(m),
         "provides": provides_of(m),
+        # Manifest 0.25: where the portal opens the app, per role.
+        "open": open_of(m),
         "docs_sources": docs_publish.docs_sources_wanted(m),
         # Manifest 0.20 (RFC-0119): the folder of its assistant templates.
         "assistant_templates": app_templates.folder_of(m),

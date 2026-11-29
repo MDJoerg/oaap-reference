@@ -49,13 +49,23 @@ ok("provides_of: nur bekannte Angebote, sortiert; Unbekanntes ueberhoert",
    a.provides_of({"provides": ["shortlinks", "teleport"]}) == ["shortlinks"]
    and a.provides_of({"provides": "shortlinks"}) == [] and a.provides_of({}) == [])
 ok("die Plattform liest Manifest 0.24", a.MANIFEST_MINOR >= 24)
+ok("open_of: Manifest 0.25, Pfad und Rollen",
+   a.open_of({"open": [{"path": "/admin", "roles": ["admin"]}, {"path": "/manage"}]})
+   == [{"path": "/admin", "roles": ["admin"]}, {"path": "/manage", "roles": []}]
+   and a.open_of({}) == [])
+ok("open_errors: keine Adresse, kein '..', keine fremde Rolle, keine leere Liste",
+   bool(a.open_errors([{"path": "https://x.de/"}])) and bool(a.open_errors([{"path": "/a/../b"}]))
+   and bool(a.open_errors([{"path": "/a", "roles": ["server_admin"]}])) and bool(a.open_errors([]))
+   and bool(a.open_errors([{"path": "/a", "host": "x"}])) and not a.open_errors([{"path": "/manage"}]))
+ok("open_of nimmt nichts Fehlerhaftes", a.open_of({"open": [{"path": "/../x"}]}) == [])
 vsrc = inspect.getsource(a.validate_manifest)
 ok("validate_manifest prueft beide Bloecke (create nur true/false, provides nur Liste von Namen)",
    "shortlinks.create: true or false" in vsrc and "shortlinks: an object with 'create' only" in vsrc
    and "provides: a list of names" in vsrc)
 src_all = open(os.path.join(PLATFORM, "appctl.py"), encoding="utf-8").read()
 ok("die Registry merkt sich Bedarf und Angebot bei jeder Installation",
-   '"shortlinks_create": shortlinks_wanted(m)' in src_all and '"provides": provides_of(m)' in src_all)
+   '"shortlinks_create": shortlinks_wanted(m)' in src_all and '"provides": provides_of(m)' in src_all
+   and '"open": open_of(m)' in src_all and 'errs.extend(open_errors(m["open"]))' in src_all)
 
 print("\n=== Schluessel und Tuer ===")
 ok("Scope, Adresse, reserviert, Instanzschluessel",

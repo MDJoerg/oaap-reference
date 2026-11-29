@@ -333,5 +333,22 @@ ok("the portal appends it to the tile's address",
    in open(os.path.join(HERE, "..", "platform", "services", "portal", "app.py"),
            encoding="utf-8").read())
 
+# Manifest 0.25 `open` (Jörg, 29.11.: the Wegweiser's root is the public redirect)
+WW = [{"path": "/admin", "roles": ["admin"]}, {"path": "/manage", "roles": ["user"]},
+      {"path": "/", "roles": ["public"]}]
+WW_OPEN = [{"path": "/admin", "roles": ["admin"]}, {"path": "/manage", "roles": []}]
+ok("open: an administrator enters at /admin",
+   iv.tile_entry(dict(inst(routes=WW), open=WW_OPEN), {"admin", "user"}) == "admin")
+ok("open: everyone else at /manage (an entry without roles is for everyone)",
+   iv.tile_entry(dict(inst(routes=WW), open=WW_OPEN), {"user"}) == "manage")
+ok("without open the public root stays the target (the old behaviour, the bug)",
+   iv.tile_entry(inst(routes=WW), {"admin"}) == "")
+ok("open that nobody may take: the route rule decides",
+   iv.tile_entry(dict(inst(routes=WW), open=[{"path": "/x", "roles": ["keyuser"]}]), {"user"}) == "")
+ok("the instance list opens there too",
+   "_site_url(name, inst) + iv.tile_entry(inst, caller_roles())"
+   in open(os.path.join(HERE, "..", "platform", "services", "portal", "app.py"),
+           encoding="utf-8").read())
+
 print(f"\n{'ALL PASS' if not fails else str(fails) + ' FAILURES'}")
 sys.exit(1 if fails else 0)
