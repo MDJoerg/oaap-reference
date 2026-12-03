@@ -23220,6 +23220,12 @@ _COPY_IDENTITY = "copy_headers " + " ".join(IDENTITY_HEADERS)
 # _site_identity_stale knows this line -- without it every update since
 # 0.1.383 called external.caddy stale and rewrote it (found 2026-11-28).
 _COPY_GATE = _COPY_IDENTITY + " X-OAAP-Gate-Access X-OAAP-Gate-Label"
+# RFC-0142 stage 2b: the phone's /m/api door copies one header more -- the
+# origin of the app a foreign pairing lives in (identity's /verify sets it
+# for such a token only). Only the portal behind that door reads it.
+DEVICE_ORIGIN_HEADER = "X-OAAP-Device-Origin"
+DEVICE_PREFLIGHT = "/auth/device/preflight"
+_COPY_DEVICE = _COPY_IDENTITY + " " + DEVICE_ORIGIN_HEADER
 
 # Names in the platform's namespace that the platform NEVER sets on a
 # request to an app (oaap.core.identity 2.6: no X-OAAP-Groups exists or
@@ -23299,7 +23305,9 @@ def _site_identity_stale(body):
               and ln not in {f"request_header -{h}" for h in COUPLE_HEADERS}
               and ln not in ("request_header -X-OAAP-Act-Token",
                              "request_header -X-OAAP-Act-Assertion",
-                             f"request_header -{MCP_DISCOVER_HEADER}")
+                             f"request_header -{MCP_DISCOVER_HEADER}",
+                             # RFC-0142 stage 2b: the /m/api door's own
+                             f"request_header -{DEVICE_ORIGIN_HEADER}")
               and ln not in not_platform}
     if strips and strips != {f"request_header -{h}" for h in IDENTITY_HEADERS}:
         return True
@@ -23310,7 +23318,8 @@ def _site_identity_stale(body):
     bodies = sum(1 for ln in lines if ln.startswith(CASES_MARKER))
     if any(lines.count(s) < bodies for s in not_platform):
         return True
-    return any(ln.startswith("copy_headers ") and ln not in (_COPY_IDENTITY, _COPY_GATE)
+    return any(ln.startswith("copy_headers ")
+               and ln not in (_COPY_IDENTITY, _COPY_GATE, _COPY_DEVICE)
                for ln in lines)
 
 
@@ -24275,13 +24284,29 @@ def mobile_routes(indent="\t"):
     lines += strip_identity(i + "\t")
     lines.append(f"{i}\treverse_proxy portal:8000")
     lines.append(f"{i}}}")
+    # RFC-0142 stage 2b: an app of another node calls here with a foreign
+    # pairing's token. Its browser asks first (OPTIONS, no token): identity
+    # answers CORS for a paired origin only. The call itself: /verify names
+    # that origin in one header, copied here and nowhere else, so the
+    # portal answers CORS for exactly it. A client's own copy is struck
+    # first -- request_header runs after forward_auth at one level, so the
+    # strike stands outside the inner handle.
     lines.append(f"{i}handle /m/api/* {{")
-    lines.append(f"{i}\tforward_auth identity:8000 {{")
-    lines.append(f"{i}\t\turi /verify?device=1")
-    lines.append(f"{i}\t\t" + _COPY_IDENTITY)
-    lines += [i + x[1:] for x in _AUTH_NO_UPGRADE]
+    lines.append(f"{i}\trequest_header -{DEVICE_ORIGIN_HEADER}")
+    lines.append(f"{i}\t@m_api_preflight method OPTIONS")
+    lines.append(f"{i}\thandle @m_api_preflight {{")
+    lines += strip_identity(i + "\t\t")
+    lines.append(f"{i}\t\trewrite * {DEVICE_PREFLIGHT}")
+    lines.append(f"{i}\t\treverse_proxy identity:8000")
     lines.append(f"{i}\t}}")
-    lines.append(f"{i}\treverse_proxy portal:8000")
+    lines.append(f"{i}\thandle {{")
+    lines.append(f"{i}\t\tforward_auth identity:8000 {{")
+    lines.append(f"{i}\t\t\turi /verify?device=1")
+    lines.append(f"{i}\t\t\t" + _COPY_DEVICE)
+    lines += [i + "\t" + x[1:] for x in _AUTH_NO_UPGRADE]
+    lines.append(f"{i}\t\t}}")
+    lines.append(f"{i}\t\treverse_proxy portal:8000")
+    lines.append(f"{i}\t}}")
     lines.append(f"{i}}}")
     return lines
 

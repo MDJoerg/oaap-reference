@@ -24,7 +24,7 @@ import uuid
 from datetime import timedelta
 import urllib.error
 import urllib.request
-from urllib.parse import parse_qs, quote, urlencode
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from datetime import datetime, timezone
 
@@ -2469,8 +2469,14 @@ def verify():
             return _other_tenant_refusal(user)
     # Spec 2.11: an assertion says a PERSON is at the screen. A key is not
     # that, whoever it belongs to, so it gets the header empty.
-    return "", 204, identity_headers(
-        user, "" if _method == "key" else request.args.get("instance", ""))
+    hdrs = identity_headers(user, "" if _method == "key" else request.args.get("instance", ""))
+    # RFC-0142 §4a, stage 2b: a phone paired from another node's app. The
+    # gateway's /m/api door copies this one header to the portal, which
+    # answers CORS for exactly this origin -- no other caller has it.
+    home = (getattr(g, "device", None) or {}).get("home", "") if _method == "device" else ""
+    if home:
+        hdrs[DEVICE_ORIGIN_HEADER] = home
+    return "", 204, hdrs
 
 
 @app.get("/agent-assertion")
@@ -6239,6 +6245,10 @@ if os.environ.get("OAAP_IDENTITY_BUS_LOOP", "1") == "1" and INTERNAL_KEY:
 # resolve_principal).
 
 DEVICES_FILE = os.path.join(DATA_DIR, "devices.json")
+# stage 2b: the header /verify answers for a foreign pairing (appctl copies
+# it at the /m/api door only), and the preflight that door forwards
+DEVICE_ORIGIN_HEADER = "X-OAAP-Device-Origin"
+DEVICE_PREFLIGHT = "/auth/device/preflight"
 DEVICES_LOCK_FILE = os.path.join(DATA_DIR, "devices.lock")
 # last_seen is written at most this often per device -- a phone polls
 # every minute, and the store is a file
@@ -6298,6 +6308,7 @@ def _by_device(token):
             d = devices.find(store, dev["id"])
             if d is not None:
                 d["last_seen"] = now
+    g.device = dev
     return user, "device", None
 
 
@@ -6394,6 +6405,9 @@ def device_pair():
                                                    "in einer Minute noch einmal."}, 429)
     now = time.time()
     host = _device_host()
+    home, why = _device_home(host)
+    if why:
+        return _device_json({"ok": False, "error": why}, 400)
     users = load_users()
     with devices_rw() as store:
         entry, why = devices.redeem(store, body.get("code"), host, now)
@@ -6406,19 +6420,87 @@ def device_pair():
         try:
             dev, token = devices.new_device(
                 store, entry, body.get("name"), str(body.get("key") or ""),
-                resolve_tenant(user.get("tenant")) or "", now)
+                resolve_tenant(user.get("tenant")) or "", now, home=home)
         except ValueError as e:
             return _device_json({"ok": False, "error": str(e)}, 400)
-        challenge = devices.passkey_challenge(dev, now)
+        # a passkey is bound to its domain: an app of another node cannot
+        # make one for this node (§4a) -- its actions confirm at home
+        challenge = "" if home else devices.passkey_challenge(dev, now)
     _login_succeeded(brake)
     audit("device.pair", dev["tenant"], dev["user"], who=dev["user"], role="self",
-          detail=f"device {dev['id']} ({dev['name']}) at {host}")
+          detail=f"device {dev['id']} ({dev['name']}) at {host}"
+                 + (f", in the app of {home}" if home else ""))
     return _device_json({
         "ok": True, "device": dev["id"], "token": token,
         "expires": devices.iso(dev["session"]["expires"]), "who": _device_who(user, dev),
-        "passkey": {"challenge": challenge, "rp": host, "user_handle": devices.user_handle(dev),
-                    "name": user["username"],
-                    "display_name": user.get("display_name") or user["username"]}})
+        "home": home,
+        "passkey": None if home else {
+            "challenge": challenge, "rp": host, "user_handle": devices.user_handle(dev),
+            "name": user["username"],
+            "display_name": user.get("display_name") or user["username"]}})
+
+
+def _device_home(host):
+    """('' | the app's origin, why): a pairing request from this node's own
+    page has no foreign origin; one from another node's app (stage 2b)
+    must come from an https origin, which the pairing then records."""
+    origin = request.headers.get("Origin", "").strip()
+    if not origin or origin.lower() == "null":
+        return "", ""
+    try:
+        ohost = (urlsplit(origin).hostname or "").lower()
+    except ValueError:
+        ohost = ""
+    if ohost == host:
+        return "", ""
+    home = devices.origin_of(origin)
+    if not home:
+        return "", "Die App stammt von keiner https-Adresse -- so lässt sie sich nicht koppeln."
+    return home, ""
+
+
+def _device_origin():
+    """The Origin of a call from another node's app, or ''."""
+    o = devices.origin_of(request.headers.get("Origin", ""))
+    if not o or o.split("://", 1)[1].split(":")[0] == _device_host():
+        return ""
+    return o
+
+
+def _device_cors(resp, origin):
+    resp.headers["Access-Control-Allow-Origin"] = origin
+    resp.vary.add("Origin")
+    resp.headers["Access-Control-Allow-Methods"] = "GET, POST"
+    resp.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
+    resp.headers["Access-Control-Max-Age"] = "600"
+    return resp
+
+
+@app.after_request
+def device_cors(resp):
+    """The phone's own doors (/auth/device/*) answer an app of another
+    node (stage 2b, B10): each of them wants a code, a signature or a
+    token, never a cookie -- no Allow-Credentials, so a cookie never
+    rides along. /m/api is stricter: the paired origins only (preflight
+    below, the answer through /verify's header)."""
+    if not request.path.startswith("/auth/device/") or request.path == DEVICE_PREFLIGHT:
+        return resp
+    origin = _device_origin()
+    return _device_cors(resp, origin) if origin else resp
+
+
+@app.route(DEVICE_PREFLIGHT, methods=["GET", "OPTIONS"])
+def device_preflight():
+    """The gateway's /m/api door sends a browser's preflight here: an
+    origin that holds a live pairing gets its CORS answer, any other
+    nothing (and the browser stops before the call)."""
+    resp = make_response("", 204)
+    resp.headers["Cache-Control"] = "no-store"
+    origin = _device_origin()
+    if origin and origin in devices.home_origins(load_devices()):
+        _device_cors(resp, origin)
+    resp.vary.add("Origin")
+    return resp
 
 
 def _device_bearer():
@@ -6481,6 +6563,27 @@ def device_renew():
     return _device_json({"ok": True, "token": token,
                          "expires": devices.iso(dev["session"]["expires"]),
                          "who": _device_who(user, dev)})
+
+
+@app.post("/auth/device/foreign")
+def device_foreign():
+    """{foreign: [{host, user}]}: the home app reports its pairings with
+    other nodes -- the page *Geräte* lists them as a reminder (§4a: a lost
+    phone means one tap per node)."""
+    dev, refusal = _device_bearer()
+    if refusal:
+        return refusal
+    if dev.get("home"):
+        return _device_json({"ok": False, "error": "Das meldet nur die App am eigenen Knoten."},
+                            400)
+    items = (request.get_json(force=True, silent=True) or {}).get("foreign")
+    if not isinstance(items, list):
+        return _device_json({"ok": False, "error": "foreign muss eine Liste sein."}, 400)
+    with devices_rw() as store:
+        d = devices.find(store, dev["id"])
+        devices.set_foreign(d, items, time.time())
+        out = list(d.get("foreign") or [])
+    return _device_json({"ok": True, "foreign": out})
 
 
 @app.post("/auth/device/forget")

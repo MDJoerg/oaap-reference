@@ -274,6 +274,10 @@ let all = {}, pairCode = '', pkOpt = {}, cookieOk = null, fromAll = false;
 const $ = s => document.querySelector(s);
 function saveIds(){try{localStorage.setItem(IDS_KEY,JSON.stringify(ids));localStorage.setItem(ACT_KEY,active);}catch(e){}}
 function cur(){return ids.find(x=>x.id===active)||null;}
+// stage 2b: an identity of another node carries that node's address (base);
+// at home base is '' and every path stays relative
+const at=(p,path)=>((p&&p.base)||'')+path;
+const hostOf=b=>{try{return new URL(b).host;}catch(e){return '';}};
 const PAL=['#1565c0','#6a1b9a','#00695c','#ad1457','#ef6c00','#4e342e','#37474f','#2e7d32'];
 function idColour(p){let h=0;const t=(p.user||'')+'|'+(p.tenant||'')+'|'+(p.id||'');
   for(let i=0;i<t.length;i++)h=(h*31+t.charCodeAt(i))>>>0;return PAL[h%PAL.length];}
@@ -293,7 +297,7 @@ async function renew(p){
     const ts=Math.floor(Date.now()/1000);
     const sig=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},k,
       new TextEncoder().encode('oaap-device-renew|'+p.id+'|'+ts));
-    const r=await fetch('/auth/device/renew',{method:'POST',credentials:'omit',
+    const r=await fetch(at(p,'/auth/device/renew'),{method:'POST',credentials:'omit',
       headers:{'Content-Type':'application/json'},body:JSON.stringify({device:p.id,ts:ts,sig:b64u(sig)})});
     const j=await r.json().catch(()=>({}));
     if(!r.ok||!j.ok){p.err=j.error||('Erneuern: Fehler '+r.status);saveIds();return false;}
@@ -305,7 +309,7 @@ async function api(p,path,opts){
   if(!p){opts.credentials='include';return fetch(path,opts);}
   opts.credentials='omit';
   if(!p.token||!(p.expires-Date.now()>60000))await renew(p);
-  const go=()=>fetch(path,Object.assign({},opts,{headers:Object.assign({},opts.headers||{},
+  const go=()=>fetch(at(p,path),Object.assign({},opts,{headers:Object.assign({},opts.headers||{},
     {'Authorization':'Bearer '+(p.token||'')})}));
   let r=await go();
   if(r.status===401&&await renew(p))r=await go();
@@ -314,19 +318,32 @@ function devName(){const u=navigator.userAgent;
   const os=/Android/.test(u)?'Android':/iPhone|iPad/.test(u)?'iPhone':/Windows/.test(u)?'Windows':/Mac/.test(u)?'Mac':'Gerät';
   const br=/Firefox\\//.test(u)?'Firefox':/EdgA?\\//.test(u)?'Edge':/Chrome\\//.test(u)?'Chrome':/Safari\\//.test(u)?'Safari':'';
   return os+(br?' · '+br:'');}
-async function pair(code,name){
+async function pair(code,name,base){
+  // base: '' for this node, 'https://<other node>' for a pairing elsewhere (stage 2b)
   if(!window.isSecureContext||!(window.crypto&&crypto.subtle))throw new Error('Koppeln geht nur über https.');
+  base=base||'';
   const kp=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},false,['sign','verify']);
   const raw=await crypto.subtle.exportKey('raw',kp.publicKey);
-  const r=await fetch('/auth/device/pair',{method:'POST',credentials:'omit',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({code:code,name:name,key:b64u(raw)})});
+  let r;
+  try{r=await fetch(base+'/auth/device/pair',{method:'POST',credentials:'omit',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({code:code,name:name,key:b64u(raw)})});}
+  catch(e){throw new Error(base?hostOf(base)+' antwortet nicht (Adresse, oder ein Knoten vor Stufe 2b).':'Keine Verbindung.');}
   const j=await r.json().catch(()=>({ok:false,error:'Fehler '+r.status}));
   if(!j.ok)throw new Error(j.error||('Fehler '+r.status));
+  if(ids.some(x=>x.id===j.device&&(x.base||'')!==base))throw new Error('Zufällig dieselbe Gerätekennung — bitte noch einmal koppeln.');
   await keyPut(j.device,kp.privateKey);
   const w=j.who||{};
   const p={id:j.device,token:j.token,expires:Date.parse(j.expires),user:w.user||'',tenant:w.tenant_label||'',
-    label:(w.user||'')+(w.tenant_label?' · '+w.tenant_label:''),passkey:false,err:''};
-  ids.push(p);active=p.id;saveIds();return p;}
+    label:(w.user||'')+(w.tenant_label?' · '+w.tenant_label:'')+(base?' · '+hostOf(base):''),
+    passkey:false,err:'',base:base};
+  ids.push(p);active=p.id;saveIds();if(base)tellForeign();return p;}
+async function tellForeign(){
+  // the home node's page Geräte lists this phone's pairings elsewhere -- a reminder
+  // for a lost phone (§4a: one tap per node)
+  const fr=ids.filter(x=>x.base).map(x=>({host:hostOf(x.base),user:x.user||''}));
+  for(const p of ids.filter(x=>!x.base)){
+    try{await api(p,'/auth/device/foreign',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({foreign:fr})});}catch(e){}}}
 async function prepPasskey(p){
   // fetched before the tap: Safari wants credentials.create() right inside the gesture
   try{const r=await api(p,'/auth/device/passkey',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
@@ -379,7 +396,7 @@ async function pushSync(){
   // the browser may renew or drop a subscription: hand the current one
   // to every identity that has push on (silently -- the permission holds)
   if(!canPush()||Notification.permission!=='granted')return;
-  const on=ids.filter(x=>x.push);if(!on.length)return;
+  const on=ids.filter(x=>x.push&&!x.base);if(!on.length)return;
   try{const reg=await navigator.serviceWorker.ready;let s=await reg.pushManager.getSubscription();
     for(const p of on){if(s&&p.pushEp===s.endpoint)continue;
       const j=pushInfo[p.id]&&pushInfo[p.id].ok?pushInfo[p.id]:await pushGet(p);if(!j.ok||!j.on&&!p.pushEp)continue;
@@ -387,6 +404,8 @@ async function pushSync(){
       await pushPost(p,{sub:sub});p.pushEp=sub.endpoint;saveIds();}}catch(e){}}
 function fillPush(box,p){
   box.textContent='';
+  if(p.base){box.appendChild(el('div','mute','Kein Push von '+hostOf(p.base)+
+    ' — von dort bleibt die E-Mail (Push kommt nur vom Knoten dieser App).'));return;}
   if(!canPush()){box.appendChild(el('div','mute','Push geht in diesem Browser nicht'+
     (/iPhone|iPad/.test(navigator.userAgent)?' — auf dem iPhone erst „Zum Home-Bildschirm“, dann aus der App koppeln.':'.')));return;}
   const j=pushInfo[p.id];
@@ -413,7 +432,8 @@ async function forget(p){
   try{await keyDel(p.id);}catch(e){}
   try{localStorage.removeItem(KEY+'.'+p.id);}catch(e){}
   ids=ids.filter(x=>x!==p);delete all[p.id];
-  if(active===p.id||(active==='all'&&ids.length<2))active=ids.length?ids[0].id:'';saveIds();}
+  if(active===p.id||(active==='all'&&ids.length<2))active=ids.length?ids[0].id:'';saveIds();
+  if(p.base)tellForeign();}
 function cacheKey(){return KEY+(active?'.'+active:'');}
 function el(tag, cls, text){const e=document.createElement(tag);if(cls)e.className=cls;
   if(text!==undefined&&text!==null)e.textContent=String(text);return e;}
@@ -555,7 +575,7 @@ function renderDetail(main,k){
   const rows=[...(pic.unusual||[]).filter(mine),...(pic.deviations||[]).filter(mine),...(pic.coming||[]).filter(mine)];
   if(rows.length)section(main,'Lage',rows);
   const h=(pic.happened||[]).filter(mine);if(h.length)section(main,'Diese Woche',h);
-  const a=el('div','card');const l=el('a','','Im Portal öffnen');l.href='/instances/'+encodeURIComponent(k);
+  const a=el('div','card');const l=el('a','','Im Portal öffnen');l.href=at(cur(),'/instances/'+encodeURIComponent(k));
   a.appendChild(l);main.appendChild(a);}
 function renderIds(main){
   // RFC-0142 §4a: the identities of this phone, „Alle“, and a new pairing
@@ -568,11 +588,12 @@ function renderIds(main){
   ids.forEach(p=>{const c=el('div','card');const top=el('div','idc tap');
     const sw=el('span','sw');sw.style.background=idColour(p);top.appendChild(sw);
     const t=el('div');t.style.flex='1';t.appendChild(el('div','',p.label||p.user));
-    t.appendChild(el('div','mute',[p.user,p.role,p.passkey?'Fingerabdruck hinterlegt':'ohne Fingerabdruck'].filter(Boolean).join(' · ')));
+    t.appendChild(el('div','mute',[p.user,p.role,p.base?'Knoten '+hostOf(p.base):
+      p.passkey?'Fingerabdruck hinterlegt':'ohne Fingerabdruck'].filter(Boolean).join(' · ')));
     if(p.err)t.appendChild(el('div','err',p.err));
     top.appendChild(t);if(active===p.id)top.appendChild(el('b','','✓'));top.onclick=()=>pick(p.id);c.appendChild(top);
     const row=el('div');row.style.marginTop='8px';
-    if(!p.passkey&&window.PublicKeyCredential){const b=el('button','btn','Fingerabdruck hinterlegen');
+    if(!p.base&&!p.passkey&&window.PublicKeyCredential){const b=el('button','btn','Fingerabdruck hinterlegen');
       if(!pkOpt[p.id])prepPasskey(p);
       b.onclick=async()=>{b.disabled=true;try{await addPasskey(p);warn('');}catch(e){warn('Fingerabdruck: '+(e.message||e));
         prepPasskey(p);}render();};row.appendChild(b);}
@@ -596,7 +617,29 @@ function renderIds(main){
   f.onsubmit=async ev=>{ev.preventDefault();go.disabled=true;go.textContent='Kopple …';
     try{await pair(code.value,nm.value);pairCode='';warn('');view='ids';pic=null;await load();render();}
     catch(e){warn(e.message||String(e));go.disabled=false;go.textContent='Koppeln';}};
-  main.appendChild(f);}
+  main.appendChild(f);
+  // stage 2b: another node in this app -- its address (or the link of its
+  // QR code, which carries the code too) and a code from ITS portal
+  main.appendChild(el('h2','','Anderen Knoten koppeln'));
+  const f2=el('form','card');
+  const fld2=(lab,inp)=>{const l=el('label','f',lab);l.appendChild(inp);f2.appendChild(l);return inp;};
+  const adr=document.createElement('input');adr.required=true;adr.inputMode='url';adr.autocapitalize='none';
+  adr.placeholder='z. B. oaap.example.de';fld2('Adresse des anderen Knotens (oder der Link seines QR-Codes)',adr);
+  const code2=document.createElement('input');code2.autocomplete='one-time-code';code2.autocapitalize='characters';
+  code2.placeholder='z. B. K7PM 4QXA';fld2('Code aus dem Portal jenes Knotens (Geräte → Handy koppeln)',code2);
+  const go2=el('button','btn','Koppeln');go2.type='submit';f2.appendChild(go2);
+  f2.appendChild(el('div','mute','Jener Knoten erscheint hier als eigenes Konto und unter „Alle“. Push kommt nur von '+
+    location.host+'; von dort bleibt die E-Mail.'));
+  f2.onsubmit=async ev=>{ev.preventDefault();let base='',c=code2.value.trim();
+    try{const a=adr.value.trim();const u=new URL(/^https?:[/][/]/i.test(a)?a:'https://'+a);
+      if(!c)c=u.searchParams.get('pair')||'';base='https://'+u.host;}
+    catch(e){warn('Das ist keine Adresse.');return;}
+    if(!c){warn('Der Code fehlt.');return;}
+    if(hostOf(base)===location.host)base='';     // the own node after all
+    go2.disabled=true;go2.textContent='Kopple …';
+    try{await pair(c,nm.value,base);warn('');view='ids';pic=null;await load();render();}
+    catch(e){warn(e.message||String(e));go2.disabled=false;go2.textContent='Koppeln';}};
+  main.appendChild(f2);}
 function renderAll(main){
   const rows=[];const order={red:0,yellow:1,info:2,green:3,grey:4};
   ids.forEach(p=>{const q=all[p.id];if(!q||!q.pic)return;
@@ -703,6 +746,7 @@ load();
 setInterval(()=>{if(document.visibilityState==='visible')load();},60000);
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')load();});
 if('serviceWorker' in navigator)navigator.serviceWorker.register('/m/sw.js',{scope:'/m/'}).then(()=>pushSync()).catch(()=>null);
+if(ids.some(x=>x.base)&&ids.some(x=>!x.base))setTimeout(tellForeign,5000);
 </script>
 </body>
 </html>

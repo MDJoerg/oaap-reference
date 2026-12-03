@@ -20549,6 +20549,31 @@ def _mobile_shortlinks(scope):
     return out
 
 
+# --- another node's app (RFC-0142 §4a, stage 2b). The gateway's /m/api
+# door copies one header from identity's /verify: the origin of the app a
+# foreign pairing lives in. Only that origin may read the answer; no other
+# door of the gateway lets the header through (it is struck first).
+
+MOBILE_ORIGIN_HEADER = "X-OAAP-Device-Origin"
+
+
+def _mobile_home():
+    """The paired app's origin when this call came with a foreign pairing's
+    token and from exactly that origin, else ''."""
+    home = request.headers.get(MOBILE_ORIGIN_HEADER, "").strip()
+    return home if home and request.headers.get("Origin", "").strip() == home else ""
+
+
+@app.after_request
+def mobile_cors(resp):
+    if request.path.startswith("/m/api/"):
+        home = request.headers.get(MOBILE_ORIGIN_HEADER, "").strip()
+        if home:
+            resp.headers["Access-Control-Allow-Origin"] = home
+            resp.vary.add("Origin")
+    return resp
+
+
 def _mobile_json(obj, status=200):
     resp = make_response(mv.dumps(obj), status)
     resp.headers["Content-Type"] = "application/json; charset=utf-8"
@@ -20559,7 +20584,9 @@ def _mobile_json(obj, status=200):
 def mobile_shortlink():
     """Create one short link at the tenant's service: {target, title, channel}
     -> {ok, url, target, qr} or {ok: false, error}."""
-    if not _same_origin():
+    # a foreign pairing's app (stage 2b) is the one other origin allowed:
+    # its token, not a cookie, carried the call
+    if not _same_origin() and not _mobile_home():
         return _mobile_json({"ok": False, "error": "Zugriff verweigert: fremde Herkunft."}, 403)
     role, mine = caller_scope()
     scope, refusal = situation.pick(role, mine, host_tenant_scope(request.host)[0], load_tenants())
@@ -20628,6 +20655,9 @@ DEVICES_BODY = """
 </ol>
 <p class="muted">Mehrere Konten auf einem Handy: mit dem anderen Konto hier anmelden und noch einmal
 koppeln — die App führt beide nebeneinander.</p>
+<p class="muted">Die App eines anderen Knotens schon auf dem Handy? Dort unter <em>Konten</em> →
+„Anderen Knoten koppeln“ die Adresse <code>{{ host }}</code> und den Code eingeben — dann zeigt jene
+App auch diesen Knoten (ohne Push und ohne Fingerabdruck von hier).</p>
 </div></div></div>
 {% endif %}
 {% if scope_note %}<p class="muted">{{ scope_note }}</p>{% endif %}
@@ -20638,7 +20668,9 @@ koppeln — die App führt beide nebeneinander.</p>
 <th>Zuletzt gesehen</th><th>Fingerabdruck</th><th>Push</th><th></th></tr>
 {% for d in devices %}
 <tr>
-<td>{{ d.name }}</td>{% if many %}<td>{{ d.user }}</td>{% endif %}
+<td>{{ d.name }}{% if d.home %}<div class="muted">in der App von <code>{{ d.home.split("://")[-1] }}</code></div>{% endif %}
+{% if d.foreign %}<div class="muted">auch gekoppelt mit: {% for x in d.foreign %}<code>{{ x.host }}</code>{{ " (" ~ x.user ~ ")" if x.user else "" }}{{ ", " if not loop.last else "" }}{% endfor %}</div>{% endif %}</td>
+{% if many %}<td>{{ d.user }}</td>{% endif %}
 <td class="muted"><code>{{ d.host }}</code></td>
 <td class="muted">{{ d.created[:16]|replace("T", " ") }}</td>
 <td class="muted">{{ d.last_seen[:16]|replace("T", " ") }}</td>
@@ -20653,7 +20685,8 @@ koppeln — die App führt beide nebeneinander.</p>
 {% else %}<p class="muted">Noch kein Handy gekoppelt.</p>{% endif %}
 <p class="muted">Ein gekoppeltes Handy liest die Lage (<code>/m/</code>) mit einer eigenen Sitzung von
 acht Stunden, die es mit seinem Geräteschlüssel still verlängert. Es öffnet keine andere Seite.
-„Trennen“ wirkt sofort; ein deaktiviertes Konto verliert alle seine Geräte.</p>
+„Trennen“ wirkt sofort; ein deaktiviertes Konto verliert alle seine Geräte. Ein verlorenes Handy,
+das auch mit anderen Knoten gekoppelt ist: dort ebenfalls trennen — „auch gekoppelt mit“ erinnert daran.</p>
 """
 
 DEVICE_ID_RE = re.compile(r"^[0-9a-f]{12}$")

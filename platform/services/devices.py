@@ -24,6 +24,13 @@ phone's Web Push subscription; the person chooses per type what reaches
 their phones (D4) -- one choice per person, kept beside the devices. The
 node sends with its own VAPID key (`webpush.py`).
 
+**Other nodes in the same app** (§4a, stage 2b): an app installed from
+one node (its *home*) pairs with another node, too. That pairing records
+the app's origin (`home`, from the browser's `Origin` of the pairing
+request); the node then answers CORS for that origin only, never pushes
+to it (D11) -- a subscription belongs to the home node's key -- and the
+home node keeps a reminder of the phone's other pairings (`foreign`).
+
 Pure: the store is a dict the caller loads and saves under its own lock;
 time comes in as a number. No Flask here.
 """
@@ -37,6 +44,11 @@ import secrets
 import webpush
 
 STORE_SCHEMA = "0.1"
+# stage 2b: an app's origin, and a node's name in the reminder list
+HOST_RE = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
+ORIGIN_RE = re.compile(r"https://[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+                       r"(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*(:[0-9]{1,5})?")
+FOREIGN_MAX = 20
 TOKEN_PREFIX = "oaapd_"
 TOKEN_RE = re.compile(r"^oaapd_([0-9a-f]{12})_([A-Za-z0-9_-]{32,})$")
 # no 0/O, 1/I/L: read from a screen and typed on a phone
@@ -82,6 +94,42 @@ def normal(store):
     s["devices"] = [d for d in (s.get("devices") or []) if isinstance(d, dict)]
     s["prefs"] = s.get("prefs") if isinstance(s.get("prefs"), dict) else {}
     return s
+
+
+def origin_of(text):
+    """`https://host[:port]` of an app's origin, or '' when it is not one:
+    https only, no path, no user, a plain host name."""
+    t = str(text or "").strip()
+    m = ORIGIN_RE.fullmatch(t)
+    return t.lower() if m else ""
+
+
+def home_origins(store):
+    """The origins of the apps that hold a live pairing here (CORS)."""
+    return {d["home"] for d in store["devices"]
+            if d.get("home") and not d.get("revoked")}
+
+
+def set_foreign(dev, items, now):
+    """The home node's reminder of the phone's pairings elsewhere:
+    [{host, user}] as the app reports them -- a list for the page
+    *Geräte*, nothing that opens a door. Returns True when it changed."""
+    out = []
+    for x in (items or [])[:FOREIGN_MAX]:
+        if not isinstance(x, dict):
+            continue
+        host = str(x.get("host") or "").strip().lower()[:253]
+        if not HOST_RE.fullmatch(host) or host == dev.get("host"):
+            continue
+        item = {"host": host, "user": clean_name(x.get("user"))[:64]}
+        if item not in out:
+            out.append(item)
+    out.sort(key=lambda i: (i["host"], i["user"]))
+    if out == (dev.get("foreign") or []):
+        return False
+    dev["foreign"] = out
+    dev["foreign_ts"] = now
+    return True
 
 
 def prune(store, now):
@@ -261,6 +309,7 @@ def public(dev):
             "host": dev.get("host", ""), "name": dev.get("name", ""), "by": dev.get("by", ""),
             "created": iso(dev.get("created", 0)), "last_seen": iso(dev.get("last_seen", 0)),
             "passkey": bool(pk.get("id")), "push": bool((dev.get("push") or {}).get("endpoint")),
+            "home": dev.get("home", ""), "foreign": list(dev.get("foreign") or []),
             "revoked": bool(dev.get("revoked")),
             "revoked_by": dev.get("revoked_by", ""),
             "revoked_at": iso(dev["revoked_ts"]) if dev.get("revoked_ts") else ""}
@@ -305,6 +354,9 @@ def set_push(store, dev, sub, types, choices, now):
     if sub is None:
         dev["push"] = None
     elif sub is not False:
+        if dev.get("home"):
+            # D11: the app's subscription belongs to its home node's key
+            return "Push kommt nur vom Knoten, von dem die App stammt -- hier bleibt die E-Mail."
         why = webpush.subscription_refusal(sub)
         if why:
             return why

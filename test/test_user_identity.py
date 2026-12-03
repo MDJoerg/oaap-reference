@@ -123,9 +123,13 @@ ok("der /auth/*-Block jeder Instanz entfernt alle fuenf",
 # Zeilenweise, nicht per Teilstring: "-X-OAAP-User" steckt auch in
 # "-X-OAAP-User-Id", und ein Zaehler, der sich selbst mitzaehlt, ist
 # ein Test, der immer gruen ist.
+# Die eine Kopfzeile der Tuer /m/api (RFC-0142 Stufe 2b) ist keine
+# Identitaets-Kopfzeile: sie wird dort gestrichen und aus /verify kopiert,
+# und test_foreign_node.py prueft genau das.
 stripped = [l.strip().removeprefix("request_header -")
             for l in caddyfile.splitlines()
-            if l.strip().startswith("request_header -X-OAAP-")]
+            if l.strip().startswith("request_header -X-OAAP-")
+            and l.strip() != f"request_header -{appctl.DEVICE_ORIGIN_HEADER}"]
 # Sechs seit 0.1.129: /connect/tunnel (oaap.net.connector) ist die
 # sechste oeffentliche Route. Sieben seit 0.1.131: /connect/client, der
 # Laptop-Client der Freigaben (oaap.net.connector 2.8.5). Acht seit
@@ -143,10 +147,12 @@ stripped = [l.strip().removeprefix("request_header -")
 # D13) -- ein fremdes System hat keinen Schluessel, nur die Signatur des
 # Empfaengers zaehlt. Zwoelf seit 0.1.416: die Huelle der Handy-App ohne
 # Login-Cookie (RFC-0142 Stufe 2) -- nichts Persoenliches darin, ein
-# gekoppeltes Handy hat kein Cookie. Die Zahl steht
+# gekoppeltes Handy hat kein Cookie. Dreizehn seit 0.1.418: der Preflight
+# an /m/api (RFC-0142 Stufe 2b) -- ein Browser fragt ohne Token, identity
+# antwortet nur einer gekoppelten Herkunft. Die Zahl steht
 # hier, damit eine weitere Route diesen Test anfassen muss -- und dabei
 # jede Stelle mit allen fuenf Kopfzeilen.
-PUBLIC_ROUTES = 12
+PUBLIC_ROUTES = 13
 ok(f"der feste Caddyfile strippt an {PUBLIC_ROUTES} Stellen",
    len(stripped) == PUBLIC_ROUTES * len(appctl.IDENTITY_HEADERS),
    f"{len(stripped)} Zeilen: {sorted(set(stripped))}")
