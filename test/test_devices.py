@@ -476,7 +476,7 @@ if portal is not None:
     ok("App: Passkey mit Nutzerprüfung, ES256",
        "userVerification:'required'" in html and "alg:-7" in html)
     ok("App: Umschalter und „Alle“", "renderIds" in html and "renderAll" in html and "'Alle'" in html)
-    ok("Service Worker hat eine neue Fassung", mv.SW_VERSION == "m-3")
+    ok("Service Worker hat eine neue Fassung (nach Stufe 1)", mv.SW_VERSION not in ("m-1", "m-2"))
     a = mv.api_answer(None, "t-bec", "vera", "tenant_admin", node="", colour="#123456", tenant_label="bec")
     ok("API: Ort und Farbe für die Kopfzeile", a["who"]["colour"] == "#123456" and a["who"]["tenant_label"] == "bec")
     import nav_view  # noqa: E402

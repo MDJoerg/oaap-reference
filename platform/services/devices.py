@@ -19,6 +19,11 @@ cookie (§4a: one origin, several identities = several tokens). Only a
 hash of it is stored; it opens `/m/api` and nothing else -- identity
 refuses it on every other route (the gateway's `/verify?device=1`).
 
+**Push** (§5, the second part of stage 2): a pairing may carry the
+phone's Web Push subscription; the person chooses per type what reaches
+their phones (D4) -- one choice per person, kept beside the devices. The
+node sends with its own VAPID key (`webpush.py`).
+
 Pure: the store is a dict the caller loads and saves under its own lock;
 time comes in as a number. No Flask here.
 """
@@ -28,6 +33,8 @@ import hmac
 import json
 import re
 import secrets
+
+import webpush
 
 STORE_SCHEMA = "0.1"
 TOKEN_PREFIX = "oaapd_"
@@ -42,6 +49,7 @@ CHALLENGE_TTL = 600
 KEEP_REVOKED = 30 * 86400  # a separated phone stays listed this long
 NAME_MAX = 60
 RENEW_CONTEXT = "oaap-device-renew"
+PUSH_QUIET = 30 * 86400    # §5: a phone not seen for 30 days gets no push
 
 
 def b64u(raw):
@@ -63,7 +71,7 @@ def iso(t):
 
 
 def empty():
-    return {"schema": STORE_SCHEMA, "codes": [], "devices": []}
+    return {"schema": STORE_SCHEMA, "codes": [], "devices": [], "prefs": {}}
 
 
 def normal(store):
@@ -72,6 +80,7 @@ def normal(store):
     s.setdefault("schema", STORE_SCHEMA)
     s["codes"] = [c for c in (s.get("codes") or []) if isinstance(c, dict)]
     s["devices"] = [d for d in (s.get("devices") or []) if isinstance(d, dict)]
+    s["prefs"] = s.get("prefs") if isinstance(s.get("prefs"), dict) else {}
     return s
 
 
@@ -240,7 +249,8 @@ def revoke(store, device_id, by, now):
     if dev is None:
         return None
     if not dev.get("revoked"):
-        dev.update(revoked=True, revoked_by=by, revoked_ts=now, session=None, challenge=None)
+        dev.update(revoked=True, revoked_by=by, revoked_ts=now, session=None, challenge=None,
+                   push=None)
     return dev
 
 
@@ -250,9 +260,93 @@ def public(dev):
     return {"id": dev.get("id", ""), "user": dev.get("user", ""), "tenant": dev.get("tenant", ""),
             "host": dev.get("host", ""), "name": dev.get("name", ""), "by": dev.get("by", ""),
             "created": iso(dev.get("created", 0)), "last_seen": iso(dev.get("last_seen", 0)),
-            "passkey": bool(pk.get("id")), "revoked": bool(dev.get("revoked")),
+            "passkey": bool(pk.get("id")), "push": bool((dev.get("push") or {}).get("endpoint")),
+            "revoked": bool(dev.get("revoked")),
             "revoked_by": dev.get("revoked_by", ""),
             "revoked_at": iso(dev["revoked_ts"]) if dev.get("revoked_ts") else ""}
+
+
+# ------------------------------------------------------------------ push (§5)
+
+def push_choices(roles, catalogue):
+    """The message types a person with these roles may have on the phone:
+    the node's administrator every type, a tenant's administrator the
+    types a tenant hears (scope tenant or both) -- what reaches them by
+    mail at all, never more."""
+    roles = set(roles or [])
+    out = []
+    for t, c in catalogue.items():
+        if "server_admin" in roles or (
+                "tenant_admin" in roles and c.get("scope") in ("tenant", "both")):
+            out.append(t)
+    return out
+
+
+def push_default(choices, catalogue):
+    """The first choice when push is switched on: what is critical and
+    what is about health (an instance down, a full disk) -- the person
+    widens or narrows it on the phone."""
+    return [t for t in choices
+            if (catalogue.get(t) or {}).get("category") in ("critical", "health")]
+
+
+def push_chosen(store, user):
+    """The person's chosen types, or None when they never chose."""
+    p = (store.get("prefs") or {}).get(user)
+    if not isinstance(p, dict) or not isinstance(p.get("push"), list):
+        return None
+    return [str(t) for t in p["push"]]
+
+
+def set_push(store, dev, sub, types, choices, now):
+    """Switch this pairing's push on (`sub` = the browser's subscription)
+    or off (`sub` None); `types` (None = unchanged) is the person's choice,
+    cut to `choices`. Returns '' or why not."""
+    if sub is None:
+        dev["push"] = None
+    elif sub is not False:
+        why = webpush.subscription_refusal(sub)
+        if why:
+            return why
+        dev["push"] = {"endpoint": sub["endpoint"], "p256dh": sub["keys"]["p256dh"],
+                       "auth": sub["keys"]["auth"], "since": now}
+    if types is not None:
+        keep = [t for t in choices if t in set(str(x) for x in types)]
+        store["prefs"].setdefault(dev["user"], {})["push"] = keep
+    return ""
+
+
+def push_targets(store, wanted, ntype, now):
+    """Where a message of `ntype` goes: `wanted` are the people (user
+    names) the message is for. -> [{sub, devices, users}], one per
+    endpoint (several pairings on one phone share one subscription,
+    §4a: one push, not two). A separated phone, one not seen for 30
+    days, a person who did not choose the type: nothing."""
+    out = {}
+    for d in store["devices"]:
+        p = d.get("push") or {}
+        if not p.get("endpoint") or d.get("revoked") or d.get("user") not in wanted:
+            continue
+        if now - d.get("last_seen", 0) > PUSH_QUIET:
+            continue
+        if ntype not in (push_chosen(store, d["user"]) or []):
+            continue
+        hit = out.setdefault(p["endpoint"], {"sub": {"endpoint": p["endpoint"], "keys": {
+            "p256dh": p.get("p256dh", ""), "auth": p.get("auth", "")}}, "devices": [], "users": []})
+        hit["devices"].append(d["id"])
+        if d["user"] not in hit["users"]:
+            hit["users"].append(d["user"])
+    return list(out.values())
+
+
+def drop_push(store, endpoint):
+    """The push service said the subscription is gone (404/410)."""
+    n = 0
+    for d in store["devices"]:
+        if (d.get("push") or {}).get("endpoint") == endpoint:
+            d["push"] = None
+            n += 1
+    return n
 
 
 # ------------------------------------------------------------------ WebAuthn (passkey)

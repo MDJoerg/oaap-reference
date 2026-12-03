@@ -35,7 +35,7 @@ import struct
 import zlib
 
 THEME = "#0b3d5c"
-SW_VERSION = "m-3"
+SW_VERSION = "m-4"
 
 
 def colour_hex(key):
@@ -137,6 +137,29 @@ self.addEventListener('fetch', e => {
     }).catch(() => caches.match(u.pathname)));
   }
 });
+// RFC-0142 §5: a push carries the subject only (D5); the tap opens the app
+// under the identity it was for
+self.addEventListener('push', e => {
+  let m = {};
+  try { m = e.data ? e.data.json() : {}; } catch (x) { m = {title: e.data ? e.data.text() : ''}; }
+  const o = {body: '', icon: '/m/icon-192.png', badge: '/m/icon-192.png',
+             data: {url: m.url || '/m/', devices: m.devices || []}};
+  if (m.tag) { o.tag = m.tag; o.renotify = true; }
+  e.waitUntil(self.registration.showNotification(m.title || 'OAAP Lage', o));
+});
+self.addEventListener('notificationclick', e => {
+  e.notification.close();
+  const d = e.notification.data || {};
+  const url = '/m/' + (d.devices && d.devices.length ? '?id=' + encodeURIComponent(d.devices[0]) : '');
+  e.waitUntil(self.clients.matchAll({type: 'window', includeUncontrolled: true}).then(cs => {
+    for (const c of cs) {
+      if (new URL(c.url).pathname.startsWith('/m')) {
+        return c.focus().then(w => (w || c).navigate(url)).catch(() => self.clients.openWindow(url));
+      }
+    }
+    return self.clients.openWindow(url);
+  }));
+});
 """ % SW_VERSION
 
 
@@ -215,6 +238,8 @@ padding:12px 18px;min-height:48px;margin:4px 8px 4px 0}
 .big{font-size:20px;word-break:break-all;margin:6px 0 10px}
 .qr{width:200px;max-width:100%;background:#fff;padding:8px;border-radius:8px}
 .qr svg{width:100%;height:auto;display:block}
+label.chk{display:block;padding:8px 0;min-height:40px}
+label.chk input{width:20px;height:20px;vertical-align:-4px}
 </style>
 </head>
 <body>
@@ -317,6 +342,72 @@ async function addPasskey(p){
     body:JSON.stringify({clientDataJSON:b64u(c.response.clientDataJSON),attestationObject:b64u(c.response.attestationObject)})});
   const j=await r.json().catch(()=>({}));if(!j.ok)throw new Error(j.error||('Fehler '+r.status));
   p.passkey=true;saveIds();}
+// RFC-0142 §5: push per identity. One subscription per app (origin + the
+// node's key) serves every identity of this node; each identity hands it
+// to its own pairing, the node sends one push per subscription.
+let pushInfo = {};
+const canPush=()=>'serviceWorker' in navigator&&'PushManager' in window&&'Notification' in window;
+async function pushGet(p){
+  try{const r=await api(p,'/auth/device/push');const j=await r.json().catch(()=>({ok:false}));
+    pushInfo[p.id]=j;if(j.ok&&p.push!==j.on){p.push=j.on;saveIds();}return j;}
+  catch(e){return pushInfo[p.id]={ok:false,error:'Keine Verbindung'};}}
+async function pushSub(key){
+  const reg=await navigator.serviceWorker.ready;
+  let s=await reg.pushManager.getSubscription();
+  const k=s&&s.options&&s.options.applicationServerKey;
+  if(s&&k&&b64u(k)!==key){await s.unsubscribe();s=null;}
+  if(!s)s=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:ub64u(key)});
+  return s.toJSON();}
+async function pushPost(p,body){
+  const r=await api(p,'/auth/device/push',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const j=await r.json().catch(()=>({}));if(!j.ok)throw new Error(j.error||('Fehler '+r.status));
+  if(pushInfo[p.id]){pushInfo[p.id].on=j.on;pushInfo[p.id].chosen=j.chosen;}
+  p.push=j.on;saveIds();return j;}
+async function pushOn(p){
+  // the permission first, right inside the tap (Safari wants the gesture)
+  if(Notification.permission!=='granted'){const g=await Notification.requestPermission();
+    if(g!=='granted')throw new Error('Benachrichtigungen sind für diese App nicht erlaubt (Einstellungen des Handys).');}
+  const j=pushInfo[p.id]&&pushInfo[p.id].ok?pushInfo[p.id]:await pushGet(p);
+  if(!j.ok)throw new Error(j.error||'Push ist hier nicht verfügbar.');
+  const sub=await pushSub(j.key);p.pushEp=sub.endpoint;
+  await pushPost(p,{sub:sub});}
+async function pushOff(p){
+  await pushPost(p,{sub:null});p.pushEp='';saveIds();
+  if(!ids.some(x=>x.push)){try{const reg=await navigator.serviceWorker.ready;
+    const s=await reg.pushManager.getSubscription();if(s)await s.unsubscribe();}catch(e){}}}
+async function pushSync(){
+  // the browser may renew or drop a subscription: hand the current one
+  // to every identity that has push on (silently -- the permission holds)
+  if(!canPush()||Notification.permission!=='granted')return;
+  const on=ids.filter(x=>x.push);if(!on.length)return;
+  try{const reg=await navigator.serviceWorker.ready;let s=await reg.pushManager.getSubscription();
+    for(const p of on){if(s&&p.pushEp===s.endpoint)continue;
+      const j=pushInfo[p.id]&&pushInfo[p.id].ok?pushInfo[p.id]:await pushGet(p);if(!j.ok||!j.on&&!p.pushEp)continue;
+      const sub=s?s.toJSON():await pushSub(j.key);s=s||{endpoint:sub.endpoint,toJSON:()=>sub};
+      await pushPost(p,{sub:sub});p.pushEp=sub.endpoint;saveIds();}}catch(e){}}
+function fillPush(box,p){
+  box.textContent='';
+  if(!canPush()){box.appendChild(el('div','mute','Push geht in diesem Browser nicht'+
+    (/iPhone|iPad/.test(navigator.userAgent)?' — auf dem iPhone erst „Zum Home-Bildschirm“, dann aus der App koppeln.':'.')));return;}
+  const j=pushInfo[p.id];
+  if(!j){box.appendChild(el('div','mute','Push: lade …'));pushGet(p).then(()=>fillPush(box,p));return;}
+  if(!j.ok){box.appendChild(el('div','mute','Push: '+(j.error||'nicht verfügbar')));return;}
+  const b=el('button',j.on?'btn sec':'btn',j.on?'Push ausschalten':'Push einschalten');
+  b.onclick=async()=>{b.disabled=true;try{if(j.on)await pushOff(p);else await pushOn(p);warn('');}
+    catch(e){warn('Push: '+(e.message||e));}fillPush(box,p);};
+  box.appendChild(b);
+  if(!j.on){box.appendChild(el('div','mute','Meldungen dieses Kontos zusätzlich zur E-Mail aufs Handy — nur die Betreffzeile.'));return;}
+  const chosen=new Set(j.chosen||[]);
+  const d=el('details','grp');const sm=el('summary');
+  sm.appendChild(el('span','','Welche Meldungen: '+chosen.size+' von '+(j.types||[]).length));
+  sm.appendChild(el('span','chev','›'));d.appendChild(sm);const inn=el('div','in');
+  let cat='';(j.types||[]).forEach(t=>{if(t.category_word!==cat){cat=t.category_word;inn.appendChild(el('div','mute',cat));}
+    const l=el('label','chk');const c=document.createElement('input');c.type='checkbox';c.checked=chosen.has(t.type);
+    c.onchange=async()=>{const now=[...inn.querySelectorAll('input')].filter(x=>x.checked).map(x=>x.value);
+      try{await pushPost(p,{types:now});sm.firstChild.textContent='Welche Meldungen: '+now.length+' von '+(j.types||[]).length;}
+      catch(e){warn('Push: '+(e.message||e));c.checked=!c.checked;}};
+    c.value=t.type;l.appendChild(c);l.appendChild(document.createTextNode(' '+t.title));inn.appendChild(l);});
+  d.appendChild(inn);box.appendChild(d);}
 async function forget(p){
   try{await api(p,'/auth/device/forget',{method:'POST'});}catch(e){}
   try{await keyDel(p.id);}catch(e){}
@@ -488,7 +579,8 @@ function renderIds(main){
     const out=el('button','btn sec','Abmelden');out.onclick=async()=>{
       if(!confirm('„'+(p.label||p.user)+'“ auf diesem Handy abmelden? Die Kopplung endet auch im Portal.'))return;
       out.disabled=true;await forget(p);pic=null;restore();if(ids.length||active==='')load();render();};
-    row.appendChild(out);c.appendChild(row);main.appendChild(c);});
+    row.appendChild(out);c.appendChild(row);
+    const pb=el('div');pb.style.marginTop='8px';fillPush(pb,p);c.appendChild(pb);main.appendChild(c);});
   if(cookieOk){const c=el('div','card tap idc');c.appendChild(el('span','sw grey'));
     const t=el('div');t.appendChild(el('div','','Anmeldung im Browser'));
     t.appendChild(el('div','mute','ohne Kopplung, so lange die Anmeldung gilt'));c.appendChild(t);
@@ -601,12 +693,16 @@ function restore(){
   try{const s=JSON.parse(localStorage.getItem(cacheKey())||'null');if(s){pic=s.pic;who=s.who;stale=true;}}catch(e){}}
 // a code from the portal's QR (/m/?pair=…): straight to the pairing form
 try{const u=new URL(location.href);const c=u.searchParams.get('pair');
-  if(c){pairCode=c;view='ids';u.searchParams.delete('pair');history.replaceState(null,'',u.pathname+u.search);}}catch(e){}
+  if(c){pairCode=c;view='ids';u.searchParams.delete('pair');history.replaceState(null,'',u.pathname+u.search);}
+  // a tap on a push (§5): the identity it was for
+  const d=u.searchParams.get('id');
+  if(d){if(ids.some(x=>x.id===d)){active=d;saveIds();}u.searchParams.delete('id');
+    history.replaceState(null,'',u.pathname+u.search);}}catch(e){}
 restore();if(pic||active==='all'||view==='ids')render();
 load();
 setInterval(()=>{if(document.visibilityState==='visible')load();},60000);
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')load();});
-if('serviceWorker' in navigator)navigator.serviceWorker.register('/m/sw.js',{scope:'/m/'}).catch(()=>null);
+if('serviceWorker' in navigator)navigator.serviceWorker.register('/m/sw.js',{scope:'/m/'}).then(()=>pushSync()).catch(()=>null);
 </script>
 </body>
 </html>

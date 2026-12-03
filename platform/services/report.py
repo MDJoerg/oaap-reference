@@ -80,8 +80,8 @@ def day_mails(log_lines, scope, start, end):
     """notify-log lines of one scope in [start, end) -> {t, type, op, r}."""
     out = []
     for e in log_lines:
-        if e.get("tenant") != scope:
-            continue
+        if e.get("tenant") != scope or e.get("channel") == "push":
+            continue            # a phone's push is not a mail (RFC-0142 §5)
         t = _epoch(e.get("when"))
         if t is None or not (start <= t < end):
             continue

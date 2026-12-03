@@ -20623,6 +20623,8 @@ DEVICES_BODY = """
 <li>Die App vom Startbildschirm öffnen, „Koppeln“ tippen und den Code eingeben
     (war der QR-Code der Weg, steht er schon drin).</li>
 <li>In der App „Fingerabdruck hinterlegen“ — den brauchen später die Aktionen.</li>
+<li>Wer Meldungen aufs Handy will: in der App „Push einschalten“ und die Meldungsarten wählen.
+    Die E-Mail bleibt; aufs Handy kommt nur die Betreffzeile.</li>
 </ol>
 <p class="muted">Mehrere Konten auf einem Handy: mit dem anderen Konto hier anmelden und noch einmal
 koppeln — die App führt beide nebeneinander.</p>
@@ -20633,7 +20635,7 @@ koppeln — die App führt beide nebeneinander.</p>
 <div class="card" style="overflow-x:auto;padding:.4rem 1.4rem">
 <table>
 <tr><th>Gerät</th>{% if many %}<th>Person</th>{% endif %}<th>Adresse</th><th>Gekoppelt</th>
-<th>Zuletzt gesehen</th><th>Fingerabdruck</th><th></th></tr>
+<th>Zuletzt gesehen</th><th>Fingerabdruck</th><th>Push</th><th></th></tr>
 {% for d in devices %}
 <tr>
 <td>{{ d.name }}</td>{% if many %}<td>{{ d.user }}</td>{% endif %}
@@ -20641,6 +20643,7 @@ koppeln — die App führt beide nebeneinander.</p>
 <td class="muted">{{ d.created[:16]|replace("T", " ") }}</td>
 <td class="muted">{{ d.last_seen[:16]|replace("T", " ") }}</td>
 <td>{{ "ja" if d.passkey else "–" }}</td>
+<td>{{ "an" if d.push else "–" }}</td>
 <td>{% if d.revoked %}<span class="badge off">getrennt{{ " von " ~ d.revoked_by if d.revoked_by and d.revoked_by != d.user else "" }}</span>
 {% else %}<form method="post" action="/geraete/{{ d.id }}/trennen" style="margin:0">
 <button class="btn" type="submit">Trennen</button></form>{% endif %}</td>

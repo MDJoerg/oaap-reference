@@ -3429,6 +3429,7 @@ def notify_deliver(now=None):
     it is marked failed -- and a failed notification never notifies."""
     now = now or notify.now_utc()
     counts = {}
+    pushes = []
     try:
         names = sorted(n for n in os.listdir(NOTIFY_OUTBOX_DIR)
                        if n.endswith(".json") and not n.startswith("."))
@@ -3482,6 +3483,17 @@ def notify_deliver(now=None):
                     retry = True
                 else:
                     done.add("people")
+            # RFC-0142 §5: the phones, once per notification, beside the
+            # mail -- never instead of it, never tried again
+            if "push" not in done:
+                try:
+                    msg = notify_push_message(item)
+                except Exception as e:              # noqa: BLE001
+                    print(f"notify: push: {type(e).__name__}: {e}", file=sys.stderr)
+                    msg = None
+                if msg:
+                    pushes.append(msg)
+                done.add("push")
             created = notify._parse(item.get("created")) or now
             if retry and (now - created).total_seconds() < notify.RETRY_SECONDS:
                 item["done"] = sorted(done)
@@ -3501,7 +3513,131 @@ def notify_deliver(now=None):
             os.remove(path)
         return state
     _notify_state_rw(run)
+    if pushes:
+        notify_push_send(pushes)
     _notify_log_trim()
+    return counts
+
+
+# ------------------------------------------------- push to phones (RFC-0142 §5)
+#
+# Push is a second channel beside the mail, for the same notifications.
+# The host decides WHO a message is for -- the scope's routing must send
+# the type now (D4: „the tenant's routing decides what exists“), and the
+# people are the scope's administrators. identity decides which PHONES
+# (the person's choice per type, the 30-day rule) and sends with the
+# node's VAPID key: it holds `cryptography`, the host does not.
+# A closing („behoben“) and a test of a list stay mail only.
+PUSH_OPS = ("open", "event", "remind")
+PUSH_TIMEOUT = 120
+PUSH_LIST = "Handy (Push)"     # how the protocol names the channel
+
+
+def notify_push_people(item):
+    """The user names a notification is for on a phone."""
+    ntype, op = item.get("type"), item.get("op", "event")
+    if op not in PUSH_OPS or ntype not in notify.CATALOGUE:
+        return []
+    dflt = default_tenant_id()
+    targets = [(item["tenant"], False)]
+    if notify.CATALOGUE[ntype]["scope"] == "tenant" and item["tenant"] != dflt:
+        targets.append((dflt, True))
+    users = _read_identity_users() or []
+    out = []
+    for tid, from_tenant in targets:
+        if tid not in load_tenants():
+            continue
+        scope, is_node = notify_scope(tid)
+        lists, _tpl = notify.route_for(scope, ntype, is_node, from_tenant=from_tenant)
+        if not lists or notify.delivery_for(scope, ntype) == "report":
+            continue
+        for u in users:
+            if u.get("active") is False or (u.get("kind") or "human") != "human":
+                continue
+            roles = u.get("roles") or []
+            hit = ("server_admin" in roles if is_node else
+                   "tenant_admin" in roles and resolve_tenant(u.get("tenant")) == tid)
+            if hit and u.get("username") and u["username"] not in out:
+                out.append(u["username"])
+    return out
+
+
+def notify_push_message(item):
+    """One notification -> the message for identity, or None. The text
+    is the type's subject line (D5: the vendor's service sees no detail)."""
+    people = notify_push_people(item)
+    if not people:
+        return None
+    ntype, op = item["type"], item.get("op", "event")
+    values = _notify_values(item, item["tenant"])
+    tpl = notify.CATALOGUE[ntype]["subject"]
+    if not values["mandant"]:
+        tpl = tpl.replace("{mandant}", "{knoten}")
+    title = notify.marked_subject(ntype, op, notify.subject_for(op, notify.expand(tpl, values)))
+    tag = (item.get("key") or f"{ntype}:{item.get('instanz') or ''}")[:64]
+    return {"type": ntype, "op": op, "tenant": item["tenant"], "title": title, "tag": tag,
+            "users": people}
+
+
+def _identity_push(messages):
+    """Hand the messages to identity (inside its container, the internal
+    route) -> its answer, or raises."""
+    script = ("import json, os, app as m\n"
+              "c = m.app.test_client()\n"
+              "r = c.post('/internal/devices/push', headers={m.INTERNAL_HEADER: m.INTERNAL_KEY},"
+              " json=json.loads(os.environ['OAAP_P_BODY']))\n"
+              "print(json.dumps({'status': r.status_code, 'body': r.get_json()}))\n")
+    r = subprocess.run(["docker", "exec", "-e", "OAAP_P_BODY=" + json.dumps(
+        {"messages": messages}, ensure_ascii=False), IDENTITY_CONTAINER, "python3", "-c", script],
+        capture_output=True, text=True, timeout=PUSH_TIMEOUT)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or "").strip()[-200:] or f"exit {r.returncode}")
+    doc = json.loads(r.stdout.strip().splitlines()[-1])
+    if doc.get("status") != 200:
+        raise RuntimeError(f"identity said {doc.get('status')}")
+    return doc.get("body") or {}
+
+
+def _push_any():
+    """Has any paired phone switched push on? A peek at identity's device
+    store (read-only, like the user store): without one, the minute job
+    never calls into identity's container."""
+    try:
+        with open(os.path.join(DATA_DIR, "data", "identity", "devices.json"),
+                  encoding="utf-8") as f:
+            store = json.load(f) or {}
+    except (OSError, ValueError):
+        return False
+    return any((d.get("push") or {}).get("endpoint") and not d.get("revoked")
+               for d in store.get("devices") or [] if isinstance(d, dict))
+
+
+def notify_push_send(messages):
+    """Send, and log what reached a phone. Never raises; a node without
+    an external name sends no push (§5), a node without a phone that has
+    push on does not ask identity."""
+    if not load_external() or not _push_any():
+        return {}
+    try:
+        res = _identity_push(messages).get("results") or []
+    except Exception as e:                          # noqa: BLE001
+        said = f"identity: {type(e).__name__}: {e}"[:200]
+        for m in messages:
+            _notify_log({"tenant": m["tenant"], "type": m["type"], "op": m["op"],
+                         "channel": "push", "lists": [PUSH_LIST], "to": 0, "cc": 0, "bcc": 0,
+                         "result": "failed", "said": said})
+        return {"failed": len(messages)}
+    counts = {}
+    for m, r in zip(messages, res):
+        if not r.get("phones"):
+            continue                # nobody chose it -- no line a minute
+        result = "sent" if r.get("sent") else "failed"
+        counts[result] = counts.get(result, 0) + 1
+        _notify_log({"tenant": m["tenant"], "type": m["type"], "op": m["op"],
+                     "channel": "push", "lists": [PUSH_LIST], "to": int(r.get("phones") or 0),
+                     "cc": 0, "bcc": 0, "result": result,
+                     "said": (f"{r.get('sent', 0)} sent, {r.get('gone', 0)} gone, "
+                              f"{r.get('failed', 0)} failed; " + str(r.get("said") or ""))[:300]})
     return counts
 
 

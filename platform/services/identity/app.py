@@ -68,6 +68,8 @@ import coupling  # noqa: E402
 # RFC-0142 stage 2: a phone paired to a person -- codes, device sessions,
 # the device key and the passkey (pure; this file keeps the store).
 import devices  # noqa: E402
+import notify  # noqa: E402
+import webpush  # noqa: E402
 
 # The mount inside the container. Overridable only so that a test can
 # drive this service without inventing a /data on the developer's
@@ -6492,3 +6494,125 @@ def device_forget():
     audit("device.revoke", dev.get("tenant", ""), dev["user"], who=dev["user"], role="self",
           detail=f"device {dev['id']} ({dev.get('name', '')}), on the phone")
     return _device_json({"ok": True})
+
+
+# ------------------------------------------------- push to a phone (RFC-0142 §5)
+#
+# The phone subscribes with the node's VAPID key and hands the
+# subscription to its pairing (/auth/device/push, with its token); the
+# person chooses the types (D4). The host's minute job, which knows WHO a
+# notification is for (the routing, the roles), hands the messages to
+# /internal/devices/push; identity knows WHICH phones, holds the key and
+# sends -- it has `cryptography`, the host does not need it.
+
+VAPID_FILE = os.path.join(DATA_DIR, "vapid.json")
+
+
+def _vapid():
+    """The node's push key, made once (0600, identity's own data)."""
+    k = _load(VAPID_FILE, None)
+    if isinstance(k, dict) and k.get("private") and k.get("public"):
+        return k
+    k = webpush.new_vapid()
+    k["created"] = devices.iso(time.time())
+    _save(VAPID_FILE, k)
+    return k
+
+
+def _push_offer(dev, user, store):
+    choices = devices.push_choices(user.get("roles"), notify.CATALOGUE)
+    chosen = devices.push_chosen(store, dev["user"])
+    if chosen is None:
+        chosen = devices.push_default(choices, notify.CATALOGUE)
+    return choices, chosen
+
+
+@app.route("/auth/device/push", methods=["GET", "POST"])
+def device_push():
+    """GET -> {key, on, types: [{type, title, category}], chosen}; POST
+    {sub: PushSubscription | null, types: [...]} switches this pairing's
+    push on or off and keeps the person's choice. With the token only."""
+    dev, refusal = _device_bearer()
+    if refusal:
+        return refusal
+    user = find_user(load_users(), dev["user"])
+    if not user or not user["active"]:
+        return _device_json({"ok": False, "error": "Das Konto ist deaktiviert."}, 401)
+    if request.method == "GET":
+        store = load_devices()
+        choices, chosen = _push_offer(dev, user, store)
+        return _device_json({
+            "ok": True, "key": _vapid()["public"],
+            "on": bool((dev.get("push") or {}).get("endpoint")),
+            "types": [{"type": t, "title": notify.CATALOGUE[t]["title"],
+                       "category": notify.CATALOGUE[t]["category"],
+                       "category_word": notify.CATEGORY_WORDS.get(
+                           notify.CATALOGUE[t]["category"], "")} for t in choices],
+            "chosen": chosen})
+    body = request.get_json(force=True, silent=True) or {}
+    sub = body.get("sub", False)            # absent: keep the subscription
+    types = body.get("types")
+    if types is not None and not isinstance(types, list):
+        return _device_json({"ok": False, "error": "types muss eine Liste sein."}, 400)
+    with devices_rw() as store:
+        d = devices.find(store, dev["id"])
+        choices, chosen = _push_offer(d, user, store)
+        if types is None and sub and devices.push_chosen(store, d["user"]) is None:
+            types = chosen                   # the first switch-on keeps the default
+        why = devices.set_push(store, d, sub, types, choices, time.time())
+        on = bool((d.get("push") or {}).get("endpoint"))
+        now_chosen = devices.push_chosen(store, d["user"]) or []
+    if why:
+        return _device_json({"ok": False, "error": why}, 400)
+    if sub is not False:
+        audit("device.push", dev.get("tenant", ""), dev["user"], who=dev["user"], role="self",
+              detail=f"device {dev['id']}: push {'on' if on else 'off'}")
+    return _device_json({"ok": True, "on": on, "chosen": now_chosen})
+
+
+@app.post("/internal/devices/push")
+def devices_push_send():
+    """{messages: [{type, title, tag, users, urgency}]} -> per message
+    {sent, gone, failed, phones}. The host decided who each message is
+    for; here: which phones, the person's choice, the 30-day rule, one
+    push per subscription. A person who is gone, deactivated or moved
+    gets nothing (as at /verify)."""
+    body = request.get_json(force=True, silent=True) or {}
+    msgs = [m for m in (body.get("messages") or []) if isinstance(m, dict)][:200]
+    if not msgs:
+        return {"ok": True, "results": []}
+    users = load_users()
+    now = time.time()
+    store = load_devices()
+    key = _vapid()
+    results, gone = [], set()
+    for m in msgs:
+        ntype = str(m.get("type") or "")
+        wanted = set()
+        for name in (m.get("users") or [])[:500]:
+            u = find_user(users, str(name))
+            if u and u["active"]:
+                wanted.add(u["username"])
+        targets = devices.push_targets(store, wanted, ntype, now)
+        out = {"type": ntype, "phones": len(targets), "sent": 0, "gone": 0, "failed": 0,
+               "said": []}
+        urgency = "high" if (notify.CATALOGUE.get(ntype) or {}).get("category") == "critical" \
+            else "normal"
+        for t in targets:
+            if t["sub"]["endpoint"] in gone:
+                continue
+            dev0 = devices.find(store, t["devices"][0]) or {}
+            payload = webpush.message(m.get("title"), m.get("tag") or ntype, t["devices"])
+            res, said = webpush.send(t["sub"], payload, key["private"],
+                                     f"https://{dev0.get('host') or 'localhost'}", urgency)
+            out[res] += 1
+            out["said"].append(said)
+            if res == "gone":
+                gone.add(t["sub"]["endpoint"])
+        out["said"] = "; ".join(out["said"])[:300]
+        results.append(out)
+    if gone:
+        with devices_rw() as st:
+            for ep in gone:
+                devices.drop_push(st, ep)
+    return {"ok": True, "results": results}
