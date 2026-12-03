@@ -20515,8 +20515,10 @@ def mobile_lage():
     else:
         view = situation_view(scope)
         note = "" if view else "Die Lage wird alle fünf Minuten berechnet — gleich noch einmal."
-        resp = make_response(mv.dumps(mv.api_answer(view, scope, caller_name(), role, note,
-                                                     shortlinks=_mobile_shortlinks(scope))))
+        resp = make_response(mv.dumps(mv.api_answer(
+            view, scope, caller_name(), role, note, shortlinks=_mobile_shortlinks(scope),
+            node=_mobile_node(), colour=mv.colour_hex(_mobile_icon_key() or ""),
+            tenant_label=(tenant_name(scope) if scope and scope != "node" else ""))))
     resp.headers["Content-Type"] = "application/json; charset=utf-8"
     return _mobile_no_store(resp)
 
@@ -20592,3 +20594,140 @@ def mobile_shortlink():
     svg = qr.svg(qr.encode(url), scale=6) if url else ""
     return _mobile_json({"ok": True, "url": url, "target": target, "qr": svg,
                          "message": "" if url else str(res.get("message") or "")})
+
+
+# --- Geräte: a phone paired to a person (RFC-0142 §4, stage 2) ----------
+#
+# The portal shows the code and the list; identity keeps the devices and
+# decides who sees which (the node, the tenant's people, one's own). The
+# app on the phone redeems the code at /auth/device/pair -- identity's
+# public door -- with the public half of a key it made itself.
+
+DEVICES_BODY = """
+<div class="pagehead"><h1>Geräte</h1>
+{% if may_pair %}<form method="post" action="/geraete/koppeln" style="margin:0">
+<button class="btn" type="submit">Handy koppeln</button></form>{% endif %}</div>
+{% if error %}<p class="err">{{ error }}</p>{% endif %}
+{% if msg %}<p class="ok">{{ msg }}</p>{% endif %}
+{% if code %}
+<div class="card">
+<h2>Handy koppeln</h2>
+<div style="display:flex;gap:1.6rem;flex-wrap:wrap;align-items:flex-start">
+<div style="width:220px;background:#fff;padding:8px;border-radius:8px">{{ qr|safe }}</div>
+<div style="flex:1;min-width:16rem">
+<p>Code: <strong style="font-size:1.6rem;letter-spacing:.12em;font-family:monospace">{{ code[:4] }} {{ code[4:] }}</strong></p>
+<p class="muted">Gilt zehn Minuten und einmal, nur für <code>{{ host }}</code>.</p>
+<ol>
+<li>Auf dem Handy <a href="{{ base }}/m/">{{ base }}/m/</a> öffnen — oder den QR-Code mit der Kamera scannen.</li>
+<li>„Zum Startbildschirm hinzufügen“ bzw. „Installieren“.</li>
+<li>Die App vom Startbildschirm öffnen, „Koppeln“ tippen und den Code eingeben
+    (war der QR-Code der Weg, steht er schon drin).</li>
+<li>In der App „Fingerabdruck hinterlegen“ — den brauchen später die Aktionen.</li>
+</ol>
+<p class="muted">Mehrere Konten auf einem Handy: mit dem anderen Konto hier anmelden und noch einmal
+koppeln — die App führt beide nebeneinander.</p>
+</div></div></div>
+{% endif %}
+{% if scope_note %}<p class="muted">{{ scope_note }}</p>{% endif %}
+{% if devices %}
+<div class="card" style="overflow-x:auto;padding:.4rem 1.4rem">
+<table>
+<tr><th>Gerät</th>{% if many %}<th>Person</th>{% endif %}<th>Adresse</th><th>Gekoppelt</th>
+<th>Zuletzt gesehen</th><th>Fingerabdruck</th><th></th></tr>
+{% for d in devices %}
+<tr>
+<td>{{ d.name }}</td>{% if many %}<td>{{ d.user }}</td>{% endif %}
+<td class="muted"><code>{{ d.host }}</code></td>
+<td class="muted">{{ d.created[:16]|replace("T", " ") }}</td>
+<td class="muted">{{ d.last_seen[:16]|replace("T", " ") }}</td>
+<td>{{ "ja" if d.passkey else "–" }}</td>
+<td>{% if d.revoked %}<span class="badge off">getrennt{{ " von " ~ d.revoked_by if d.revoked_by and d.revoked_by != d.user else "" }}</span>
+{% else %}<form method="post" action="/geraete/{{ d.id }}/trennen" style="margin:0">
+<button class="btn" type="submit">Trennen</button></form>{% endif %}</td>
+</tr>
+{% endfor %}
+</table></div>
+{% else %}<p class="muted">Noch kein Handy gekoppelt.</p>{% endif %}
+<p class="muted">Ein gekoppeltes Handy liest die Lage (<code>/m/</code>) mit einer eigenen Sitzung von
+acht Stunden, die es mit seinem Geräteschlüssel still verlängert. Es öffnet keine andere Seite.
+„Trennen“ wirkt sofort; ein deaktiviertes Konto verliert alle seine Geräte.</p>
+"""
+
+DEVICE_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+
+
+def identity_devices():
+    try:
+        r = INTERNAL.get(f"{IDENTITY}/internal/devices",
+                         params={"actor": caller_name()}, timeout=5)
+        return (r.json() or {}).get("devices", []) if r.status_code == 200 else []
+    except Exception:  # noqa: BLE001 -- the page says nothing is there
+        return []
+
+
+def _may_pair():
+    """Who gets the button: those the phone shows a picture to (situation.pick,
+    stage 2 -- bound persons follow with stage 3)."""
+    return bool(caller_roles() & {"server_admin", "tenant_admin"})
+
+
+def _devices_page(code="", status=200):
+    role, mine = caller_scope()
+    devs = identity_devices()
+    base = "https://" + request.host
+    note = ""
+    if role == "tenant_admin" and multi_tenant():
+        note = f"Mandant {tenant_name(mine)} — die Geräte der Menschen dieses Mandanten."
+    elif role == "server_admin":
+        note = "Alle Geräte des Knotens."
+    return page(DEVICES_BODY, "Geräte", "devices", status=status, devices=devs,
+                many=len({d.get("user") for d in devs}) > 1 or role in ("server_admin",
+                                                                       "tenant_admin"),
+                may_pair=_may_pair(), code=code, host=request.host.split(":")[0], base=base,
+                qr=qr.svg(qr.encode(f"{base}/m/?pair={code}"), scale=5) if code else "",
+                scope_note=note, msg=request.args.get("msg"), error=request.args.get("err"))
+
+
+@app.get("/geraete")
+def devices_view():
+    return _devices_page()
+
+
+@app.post("/geraete/koppeln")
+def devices_pair():
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    if not _may_pair():
+        return redirect("/geraete?err=" + quote(
+            "Die Handy-App zeigt bisher nur server_admin und tenant_admin eine Lage."), code=303)
+    try:
+        r = INTERNAL.post(f"{IDENTITY}/internal/devices/code",
+                          json={"actor": caller_name(), "host": request.host}, timeout=5)
+        j = r.json() or {}
+    except Exception:  # noqa: BLE001
+        r, j = None, {}
+    if r is None or r.status_code != 200 or not j.get("code"):
+        return redirect("/geraete?err=" + quote(j.get("error") or "Kein Code — identity "
+                                                "antwortet nicht."), code=303)
+    resp = make_response(_devices_page(code=j["code"]))
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.post("/geraete/<did>/trennen")
+def devices_separate(did):
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    if not DEVICE_ID_RE.match(did or ""):
+        return redirect("/geraete?err=" + quote("Unbekanntes Gerät."), code=303)
+    try:
+        r = INTERNAL.post(f"{IDENTITY}/internal/devices/{did}/revoke",
+                          json={"actor": caller_name()}, timeout=5)
+        j = r.json() or {}
+    except Exception:  # noqa: BLE001
+        r, j = None, {}
+    if r is not None and r.status_code == 200:
+        return redirect("/geraete?msg=" + quote(
+            "Das Gerät ist getrennt — seine Sitzung endet ab sofort."), code=303)
+    return redirect("/geraete?err=" + quote(j.get("error") or "Trennen fehlgeschlagen."),
+                    code=303)

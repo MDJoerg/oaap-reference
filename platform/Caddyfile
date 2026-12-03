@@ -265,6 +265,34 @@
 		}
 	}
 
+	# RFC-0142 stage 2: the phone's two doors (appctl.mobile_routes writes
+	# the same at every generated site). The shell without a login cookie
+	# is public -- nothing personal in it; /m/api accepts a phone's device
+	# token, and only here (identity's /verify?device=1).
+	@m_shell_anon {
+		path /m /m/ /m/manifest.webmanifest /m/sw.js /m/icon-192.png /m/icon-512.png
+		not header_regexp Cookie (^|[;[:space:]])oaap_session=
+	}
+	handle @m_shell_anon {
+		request_header -X-OAAP-User
+		request_header -X-OAAP-Roles
+		request_header -X-OAAP-User-Id
+		request_header -X-OAAP-Display-Name
+		request_header -X-OAAP-Email
+		request_header -X-OAAP-User-Assertion
+		request_header -X-OAAP-User-Idp
+		reverse_proxy portal:8000
+	}
+	handle /m/api/* {
+		forward_auth identity:8000 {
+			uri /verify?device=1
+			copy_headers X-OAAP-User X-OAAP-Roles X-OAAP-User-Id X-OAAP-Display-Name X-OAAP-Email X-OAAP-User-Assertion X-OAAP-User-Idp
+			header_up -Connection
+			header_up -Upgrade
+		}
+		reverse_proxy portal:8000
+	}
+
 	handle {
 		forward_auth identity:8000 {
 			uri /verify

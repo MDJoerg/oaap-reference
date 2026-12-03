@@ -24117,6 +24117,39 @@ def load_external():
     return load_external_conf()[0]
 
 
+# RFC-0142 stage 2: the phone's two doors. The app's shell (page,
+# manifest, worker, icons) carries nothing personal and must open on a
+# phone that has no login cookie -- an installed app on iOS keeps its own
+# storage, and a paired app proves itself with its device token, not with
+# a cookie. With a cookie the shell takes the normal way (stage 1: the
+# name of the node for its operators). /m/api is asked of identity with
+# `device=1`: the only place a phone's token counts (resolve_principal).
+MOBILE_SHELL_PATHS = ("/m", "/m/", "/m/manifest.webmanifest", "/m/sw.js",
+                      "/m/icon-192.png", "/m/icon-512.png")
+SESSION_COOKIE = "oaap_session"   # identity's SESSION_COOKIE_NAME
+
+
+def mobile_routes(indent="\t"):
+    i = indent
+    lines = [f"{i}@m_shell_anon {{",
+             f"{i}\tpath " + " ".join(MOBILE_SHELL_PATHS),
+             f"{i}\tnot header_regexp Cookie (^|[;[:space:]]){SESSION_COOKIE}=",
+             f"{i}}}",
+             f"{i}handle @m_shell_anon {{"]
+    lines += strip_identity(i + "\t")
+    lines.append(f"{i}\treverse_proxy portal:8000")
+    lines.append(f"{i}}}")
+    lines.append(f"{i}handle /m/api/* {{")
+    lines.append(f"{i}\tforward_auth identity:8000 {{")
+    lines.append(f"{i}\t\turi /verify?device=1")
+    lines.append(f"{i}\t\t" + _COPY_IDENTITY)
+    lines += [i + x[1:] for x in _AUTH_NO_UPGRADE]
+    lines.append(f"{i}\t}}")
+    lines.append(f"{i}\treverse_proxy portal:8000")
+    lines.append(f"{i}}}")
+    return lines
+
+
 def _portal_site_body():
     """Handler block for the platform apex (portal, auth, setup, hook)."""
     lines = []
@@ -24232,6 +24265,7 @@ def _portal_site_body():
     lines.append("\t\t\treverse_proxy twin:8000")
     lines.append("\t\t}")
     lines.append("\t}")
+    lines += mobile_routes()
     lines.append("\thandle {")
     lines.append("\t\tforward_auth identity:8000 {")
     lines.append("\t\t\turi /verify")

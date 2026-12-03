@@ -101,7 +101,8 @@ for h in appctl.IDENTITY_HEADERS:
 
 caddyfile = read(PLATFORM_DIR, "Caddyfile")
 copy_lines = [l for l in caddyfile.splitlines() if "copy_headers" in l]
-ok("der feste Caddyfile hat drei copy_headers-Zeilen", len(copy_lines) == 3,
+# vier seit 0.1.416: /m/api/* fragt identity mit device=1 (RFC-0142 Stufe 2)
+ok("der feste Caddyfile hat vier copy_headers-Zeilen", len(copy_lines) == 4,
    copy_lines)
 ok("und jede nennt alle fuenf",
    all(all(h in l for h in appctl.IDENTITY_HEADERS) for l in copy_lines),
@@ -140,10 +141,12 @@ stripped = [l.strip().removeprefix("request_header -")
 # werden alle fuenf gestrippt. Elf seit 0.1.350: /twin/v1/inbound/*, die
 # eingehenden Webhooks des Zwillings (oaap.data.twin 0.14 SS2.26, RFC-0120
 # D13) -- ein fremdes System hat keinen Schluessel, nur die Signatur des
-# Empfaengers zaehlt. Die Zahl steht
+# Empfaengers zaehlt. Zwoelf seit 0.1.416: die Huelle der Handy-App ohne
+# Login-Cookie (RFC-0142 Stufe 2) -- nichts Persoenliches darin, ein
+# gekoppeltes Handy hat kein Cookie. Die Zahl steht
 # hier, damit eine weitere Route diesen Test anfassen muss -- und dabei
 # jede Stelle mit allen fuenf Kopfzeilen.
-PUBLIC_ROUTES = 11
+PUBLIC_ROUTES = 12
 ok(f"der feste Caddyfile strippt an {PUBLIC_ROUTES} Stellen",
    len(stripped) == PUBLIC_ROUTES * len(appctl.IDENTITY_HEADERS),
    f"{len(stripped)} Zeilen: {sorted(set(stripped))}")

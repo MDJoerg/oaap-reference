@@ -38,6 +38,8 @@ GROUPS = (
     ("Menschen & Zugänge", (
         ("users", "/users", "Benutzer", "is_user_admin"),
         ("keys", "/keys", "Zugänge", "is_user_admin"),
+        # RFC-0142 stage 2: phones paired to a person
+        ("devices", "/geraete", "Geräte", "is_user_admin"),
         ("cohorts", "/kohorten", "Kohorten", "has_cohorts"),
         ("tenant", "/tenant", "Mandant", "show_tenant_admin"),
     )),

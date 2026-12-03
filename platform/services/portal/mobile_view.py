@@ -21,6 +21,13 @@ reaches /m like every portal page. Stage 0 measured that the manifest
 behind the login installs when its link says crossorigin="use-credentials"
 (RFC-0142 §12).
 
+Paired (stage 2, §4/§4a): the app keeps a list of identities -- one per
+pairing, each with its device token and a non-extractable WebCrypto key
+in IndexedDB that renews the token silently. A call carries the token in
+`Authorization` (never a cookie), so several accounts of one node live
+side by side; the top bar names the active one, „Alle“ merges their Lage.
+Without a pairing the app works as in stage 1, with the browser's login.
+
 Pure: strings and bytes for the routes in app.py.
 """
 import json
@@ -28,7 +35,7 @@ import struct
 import zlib
 
 THEME = "#0b3d5c"
-SW_VERSION = "m-2"
+SW_VERSION = "m-3"
 
 
 def colour_hex(key):
@@ -158,6 +165,13 @@ body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui,-appl
 header{background:var(--bar);color:#fff;padding:calc(10px + env(safe-area-inset-top)) 16px 10px;
 position:sticky;top:0;z-index:2}
 header h1{font-size:18px;margin:0}
+header .band{position:absolute;left:0;right:0;top:0;height:4px}
+.who{margin-left:auto;border:1px solid rgba(255,255,255,.5);border-radius:14px;background:none;color:#fff;
+font:inherit;font-size:13px;padding:4px 10px;max-width:46%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.idc{display:flex;gap:10px;align-items:center}
+.sw{flex:0 0 14px;height:14px;border-radius:4px}
+.tag{display:inline-block;font-size:12px;padding:1px 7px;border-radius:9px;color:#fff;margin-right:6px}
+.err{color:var(--red)}
 header .sub{font-size:13px;opacity:.85}
 main{padding:12px 12px 0;max-width:640px;margin:0 auto}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;margin:0 0 10px;
@@ -204,9 +218,10 @@ padding:12px 18px;min-height:48px;margin:4px 8px 4px 0}
 </style>
 </head>
 <body>
-<header><div class="row" style="align-items:center">
+<header><div class="band" id="band" hidden></div><div class="row" style="align-items:center">
 <button class="back" id="back" hidden aria-label="Zurück">‹</button>
-<div><h1 id="title">__NAME__</h1><div class="sub" id="sub">__NODE__</div></div></div></header>
+<div style="min-width:0"><h1 id="title">__NAME__</h1><div class="sub" id="sub">__NODE__</div></div>
+<button class="who" id="who" aria-label="Konten">Konten</button></div></header>
 <div class="warn" id="warn" hidden></div>
 <main id="main"><div class="card calm mute">Lade die Lage …</div></main>
 <nav id="nav">
@@ -219,28 +234,115 @@ padding:12px 18px;min-height:48px;margin:4px 8px 4px 0}
 "use strict";
 const KEY = 'oaap.m.lage';
 const NAME = document.getElementById('title').textContent;
-const NODE = document.getElementById('sub').textContent;
+let NODE = document.getElementById('sub').textContent;
 const OPEN_KEY = 'oaap.m.open';
+const IDS_KEY = 'oaap.m.ids', ACT_KEY = 'oaap.m.active';
 let opened = {};
 try{opened=JSON.parse(localStorage.getItem(OPEN_KEY)||'{}')||{};}catch(e){}
 let pic = null, who = null, view = 'lage', detail = null, stale = false, sl = null, made = null;
+// RFC-0142 §4a: the identities of this phone -- one per pairing
+let ids = [];
+try{ids=(JSON.parse(localStorage.getItem(IDS_KEY)||'[]')||[]).filter(x=>x&&x.id);}catch(e){}
+let active = localStorage.getItem(ACT_KEY)||'';     // a device id, 'all', or '' (the browser's login)
+if(active&&active!=='all'&&!ids.some(x=>x.id===active))active=ids.length?ids[0].id:'';
+let all = {}, pairCode = '', pkOpt = {}, cookieOk = null, fromAll = false;
 const $ = s => document.querySelector(s);
+function saveIds(){try{localStorage.setItem(IDS_KEY,JSON.stringify(ids));localStorage.setItem(ACT_KEY,active);}catch(e){}}
+function cur(){return ids.find(x=>x.id===active)||null;}
+const PAL=['#1565c0','#6a1b9a','#00695c','#ad1457','#ef6c00','#4e342e','#37474f','#2e7d32'];
+function idColour(p){let h=0;const t=(p.user||'')+'|'+(p.tenant||'')+'|'+(p.id||'');
+  for(let i=0;i<t.length;i++)h=(h*31+t.charCodeAt(i))>>>0;return PAL[h%PAL.length];}
+const b64u=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
+const ub64u=t=>Uint8Array.from(atob(t.replace(/-/g,'+').replace(/_/g,'/')+'==='.slice((t.length+3)%4)),c=>c.charCodeAt(0));
+// the device key: made here, never leaves the phone (IndexedDB keeps the CryptoKey itself)
+function idb(){return new Promise((ok,no)=>{const r=indexedDB.open('oaap-m',1);
+  r.onupgradeneeded=()=>r.result.createObjectStore('keys');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});}
+async function keyDo(mode,fn){const db=await idb();return new Promise((ok,no)=>{const t=db.transaction('keys',mode);
+  const q=fn(t.objectStore('keys'));t.oncomplete=()=>ok(q&&q.result);t.onerror=()=>no(t.error);});}
+const keyPut=(id,k)=>keyDo('readwrite',s=>s.put(k,id));
+const keyGet=id=>keyDo('readonly',s=>s.get(id));
+const keyDel=id=>keyDo('readwrite',s=>s.delete(id));
+async function renew(p){
+  // D3: silently, with the device key -- no fingerprint for opening the app
+  try{const k=await keyGet(p.id);if(!k){p.err='Geräteschlüssel fehlt — neu koppeln.';saveIds();return false;}
+    const ts=Math.floor(Date.now()/1000);
+    const sig=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},k,
+      new TextEncoder().encode('oaap-device-renew|'+p.id+'|'+ts));
+    const r=await fetch('/auth/device/renew',{method:'POST',credentials:'omit',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({device:p.id,ts:ts,sig:b64u(sig)})});
+    const j=await r.json().catch(()=>({}));
+    if(!r.ok||!j.ok){p.err=j.error||('Erneuern: Fehler '+r.status);saveIds();return false;}
+    p.token=j.token;p.expires=Date.parse(j.expires);p.err='';saveIds();return true;
+  }catch(e){return false;}}
+async function api(p,path,opts){
+  // with an identity: its token, no cookie; without: the browser's login (stage 1)
+  opts=Object.assign({cache:'no-store'},opts||{});
+  if(!p){opts.credentials='include';return fetch(path,opts);}
+  opts.credentials='omit';
+  if(!p.token||!(p.expires-Date.now()>60000))await renew(p);
+  const go=()=>fetch(path,Object.assign({},opts,{headers:Object.assign({},opts.headers||{},
+    {'Authorization':'Bearer '+(p.token||'')})}));
+  let r=await go();
+  if(r.status===401&&await renew(p))r=await go();
+  return r;}
+function devName(){const u=navigator.userAgent;
+  const os=/Android/.test(u)?'Android':/iPhone|iPad/.test(u)?'iPhone':/Windows/.test(u)?'Windows':/Mac/.test(u)?'Mac':'Gerät';
+  const br=/Firefox\\//.test(u)?'Firefox':/EdgA?\\//.test(u)?'Edge':/Chrome\\//.test(u)?'Chrome':/Safari\\//.test(u)?'Safari':'';
+  return os+(br?' · '+br:'');}
+async function pair(code,name){
+  if(!window.isSecureContext||!(window.crypto&&crypto.subtle))throw new Error('Koppeln geht nur über https.');
+  const kp=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},false,['sign','verify']);
+  const raw=await crypto.subtle.exportKey('raw',kp.publicKey);
+  const r=await fetch('/auth/device/pair',{method:'POST',credentials:'omit',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({code:code,name:name,key:b64u(raw)})});
+  const j=await r.json().catch(()=>({ok:false,error:'Fehler '+r.status}));
+  if(!j.ok)throw new Error(j.error||('Fehler '+r.status));
+  await keyPut(j.device,kp.privateKey);
+  const w=j.who||{};
+  const p={id:j.device,token:j.token,expires:Date.parse(j.expires),user:w.user||'',tenant:w.tenant_label||'',
+    label:(w.user||'')+(w.tenant_label?' · '+w.tenant_label:''),passkey:false,err:''};
+  ids.push(p);active=p.id;saveIds();return p;}
+async function prepPasskey(p){
+  // fetched before the tap: Safari wants credentials.create() right inside the gesture
+  try{const r=await api(p,'/auth/device/passkey',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    const j=await r.json();if(j.ok)pkOpt[p.id]=j;}catch(e){}}
+async function addPasskey(p){
+  const o=pkOpt[p.id];if(!o)throw new Error('Keine Verbindung — gleich noch einmal.');
+  delete pkOpt[p.id];
+  const c=await navigator.credentials.create({publicKey:{challenge:ub64u(o.challenge),
+    rp:{id:o.rp,name:'OAAP Lage'},user:{id:ub64u(o.user_handle),name:p.user||'oaap',displayName:p.label||p.user||'oaap'},
+    pubKeyCredParams:[{type:'public-key',alg:-7}],attestation:'none',timeout:60000,
+    authenticatorSelection:{authenticatorAttachment:'platform',residentKey:'preferred',userVerification:'required'}}});
+  const r=await api(p,'/auth/device/passkey',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({clientDataJSON:b64u(c.response.clientDataJSON),attestationObject:b64u(c.response.attestationObject)})});
+  const j=await r.json().catch(()=>({}));if(!j.ok)throw new Error(j.error||('Fehler '+r.status));
+  p.passkey=true;saveIds();}
+async function forget(p){
+  try{await api(p,'/auth/device/forget',{method:'POST'});}catch(e){}
+  try{await keyDel(p.id);}catch(e){}
+  try{localStorage.removeItem(KEY+'.'+p.id);}catch(e){}
+  ids=ids.filter(x=>x!==p);delete all[p.id];
+  if(active===p.id||(active==='all'&&ids.length<2))active=ids.length?ids[0].id:'';saveIds();}
+function cacheKey(){return KEY+(active?'.'+active:'');}
 function el(tag, cls, text){const e=document.createElement(tag);if(cls)e.className=cls;
   if(text!==undefined&&text!==null)e.textContent=String(text);return e;}
 function hm(iso){if(!iso)return '';const d=new Date(iso);if(isNaN(d))return iso;
   return d.toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'});}
 function dayTime(iso){const d=new Date(iso);if(isNaN(d))return iso||'';
   return d.toLocaleDateString('de-DE',{weekday:'short',day:'2-digit',month:'2-digit'})+' '+hm(iso);}
-function entryCard(e, showInst){
+function entryCard(e, showInst, idp){
   const c=el('div','card row'+(e.instance&&pic.instances[e.instance]?' tap':''));
   c.appendChild(el('span','dot '+e.level));
-  const t=el('div');t.appendChild(el('div','',e.text));
+  const t=el('div');
+  if(idp){const g=el('span','tag',idp.label||idp.user);g.style.background=idColour(idp);t.appendChild(g);}
+  t.appendChild(el('span','',e.text));
   const meta=[];const tl=(pic.tenants||{})[e.tenant];if(tl)meta.push(tl);
   if(e.since)meta.push('seit '+dayTime(e.since));
   if(e.when)meta.push(dayTime(e.when)+(e.who?' · '+e.who:''));
   if(meta.length)t.appendChild(el('div','mute',meta.join(' · ')));
   c.appendChild(t);
-  if(e.instance&&pic.instances[e.instance])c.onclick=()=>openDetail(e.instance);
+  if(e.instance&&pic.instances[e.instance]){const k=e.instance,mine=pic;
+    c.onclick=()=>{if(idp){fromAll=true;active=idp.id;pic=mine;}openDetail(k);};}
   return c;}
 function section(main, title, rows, empty){
   main.appendChild(el('h2','',title));
@@ -323,7 +425,7 @@ function renderLink(main){
   const go=el('button','btn','Kurzlink anlegen');go.type='submit';f.appendChild(go);
   f.appendChild(el('div','mute','Beim Kurzlinkdienst '+(sl.service||'')+'. Ein Link wird nie gelöscht, nur pausiert — im Portal.'));
   f.onsubmit=async ev=>{ev.preventDefault();go.disabled=true;go.textContent='Lege an …';
-    try{const r=await fetch('/m/api/kurzlink',{method:'POST',credentials:'include',
+    try{const r=await api(cur(),'/m/api/kurzlink',{method:'POST',
         headers:{'Content-Type':'application/json'},body:JSON.stringify({target:t.value,title:ti.value,channel:ch.value})});
       const j=await r.json().catch(()=>({ok:false,error:'Fehler '+r.status}));
       if(!j.ok){warn(j.error||('Fehler '+r.status));go.disabled=false;go.textContent='Kurzlink anlegen';return;}
@@ -364,35 +466,127 @@ function renderDetail(main,k){
   const h=(pic.happened||[]).filter(mine);if(h.length)section(main,'Diese Woche',h);
   const a=el('div','card');const l=el('a','','Im Portal öffnen');l.href='/instances/'+encodeURIComponent(k);
   a.appendChild(l);main.appendChild(a);}
+function renderIds(main){
+  // RFC-0142 §4a: the identities of this phone, „Alle“, and a new pairing
+  main.appendChild(el('h2','','Konten auf diesem Handy'));
+  const pick=(id)=>{active=id;saveIds();view='lage';detail=null;pic=null;restore();load();};
+  if(ids.length>1){const c=el('div','card tap idc');
+    c.appendChild(el('span','sw'));c.lastChild.style.background='linear-gradient(90deg,'+ids.map(idColour).join(',')+')';
+    const t=el('div');t.appendChild(el('div','','Alle'));t.appendChild(el('div','mute','Die Lage aller Konten zusammen'));
+    c.appendChild(t);if(active==='all')c.appendChild(el('b','','✓'));c.onclick=()=>pick('all');main.appendChild(c);}
+  ids.forEach(p=>{const c=el('div','card');const top=el('div','idc tap');
+    const sw=el('span','sw');sw.style.background=idColour(p);top.appendChild(sw);
+    const t=el('div');t.style.flex='1';t.appendChild(el('div','',p.label||p.user));
+    t.appendChild(el('div','mute',[p.user,p.role,p.passkey?'Fingerabdruck hinterlegt':'ohne Fingerabdruck'].filter(Boolean).join(' · ')));
+    if(p.err)t.appendChild(el('div','err',p.err));
+    top.appendChild(t);if(active===p.id)top.appendChild(el('b','','✓'));top.onclick=()=>pick(p.id);c.appendChild(top);
+    const row=el('div');row.style.marginTop='8px';
+    if(!p.passkey&&window.PublicKeyCredential){const b=el('button','btn','Fingerabdruck hinterlegen');
+      if(!pkOpt[p.id])prepPasskey(p);
+      b.onclick=async()=>{b.disabled=true;try{await addPasskey(p);warn('');}catch(e){warn('Fingerabdruck: '+(e.message||e));
+        prepPasskey(p);}render();};row.appendChild(b);}
+    const out=el('button','btn sec','Abmelden');out.onclick=async()=>{
+      if(!confirm('„'+(p.label||p.user)+'“ auf diesem Handy abmelden? Die Kopplung endet auch im Portal.'))return;
+      out.disabled=true;await forget(p);pic=null;restore();if(ids.length||active==='')load();render();};
+    row.appendChild(out);c.appendChild(row);main.appendChild(c);});
+  if(cookieOk){const c=el('div','card tap idc');c.appendChild(el('span','sw grey'));
+    const t=el('div');t.appendChild(el('div','','Anmeldung im Browser'));
+    t.appendChild(el('div','mute','ohne Kopplung, so lange die Anmeldung gilt'));c.appendChild(t);
+    if(active==='')c.appendChild(el('b','','✓'));c.onclick=()=>pick('');main.appendChild(c);}
+  main.appendChild(el('h2','',ids.length?'Weiteres Konto koppeln':'Handy koppeln'));
+  const f=el('form','card');
+  const fld=(lab,inp)=>{const l=el('label','f',lab);l.appendChild(inp);f.appendChild(l);return inp;};
+  const code=document.createElement('input');code.required=true;code.autocomplete='one-time-code';
+  code.autocapitalize='characters';code.placeholder='z. B. K7PM 4QXA';code.value=pairCode;fld('Code aus dem Portal (Geräte → Handy koppeln)',code);
+  const nm=document.createElement('input');nm.maxLength=60;nm.value=devName();fld('Name dieses Handys (im Portal sichtbar)',nm);
+  const go=el('button','btn','Koppeln');go.type='submit';f.appendChild(go);
+  f.appendChild(el('div','mute','Ein anderes Konto: im Portal mit dem anderen Konto anmelden, dort einen Code erzeugen.'));
+  f.onsubmit=async ev=>{ev.preventDefault();go.disabled=true;go.textContent='Kopple …';
+    try{await pair(code.value,nm.value);pairCode='';warn('');view='ids';pic=null;await load();render();}
+    catch(e){warn(e.message||String(e));go.disabled=false;go.textContent='Koppeln';}};
+  main.appendChild(f);}
+function renderAll(main){
+  const rows=[];const order={red:0,yellow:1,info:2,green:3,grey:4};
+  ids.forEach(p=>{const q=all[p.id];if(!q||!q.pic)return;
+    ['unusual','deviations','coming'].forEach(k=>(q.pic[k]||[]).forEach(e=>rows.push([e,p,q.pic])));});
+  ids.forEach(p=>{const q=all[p.id];if(q&&q.error){const c=el('div','card');const g=el('span','tag',p.label||p.user);
+    g.style.background=idColour(p);c.appendChild(g);c.appendChild(el('span','err',q.error));main.appendChild(c);}});
+  if(!rows.length){const k=el('div','card calm');k.appendChild(el('div','','Alles ruhig'));
+    k.appendChild(el('div','mute','In keinem Konto etwas Auffälliges.'));main.appendChild(k);return;}
+  rows.sort((a,b)=>(order[a[0].level]??5)-(order[b[0].level]??5));
+  main.appendChild(el('h2','','Auffällig, alle Konten'));
+  const keep=pic;rows.forEach(r=>{pic=r[2];main.appendChild(entryCard(r[0],false,r[1]));});pic=keep;}
+function header(){
+  const p=cur();const w=(p&&p.who)||who||{};
+  const place=w.node||NODE||'';
+  $('#title').textContent=detail||(w.node?'Lage · '+w.node:w.tenant_label?'Lage · '+w.tenant_label:NAME);
+  const band=$('#band');band.hidden=!p&&active!=='all';
+  band.style.background=active==='all'?'linear-gradient(90deg,'+ids.map(idColour).join(',')+')':p?idColour(p):'';
+  if(w.colour){document.documentElement.style.setProperty('--bar',w.colour);
+    const m=document.querySelector('meta[name=theme-color]');if(m)m.content=w.colour;}
+  $('#who').textContent=active==='all'?'Alle':p?(p.label||p.user):(ids.length?'Browser':'Konten');
+  return place;}
 function render(){
   const main=$('#main');main.textContent='';
+  const place=header();
+  $('#nav').style.display=view==='ids'?'none':'';
+  document.querySelectorAll('nav button').forEach(b=>{b.hidden=(active==='all'&&b.dataset.v!=='lage')||
+    (b.dataset.v==='link'&&!(sl&&sl.ok));});
+  if(view==='ids'){$('#back').hidden=false;$('#title').textContent='Konten';
+    $('#sub').textContent=place;renderIds(main);window.scrollTo(0,0);return;}
+  if(active==='all'&&!detail){$('#back').hidden=true;
+    $('#sub').textContent=ids.length+' Konten'+(stale?' (offline)':'');renderAll(main);window.scrollTo(0,0);return;}
   if(!pic){main.appendChild(el('div','card calm mute','Noch keine Lage.'));return;}
   const where=pic.scope==='node'?'ganzer Knoten':'Mandant '+(pic.label||pic.scope);
-  $('#sub').textContent=(NODE?NODE+' · ':'')+where+' · Stand '+hm(pic.measured)+(stale?' (offline)':'');
-  $('#back').hidden=!detail;$('#title').textContent=detail||NAME;
+  $('#sub').textContent=(place?place+' · ':'')+where+' · Stand '+hm(pic.measured)+(stale?' (offline)':'');
+  $('#back').hidden=!detail;if(detail)$('#title').textContent=detail;
   document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.v===view));
   if(detail)return renderDetail(main,detail);
   if(view==='lage')renderLage(main);else if(view==='inst')renderInst(main);
   else if(view==='link')renderLink(main);else renderWoche(main);
   window.scrollTo(0,0);}
 function openDetail(k){detail=k;history.pushState({d:k},'');render();}
-$('#back').onclick=()=>history.back();
-window.onpopstate=()=>{detail=null;render();};
+$('#back').onclick=()=>{if(view==='ids'){view='lage';render();}else history.back();};
+$('#who').onclick=()=>{view='ids';detail=null;render();};
+window.onpopstate=()=>{detail=null;if(fromAll){fromAll=false;active='all';}render();};
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{view=b.dataset.v;
   if(detail){detail=null;history.back();}render();});
 function warn(t){const w=$('#warn');w.hidden=!t;w.textContent=t||'';}
-const busy=()=>view==='link'&&!detail;
+const busy=()=>(view==='link'&&!detail)||view==='ids';
+async function fetchLage(p){
+  // one identity's picture -> {pic, who, sl} or {error, login}
+  const r=await api(p,'/m/api/lage');
+  const ct=r.headers.get('content-type')||'';
+  if(r.redirected||!ct.includes('json'))return {error:'Anmeldung abgelaufen',login:true};
+  const j=await r.json().catch(()=>({ok:false}));
+  if(!r.ok||!j.ok)return {error:j.error||(p&&p.err)||('Fehler '+r.status),login:r.status===401};
+  if(p){p.who=j.who;p.role=(j.who||{}).role||'';
+    if(j.who&&j.who.tenant_label&&!p.tenant){p.tenant=j.who.tenant_label;}saveIds();}
+  return {pic:j.view,who:j.who,sl:j.shortlinks||null,note:j.note};}
+async function loadAll(){
+  const res=await Promise.all(ids.map(p=>fetchLage(p).catch(()=>({error:'Keine Verbindung',off:true}))));
+  ids.forEach((p,x)=>{const q=res[x];if(q.pic!==undefined||!all[p.id])all[p.id]=q;
+    else all[p.id]=Object.assign({},all[p.id],{error:q.error});
+    if(q.pic)try{localStorage.setItem(KEY+'.'+p.id,JSON.stringify({pic:q.pic,who:q.who}));}catch(e){}});
+  stale=res.every(q=>q.off);warn(stale?'Keine Verbindung — letzte bekannte Lage.':'');if(!busy())render();}
 async function load(){
+  if(active==='all')return loadAll().catch(()=>null);
   try{
-    const r=await fetch('/m/api/lage',{credentials:'include',cache:'no-store'});
-    const ct=r.headers.get('content-type')||'';
-    if(r.redirected||!ct.includes('json')){warn('Anmeldung abgelaufen — bitte neu öffnen.');
-      const a=el('a','',' Anmelden');a.href='/m/';$('#warn').appendChild(a);stale=true;if(!busy())render();return;}
-    const j=await r.json();
-    if(!r.ok||!j.ok){warn(j.error||('Fehler '+r.status));stale=true;if(!busy())render();return;}
-    pic=j.view;who=j.who;sl=j.shortlinks||null;stale=false;warn('');
+    const p=cur();
+    const q=await fetchLage(p);
+    if(q.error){
+      if(!p&&q.login){cookieOk=false;
+        if(!pic){view='ids';warn(ids.length?'':'Dieses Handy ist noch nicht gekoppelt — Code aus dem Portal eingeben, '+
+          'oder im Browser anmelden.');if(!ids.length){const a=el('a','',' Anmelden');a.href='/';$('#warn').appendChild(a);}
+          render();return;}
+        warn('Anmeldung abgelaufen — bitte neu öffnen.');const a=el('a','',' Anmelden');a.href='/';$('#warn').appendChild(a);}
+      else warn((p?(p.label||p.user)+': ':'')+q.error);
+      stale=true;if(!busy())render();return;}
+    if(!p)cookieOk=true;
+    pic=q.pic;who=q.who;sl=q.sl;stale=false;warn('');
     $('#navlink').hidden=!(sl&&sl.ok);if(view==='link'&&!(sl&&sl.ok))view='lage';
-    try{localStorage.setItem(KEY,JSON.stringify({pic:pic,who:who}));}catch(e){}
+    const j={note:q.note};
+    try{localStorage.setItem(cacheKey(),JSON.stringify({pic:pic,who:who}));}catch(e){}
     if(!pic){warn(j.note||'Die Lage wird gerade zum ersten Mal berechnet.');}
     // the minute's reload must not wipe a link being typed or just made
     if(view==='link'&&!detail&&sl&&sl.ok){if(pic)$('#sub').textContent=(NODE?NODE+' · ':'')+
@@ -400,7 +594,15 @@ async function load(){
     render();
   }catch(e){stale=true;warn('Keine Verbindung — letzte bekannte Lage.');if(!busy())render();}
 }
-try{const s=JSON.parse(localStorage.getItem(KEY)||'null');if(s){pic=s.pic;who=s.who;stale=true;render();}}catch(e){}
+function restore(){
+  // the last picture of the active identity (offline opening)
+  if(active==='all'){ids.forEach(p=>{try{const s=JSON.parse(localStorage.getItem(KEY+'.'+p.id)||'null');
+    if(s&&!all[p.id])all[p.id]={pic:s.pic,who:s.who};}catch(e){}});return;}
+  try{const s=JSON.parse(localStorage.getItem(cacheKey())||'null');if(s){pic=s.pic;who=s.who;stale=true;}}catch(e){}}
+// a code from the portal's QR (/m/?pair=…): straight to the pairing form
+try{const u=new URL(location.href);const c=u.searchParams.get('pair');
+  if(c){pairCode=c;view='ids';u.searchParams.delete('pair');history.replaceState(null,'',u.pathname+u.search);}}catch(e){}
+restore();if(pic||active==='all'||view==='ids')render();
 load();
 setInterval(()=>{if(document.visibilityState==='visible')load();},60000);
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')load();});
@@ -419,11 +621,15 @@ def page(name, short, node="", key=""):
             .replace("__SHORT__", escape(short)).replace("__NODE__", escape(node)))
 
 
-def api_answer(view, scope, user, role, note="", shortlinks=None):
+def api_answer(view, scope, user, role, note="", shortlinks=None, node="", colour="",
+               tenant_label=""):
     """The JSON /m/api/lage returns; `shortlinks` says whether the screen
-    *Kurzlink* can make one here ({ok, why, channels, service})."""
+    *Kurzlink* can make one here ({ok, why, channels, service}). `node`,
+    `colour` and `tenant_label` name the place for the app's top bar --
+    a paired app's shell is the same for everybody (stage 2)."""
     return {"ok": True, "view": view, "note": note,
-            "who": {"user": user, "role": role, "scope": scope},
+            "who": {"user": user, "role": role, "scope": scope, "node": node,
+                    "colour": colour, "tenant_label": tenant_label},
             "shortlinks": shortlinks or {"ok": False, "why": "", "channels": []}}
 
 

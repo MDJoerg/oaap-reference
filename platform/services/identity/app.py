@@ -65,6 +65,9 @@ import gates  # noqa: E402
 # RFC-0136: coupling tickets -- the ticket form and the states, shared with
 # appctl and the portal.
 import coupling  # noqa: E402
+# RFC-0142 stage 2: a phone paired to a person -- codes, device sessions,
+# the device key and the passkey (pure; this file keeps the store).
+import devices  # noqa: E402
 
 # The mount inside the container. Overridable only so that a test can
 # drive this service without inventing a /data on the developer's
@@ -1626,6 +1629,15 @@ def resolve_principal(instance=""):
         # stays the machine's answer (401, never a redirect). Anything
         # that LOOKS like ours stays a key, valid or not: a broken key is
         # never rescued by a cookie that happens to come along.
+        # RFC-0142 stage 2: a phone's device session. Its own prefix, its
+        # own store -- and only where the gateway says this is the phone's
+        # door (`/verify?device=1`, written by appctl, never by a client).
+        # Everywhere else it is refused, never rescued by a cookie.
+        if token.startswith(devices.TOKEN_PREFIX):
+            if request.args.get("device") != "1":
+                return None, "device", _key_refusal(
+                    "insufficient_scope", "a phone's session opens /m/api only", 403)
+            return _by_device(token)
         if not token.startswith(KEY_PREFIX) and session_username():
             return _by_session()
         return _by_key(token, instance)
@@ -6212,3 +6224,271 @@ def _bus_loop():
 
 if os.environ.get("OAAP_IDENTITY_BUS_LOOP", "1") == "1" and INTERNAL_KEY:
     threading.Thread(target=_bus_loop, daemon=True).start()
+
+
+# ------------------------------------------------- a phone (RFC-0142 stage 2)
+#
+# Pairing: the portal asks for a code on behalf of the signed-in person
+# (/internal/devices/code), shows it as QR and text; the installed app
+# redeems it at /auth/device/pair with the public half of its device key
+# and receives a device session. /auth/* is a public route at every site
+# (strip_identity): the code, the device key's signature and the token are
+# the only proofs here. The token opens /m/api and nothing else (see
+# resolve_principal).
+
+DEVICES_FILE = os.path.join(DATA_DIR, "devices.json")
+DEVICES_LOCK_FILE = os.path.join(DATA_DIR, "devices.lock")
+# last_seen is written at most this often per device -- a phone polls
+# every minute, and the store is a file
+DEVICE_TOUCH_S = 300
+
+
+@contextlib.contextmanager
+def devices_rw():
+    """The device store, open for change -- the lock spans the read
+    (users_rw's reasoning). A no-op lock where fcntl is missing."""
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+    fd = None
+    if fcntl is not None:
+        fd = os.open(DEVICES_LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        store = devices.normal(_load(DEVICES_FILE, devices.empty()))
+        before = json.dumps(store, sort_keys=True)
+        yield store
+        devices.prune(store, time.time())
+        if json.dumps(store, sort_keys=True) != before:
+            _save(DEVICES_FILE, store)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def load_devices():
+    return devices.normal(_load(DEVICES_FILE, devices.empty()))
+
+
+def _device_refusal(detail, status=401):
+    return _key_refusal("invalid_token" if status == 401 else "insufficient_scope",
+                        detail, status)
+
+
+def _by_device(token):
+    """Method `device`: which person's phone is this? Roles from the LIVE
+    user store, like a session -- and unlike an API key it carries
+    server_admin, because it reaches /m/api only, lasts 8 hours and is
+    renewed only with the phone's own key (RFC-0142 D3)."""
+    now = time.time()
+    dev, why = devices.by_token(load_devices(), token, now)
+    if dev is None:
+        return None, "device", _device_refusal(why)
+    user = find_user(load_users(), dev["user"])
+    if not user or not user["active"]:
+        return None, "device", _device_refusal("the person is gone or deactivated")
+    # moved to another tenant: the phone was paired for the old one
+    if (resolve_tenant(user.get("tenant")) or "") != (dev.get("tenant") or ""):
+        return None, "device", _device_refusal("the person now belongs to another tenant")
+    if now - dev.get("last_seen", 0) > DEVICE_TOUCH_S:
+        with devices_rw() as store:
+            d = devices.find(store, dev["id"])
+            if d is not None:
+                d["last_seen"] = now
+    return user, "device", None
+
+
+def _device_json(obj, status=200):
+    resp = make_response(json.dumps(obj, ensure_ascii=False), status)
+    resp.headers["Content-Type"] = "application/json; charset=utf-8"
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+def _device_host():
+    """The address the phone talks to (the gateway keeps Host)."""
+    return (request.host or "").split(":")[0].lower()
+
+
+def _device_who(user, dev):
+    t = resolve_tenant(user.get("tenant")) or ""
+    return {"user": user["username"], "display_name": user.get("display_name") or "",
+            "tenant": t, "tenant_label": _label_of(t), "roles": user.get("roles") or [],
+            "device": dev["id"], "host": dev.get("host", "")}
+
+
+@app.post("/internal/devices/code")
+def devices_code():
+    """A pairing code for the ACTOR's own phone at `host` (§4). The portal
+    asks on behalf of the signed-in person; nobody pairs a phone for
+    somebody else."""
+    body = request.get_json(force=True, silent=True) or {}
+    actor_name = _actor(body)
+    u = find_user(load_users(), actor_name)
+    if not u or not u.get("active", True):
+        return {"error": "Der handelnde Benutzer ist unbekannt oder inaktiv."}, 403
+    if (u.get("kind") or "human") != "human":
+        return {"error": "Nur Menschen koppeln ein Handy."}, 403
+    host = str(body.get("host") or "").split(":")[0].lower()
+    if not re.fullmatch(r"[a-z0-9.-]{1,253}", host):
+        return {"error": "Adresse fehlt."}, 400
+    now = time.time()
+    with devices_rw() as store:
+        code = devices.new_code(store, actor_name, host, actor_name, now)
+    return {"ok": True, "code": code, "expires": devices.iso(now + devices.CODE_TTL),
+            "ttl": devices.CODE_TTL}
+
+
+@app.get("/internal/devices")
+def devices_list():
+    """The phones this actor may see: the node (server_admin), the
+    tenant's people (tenant_admin), else one's own -- _key_visible's
+    three answers."""
+    actor_name = _actor(request.args)
+    if not actor_name:
+        return {"error": "actor fehlt."}, 400
+    role, actor_tenant, _err = authority(actor_name)
+    out = []
+    for d in load_devices()["devices"]:
+        if (role == "server_admin"
+                or (role == "tenant_admin" and (d.get("tenant") or "") == actor_tenant)
+                or d.get("user") == actor_name):
+            out.append(devices.public(d))
+    out.sort(key=lambda d: (d["revoked"], d["user"], d["created"]))
+    return {"devices": out, "scope": role or "self"}
+
+
+@app.post("/internal/devices/<did>/revoke")
+def devices_revoke(did):
+    """Trennen (§4): the person themself, their tenant_admin, the node's
+    server_admin."""
+    body = request.get_json(force=True, silent=True) or {}
+    actor_name = _actor(body)
+    role, actor_tenant, _err = authority(actor_name)
+    with devices_rw() as store:
+        d = devices.find(store, did)
+        if d is None:
+            return {"error": "Dieses Gerät gibt es nicht."}, 404
+        if not (role == "server_admin" or d.get("user") == actor_name
+                or (role == "tenant_admin" and (d.get("tenant") or "") == actor_tenant)):
+            return {"error": "Dieses Gerät gehört nicht in deinen Bereich."}, 403
+        was = d.get("revoked")
+        devices.revoke(store, did, actor_name, time.time())
+    if not was:
+        audit("device.revoke", d.get("tenant", ""), d.get("user", ""), who=actor_name,
+              role=role or "self", detail=f"device {did} ({d.get('name', '')})")
+    return {"ok": True, "already": bool(was)}
+
+
+@app.post("/auth/device/pair")
+def device_pair():
+    """{code, name, key} -> {ok, device, token, expires, who, passkey}.
+    `key` is the device key's public half (WebCrypto raw, base64url)."""
+    body = request.get_json(force=True, silent=True) or {}
+    brake = "devcode|" + _client_ip()
+    if _login_blocked(brake):
+        return _device_json({"ok": False, "error": "Zu viele falsche Codes — "
+                                                   "in einer Minute noch einmal."}, 429)
+    now = time.time()
+    host = _device_host()
+    users = load_users()
+    with devices_rw() as store:
+        entry, why = devices.redeem(store, body.get("code"), host, now)
+        if entry is None:
+            _login_failed(brake)
+            return _device_json({"ok": False, "error": why}, 403)
+        user = find_user(users, entry["user"])
+        if not user or not user["active"]:
+            return _device_json({"ok": False, "error": "Das Konto ist deaktiviert."}, 403)
+        try:
+            dev, token = devices.new_device(
+                store, entry, body.get("name"), str(body.get("key") or ""),
+                resolve_tenant(user.get("tenant")) or "", now)
+        except ValueError as e:
+            return _device_json({"ok": False, "error": str(e)}, 400)
+        challenge = devices.passkey_challenge(dev, now)
+    _login_succeeded(brake)
+    audit("device.pair", dev["tenant"], dev["user"], who=dev["user"], role="self",
+          detail=f"device {dev['id']} ({dev['name']}) at {host}")
+    return _device_json({
+        "ok": True, "device": dev["id"], "token": token,
+        "expires": devices.iso(dev["session"]["expires"]), "who": _device_who(user, dev),
+        "passkey": {"challenge": challenge, "rp": host, "user_handle": devices.user_handle(dev),
+                    "name": user["username"],
+                    "display_name": user.get("display_name") or user["username"]}})
+
+
+def _device_bearer():
+    """(device, user) for this request's device token, or a refusal."""
+    auth = request.headers.get("Authorization", "")
+    token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+    dev, why = devices.by_token(load_devices(), token, time.time())
+    if dev is None:
+        return None, _device_json({"ok": False, "error": why}, 401)
+    return dev, None
+
+
+@app.post("/auth/device/passkey")
+def device_passkey():
+    """The phone's passkey for this pairing: GET-free -- with no body a
+    fresh challenge, with {clientDataJSON, attestationObject} the
+    registration (RFC-0142 §4, used by stage 3's confirmations)."""
+    dev, refusal = _device_bearer()
+    if refusal:
+        return refusal
+    body = request.get_json(force=True, silent=True) or {}
+    now = time.time()
+    with devices_rw() as store:
+        d = devices.find(store, dev["id"])
+        if not body.get("attestationObject"):
+            ch = devices.passkey_challenge(d, now)
+            return _device_json({"ok": True, "challenge": ch, "rp": _device_host(),
+                                 "user_handle": devices.user_handle(d)})
+        why = devices.register_passkey(d, body.get("clientDataJSON"),
+                                       body.get("attestationObject"), _device_host(), now)
+    if why:
+        return _device_json({"ok": False, "error": why}, 400)
+    audit("device.passkey", dev.get("tenant", ""), dev["user"], who=dev["user"], role="self",
+          detail=f"device {dev['id']}")
+    return _device_json({"ok": True})
+
+
+@app.post("/auth/device/renew")
+def device_renew():
+    """{device, ts, sig} -> {ok, token, expires}: the device key signed
+    `oaap-device-renew|<device>|<ts>`. Silent -- no fingerprint (D3)."""
+    body = request.get_json(force=True, silent=True) or {}
+    did = str(body.get("device") or "")[:24]
+    brakes = ["devrenew|" + did, "devrenewclient|" + _client_ip()]
+    if any(_login_blocked(b) for b in brakes):
+        return _device_json({"ok": False, "error": "Zu viele Fehlversuche."}, 429)
+    users = load_users()
+    with devices_rw() as store:
+        dev, token, why = devices.renew(store, did, body.get("ts"), body.get("sig"), time.time())
+        if dev is not None:
+            user = find_user(users, dev["user"])
+            if (not user or not user["active"]
+                    or (resolve_tenant(user.get("tenant")) or "") != (dev.get("tenant") or "")):
+                dev["session"] = None
+                dev, token, why = None, None, "Das Konto ist deaktiviert oder umgezogen."
+    if dev is None:
+        for b in brakes:
+            _login_failed(b)
+        return _device_json({"ok": False, "error": why}, 401)
+    return _device_json({"ok": True, "token": token,
+                         "expires": devices.iso(dev["session"]["expires"]),
+                         "who": _device_who(user, dev)})
+
+
+@app.post("/auth/device/forget")
+def device_forget():
+    """„Abmelden“ on the phone: this pairing ends, here and there."""
+    dev, refusal = _device_bearer()
+    if refusal:
+        return refusal
+    with devices_rw() as store:
+        devices.revoke(store, dev["id"], dev["user"], time.time())
+    audit("device.revoke", dev.get("tenant", ""), dev["user"], who=dev["user"], role="self",
+          detail=f"device {dev['id']} ({dev.get('name', '')}), on the phone")
+    return _device_json({"ok": True})

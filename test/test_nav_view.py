@@ -48,7 +48,7 @@ server_admin = {"is_user_admin": True, "can_health": True, "can_store": True,
 g = nv.nav_groups(server_admin, "health")
 ok("Serververwalter auf Einzelknoten: alles ausser Zwilling und Mandant",
    labels(g) == ["Apps", "Instanzen", "Gesundheit", "Aufbau", "Datenträger", "Platz",
-                 "Benutzer", "Zugänge", "Kohorten", "Store", "Nachrichten", "Destinationen",
+                 "Benutzer", "Zugänge", "Geräte", "Kohorten", "Store", "Nachrichten", "Destinationen",
                  "Tore", "Kopplungen"], labels(g))
 ok("Gruppen in fester Reihenfolge, leere fehlen nicht hier",
    [x["title"] for x in g] == ["Betrieb", "Menschen & Zugänge",
