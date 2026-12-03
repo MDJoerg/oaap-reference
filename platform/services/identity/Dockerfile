@@ -12,6 +12,7 @@ COPY gates.py .
 COPY coupling.py .
 # RFC-0142 stage 2: a phone paired to a person
 COPY devices.py .
+COPY mobile_actions.py .
 # ... and its push (§5): the node's VAPID key, the message types of
 # oaap.core.notifications (the same catalogue the host and portal read)
 COPY webpush.py .

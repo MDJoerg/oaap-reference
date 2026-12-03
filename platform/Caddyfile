@@ -287,6 +287,7 @@
 	}
 	handle /m/api/* {
 		request_header -X-OAAP-Device-Origin
+		request_header -X-OAAP-Device-Confirmed
 		@m_api_preflight method OPTIONS
 		handle @m_api_preflight {
 			request_header -X-OAAP-User
@@ -302,7 +303,7 @@
 		handle {
 			forward_auth identity:8000 {
 				uri /verify?device=1
-				copy_headers X-OAAP-User X-OAAP-Roles X-OAAP-User-Id X-OAAP-Display-Name X-OAAP-Email X-OAAP-User-Assertion X-OAAP-User-Idp X-OAAP-Device-Origin
+				copy_headers X-OAAP-User X-OAAP-Roles X-OAAP-User-Id X-OAAP-Display-Name X-OAAP-Email X-OAAP-User-Assertion X-OAAP-User-Idp X-OAAP-Device-Origin X-OAAP-Device-Confirmed
 				header_up -Connection
 				header_up -Upgrade
 			}

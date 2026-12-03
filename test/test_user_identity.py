@@ -123,13 +123,14 @@ ok("der /auth/*-Block jeder Instanz entfernt alle fuenf",
 # Zeilenweise, nicht per Teilstring: "-X-OAAP-User" steckt auch in
 # "-X-OAAP-User-Id", und ein Zaehler, der sich selbst mitzaehlt, ist
 # ein Test, der immer gruen ist.
-# Die eine Kopfzeile der Tuer /m/api (RFC-0142 Stufe 2b) ist keine
-# Identitaets-Kopfzeile: sie wird dort gestrichen und aus /verify kopiert,
-# und test_foreign_node.py prueft genau das.
+# Die Kopfzeilen der Tuer /m/api (RFC-0142 Stufe 2b: die Herkunft, Stufe 3:
+# die bestaetigte Aktion) sind keine Identitaets-Kopfzeilen: sie werden dort
+# gestrichen und aus /verify kopiert; test_foreign_node.py und
+# test_mobile_actions.py pruefen genau das.
 stripped = [l.strip().removeprefix("request_header -")
             for l in caddyfile.splitlines()
             if l.strip().startswith("request_header -X-OAAP-")
-            and l.strip() != f"request_header -{appctl.DEVICE_ORIGIN_HEADER}"]
+            and l.strip() not in {f"request_header -{h}" for h in appctl.DEVICE_DOOR_HEADERS}]
 # Sechs seit 0.1.129: /connect/tunnel (oaap.net.connector) ist die
 # sechste oeffentliche Route. Sieben seit 0.1.131: /connect/client, der
 # Laptop-Client der Freigaben (oaap.net.connector 2.8.5). Acht seit

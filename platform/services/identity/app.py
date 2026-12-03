@@ -68,6 +68,7 @@ import coupling  # noqa: E402
 # RFC-0142 stage 2: a phone paired to a person -- codes, device sessions,
 # the device key and the passkey (pure; this file keeps the store).
 import devices  # noqa: E402
+import mobile_actions  # noqa: E402
 import notify  # noqa: E402
 import webpush  # noqa: E402
 
@@ -2476,6 +2477,15 @@ def verify():
     home = (getattr(g, "device", None) or {}).get("home", "") if _method == "device" else ""
     if home:
         hdrs[DEVICE_ORIGIN_HEADER] = home
+    # RFC-0142 §6, stage 3: an action from the phone carries the passkey's
+    # answer. Checked here, where the passkey is; the portal learns only
+    # which action was confirmed. A wrong answer stops the call.
+    proof = request.headers.get(DEVICE_PROOF_HEADER, "") if _method == "device" else ""
+    if proof:
+        confirmed, why = _device_proof(proof, user)
+        if why:
+            return _device_json({"ok": False, "error": why}, 403)
+        hdrs[DEVICE_CONFIRMED_HEADER] = confirmed
     return "", 204, hdrs
 
 
@@ -6249,6 +6259,12 @@ DEVICES_FILE = os.path.join(DATA_DIR, "devices.json")
 # it at the /m/api door only), and the preflight that door forwards
 DEVICE_ORIGIN_HEADER = "X-OAAP-Device-Origin"
 DEVICE_PREFLIGHT = "/auth/device/preflight"
+# stage 3: the phone's passkey answer for one action comes in PROOF; /verify
+# checks it and names the action it confirmed in CONFIRMED (appctl copies
+# that at the /m/api door only, the portal compares it with the request)
+DEVICE_PROOF_HEADER = "X-OAAP-Device-Proof"
+DEVICE_CONFIRMED_HEADER = "X-OAAP-Device-Confirmed"
+PROOF_MAX = 8192
 DEVICES_LOCK_FILE = os.path.join(DATA_DIR, "devices.lock")
 # last_seen is written at most this often per device -- a phone polls
 # every minute, and the store is a file
@@ -6584,6 +6600,64 @@ def device_foreign():
         devices.set_foreign(d, items, time.time())
         out = list(d.get("foreign") or [])
     return _device_json({"ok": True, "foreign": out})
+
+
+@app.post("/auth/device/confirm")
+def device_confirm():
+    """{instance, action, params} -> {ok, challenge, credential, rp, title}:
+    the question the passkey answers before an action (RFC-0142 §6, stage
+    3) -- bound to exactly this action, two minutes, one try. The answer
+    goes with the action itself to /m/api, through /verify."""
+    dev, refusal = _device_bearer()
+    if refusal:
+        return refusal
+    if dev.get("home"):
+        return _device_json({"ok": False, "error": (
+            "Aktionen für diesen Knoten gehen in seiner eigenen App oder im Portal — "
+            "ein Fingerabdruck gehört zu einer Adresse.")}, 409)
+    if not (dev.get("passkey") or {}).get("key"):
+        return _device_json({"ok": False, "error": (
+            "Für Aktionen braucht dieses Konto einen Fingerabdruck — unter Konten "
+            "„Fingerabdruck hinterlegen“.")}, 409)
+    body = request.get_json(force=True, silent=True) or {}
+    name = mobile_actions.clean_name(body.get("instance"))
+    action = str(body.get("action") or "")
+    payload, why = mobile_actions.clean(action, body.get("params"))
+    if not name:
+        why = why or "Welche Instanz?"
+    if why:
+        return _device_json({"ok": False, "error": why}, 400)
+    with devices_rw() as store:
+        d = devices.find(store, dev["id"])
+        ch = devices.confirm_challenge(d, mobile_actions.digest(name, action, payload),
+                                       time.time())
+        cred = d["passkey"]["id"]
+    return _device_json({"ok": True, "challenge": ch, "credential": cred,
+                         "rp": dev.get("host") or _device_host(),
+                         "title": mobile_actions.title(action, payload)})
+
+
+def _device_proof(proof, user):
+    """(digest, '') for a passkey answer to this device's pending question,
+    or ('', why). The question is spent either way; a wrong answer lands in
+    the audit."""
+    dev = getattr(g, "device", None) or {}
+    data = None
+    if len(proof) <= PROOF_MAX:
+        try:
+            data = json.loads(devices.ub64u(proof).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            data = None
+    with devices_rw() as store:
+        d = devices.find(store, dev.get("id", ""))
+        if d is None:
+            return "", "Die Kopplung gibt es nicht mehr."
+        confirmed, why = devices.verify_assertion(d, data, d.get("host") or _device_host(),
+                                                  time.time())
+    if why:
+        audit("device.confirm", dev.get("tenant", ""), user["username"], who=user["username"],
+              role="self", result="denied", detail=f"device {dev.get('id', '')}: {why}")
+    return confirmed, why
 
 
 @app.post("/auth/device/forget")

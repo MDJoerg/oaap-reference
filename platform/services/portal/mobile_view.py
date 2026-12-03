@@ -575,8 +575,63 @@ function renderDetail(main,k){
   const rows=[...(pic.unusual||[]).filter(mine),...(pic.deviations||[]).filter(mine),...(pic.coming||[]).filter(mine)];
   if(rows.length)section(main,'Lage',rows);
   const h=(pic.happened||[]).filter(mine);if(h.length)section(main,'Diese Woche',h);
+  actCard(main,k);
   const a=el('div','card');const l=el('a','','Im Portal öffnen');l.href=at(cur(),'/instances/'+encodeURIComponent(k));
   a.appendChild(l);main.appendChild(a);}
+// RFC-0142 §6, stage 3: actions. A tap asks the node for a question bound
+// to exactly this action; a second tap answers it with the fingerprint
+// (Safari wants credentials.get() right inside the gesture), and the
+// answer rides with the action to /m/api -- the node checks both.
+let pend = null, actMsg = {};
+async function ask(p,k,action,params){
+  if(action==='maintenance'&&params.on&&params.message===undefined){
+    pend={k:k,p:p,action:action,params:params,text:true};render();return;}
+  const body=JSON.stringify({instance:k,action:action,params:params});
+  pend={k:k,p:p,action:action,params:params,body:body,q:null};delete actMsg[k];render();
+  try{const r=await api(p,'/auth/device/confirm',{method:'POST',headers:{'Content-Type':'application/json'},body:body});
+    const q=await r.json().catch(()=>({ok:false,error:'Fehler '+r.status}));
+    if(!q.ok)throw new Error(q.error||('Fehler '+r.status));
+    if(pend&&pend.k===k&&pend.body===body)pend.q=q;}
+  catch(e){pend=null;actMsg[k]={err:true,t:e.message||String(e)};}
+  render();}
+async function confirmAct(){
+  const x=pend;if(!x||!x.q)return;let m;
+  try{const c=await navigator.credentials.get({publicKey:{challenge:ub64u(x.q.challenge),rpId:x.q.rp,
+      allowCredentials:[{type:'public-key',id:ub64u(x.q.credential)}],userVerification:'required',timeout:60000}});
+    const proof=b64u(new TextEncoder().encode(JSON.stringify({id:b64u(c.rawId),
+      clientDataJSON:b64u(c.response.clientDataJSON),authenticatorData:b64u(c.response.authenticatorData),
+      signature:b64u(c.response.signature)})));
+    const r=await api(x.p,'/m/api/aktion',{method:'POST',
+      headers:{'Content-Type':'application/json','X-OAAP-Device-Proof':proof},body:x.body});
+    const j=await r.json().catch(()=>({ok:false,error:'Fehler '+r.status}));
+    m=j.ok?{t:j.message||'Erledigt.'}:{err:true,t:j.error||('Fehler '+r.status)};}
+  catch(e){m={err:true,t:(e&&e.name==='NotAllowedError')?'Abgebrochen — nichts geschehen.':(e.message||String(e))};}
+  pend=null;actMsg[x.k]=m;render();load();}
+function actCard(main,k){
+  const p=cur();const c=el('div','card');c.appendChild(el('div','mute','Aktionen'));main.appendChild(c);
+  const say=t=>{const d=el('div','mute',t);d.style.marginTop='6px';c.appendChild(d);};
+  if(!p)return say('Aktionen gehen mit einem gekoppelten Konto und Fingerabdruck — unter Konten koppeln.');
+  if(p.base)return say('Aktionen für '+hostOf(p.base)+' gehen in dessen eigener App oder im Portal.');
+  if(!p.passkey)return say('Für Aktionen zuerst unter Konten „Fingerabdruck hinterlegen“.');
+  const m=actMsg[k];if(m){const d=el('div',m.err?'err':'',m.t);d.style.marginTop='6px';c.appendChild(d);}
+  const row=el('div');row.style.cssText='display:flex;flex-wrap:wrap;gap:8px;margin-top:10px';c.appendChild(row);
+  const btn=(t,fn,sec)=>{const b=el('button','btn'+(sec?' sec':''),t);b.onclick=fn;row.appendChild(b);return b;};
+  if(pend&&pend.k===k){
+    if(pend.text){const l=el('label','f','Satz für Besucher (freiwillig)');const inp=el('input');inp.maxLength=500;
+      inp.placeholder='Wir sind gleich wieder da.';l.appendChild(inp);c.insertBefore(l,row);
+      btn('Weiter',()=>{const x=pend;ask(x.p,k,x.action,Object.assign({},x.params,{message:inp.value.trim()}));});}
+    else if(!pend.q){const d=el('div','mute','Frage den Knoten …');c.insertBefore(d,row);}
+    else{const d=el('div','',pend.q.title+' — '+k);d.style.marginTop='6px';c.insertBefore(d,row);
+      btn('Mit Fingerabdruck bestätigen',confirmAct);}
+    btn('Abbrechen',()=>{pend=null;render();},true);return;}
+  const s=(pic.switches||{})[k]||{};const go=(a,prm)=>()=>ask(p,k,a,prm);
+  if(s.asleep){btn('Aufwecken',go('wake',{}));return;}
+  btn(s.maintenance?'Wartung aus':'Wartung an',go('maintenance',{on:!s.maintenance}));
+  btn('Neu starten',go('restart',{}),true);
+  btn(s.login?'Anmeldung freigeben':'Anmeldung erzwingen',go('login-required',{on:!s.login}),true);
+  if(s.ai!=='all')btn('Alle KI-Abrufer sperren',go('ai-fetchers',{level:'all'}),true);
+  if(s.ai)btn('KI-Abrufer zulassen',go('ai-fetchers',{level:''}),true);
+  btn('Seiten-Check jetzt prüfen',go('site-check',{op:'run'}),true);}
 function renderIds(main){
   // RFC-0142 §4a: the identities of this phone, „Alle“, and a new pairing
   main.appendChild(el('h2','','Konten auf diesem Handy'));
@@ -687,7 +742,7 @@ window.onpopstate=()=>{detail=null;if(fromAll){fromAll=false;active='all';}rende
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{view=b.dataset.v;
   if(detail){detail=null;history.back();}render();});
 function warn(t){const w=$('#warn');w.hidden=!t;w.textContent=t||'';}
-const busy=()=>(view==='link'&&!detail)||view==='ids';
+const busy=()=>(view==='link'&&!detail)||view==='ids'||!!pend;
 async function fetchLage(p){
   // one identity's picture -> {pic, who, sl} or {error, login}
   const r=await api(p,'/m/api/lage');
@@ -695,6 +750,7 @@ async function fetchLage(p){
   if(r.redirected||!ct.includes('json'))return {error:'Anmeldung abgelaufen',login:true};
   const j=await r.json().catch(()=>({ok:false}));
   if(!r.ok||!j.ok)return {error:j.error||(p&&p.err)||('Fehler '+r.status),login:r.status===401};
+  if(j.view)j.view.switches=j.switches||{};
   if(p){p.who=j.who;p.role=(j.who||{}).role||'';
     if(j.who&&j.who.tenant_label&&!p.tenant){p.tenant=j.who.tenant_label;}saveIds();}
   return {pic:j.view,who:j.who,sl:j.shortlinks||null,note:j.note};}
@@ -762,7 +818,7 @@ def page(name, short, node="", key=""):
 
 
 def api_answer(view, scope, user, role, note="", shortlinks=None, node="", colour="",
-               tenant_label=""):
+               tenant_label="", switches=None):
     """The JSON /m/api/lage returns; `shortlinks` says whether the screen
     *Kurzlink* can make one here ({ok, why, channels, service}). `node`,
     `colour` and `tenant_label` name the place for the app's top bar --
@@ -770,7 +826,9 @@ def api_answer(view, scope, user, role, note="", shortlinks=None, node="", colou
     return {"ok": True, "view": view, "note": note,
             "who": {"user": user, "role": role, "scope": scope, "node": node,
                     "colour": colour, "tenant_label": tenant_label},
-            "shortlinks": shortlinks or {"ok": False, "why": "", "channels": []}}
+            "shortlinks": shortlinks or {"ok": False, "why": "", "channels": []},
+            # stage 3: the switches' state now, per instance of the view
+            "switches": switches or {}}
 
 
 def dumps(obj):

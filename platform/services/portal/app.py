@@ -20410,6 +20410,7 @@ def gates_post(op):
 
 import mobile_view as mv  # noqa: E402
 import situation  # noqa: E402  (RFC-0142 §2: the picture's rules, shared with the host)
+import mobile_actions  # noqa: E402  (RFC-0142 §6: the phone's actions, shared with identity)
 
 SITUATION_DIR = "/apps-registry/situation"
 
@@ -20518,7 +20519,8 @@ def mobile_lage():
         resp = make_response(mv.dumps(mv.api_answer(
             view, scope, caller_name(), role, note, shortlinks=_mobile_shortlinks(scope),
             node=_mobile_node(), colour=mv.colour_hex(_mobile_icon_key() or ""),
-            tenant_label=(tenant_name(scope) if scope and scope != "node" else ""))))
+            tenant_label=(tenant_name(scope) if scope and scope != "node" else ""),
+            switches=_mobile_switches(view))))
     resp.headers["Content-Type"] = "application/json; charset=utf-8"
     return _mobile_no_store(resp)
 
@@ -20578,6 +20580,71 @@ def _mobile_json(obj, status=200):
     resp = make_response(mv.dumps(obj), status)
     resp.headers["Content-Type"] = "application/json; charset=utf-8"
     return _mobile_no_store(resp)
+
+
+# --- actions on the phone (RFC-0142 §6, stage 3). The phone asks identity
+# for a question bound to one action, the passkey answers it, and the
+# answer rides with the action through the /m/api door: identity's /verify
+# checks it and names the action it confirmed (the digest) in one header,
+# copied at that door only. Here the same digest is computed from what
+# arrived -- a different action, instance or text does not match. Then
+# the same spool action as the portal's button, with `via: mobile`; the
+# host judges again.
+
+MOBILE_CONFIRMED_HEADER = "X-OAAP-Device-Confirmed"
+MOBILE_ACT_WAIT = 30        # the phone waits this long, then hears „läuft noch“
+
+
+def _mobile_switches(view):
+    """The switches' state now, from the registry -- the picture is up to
+    five minutes old, and a button must show what it would change."""
+    insts = load_instances()
+    out = {}
+    for k in ((view or {}).get("instances") or {}):
+        inst = insts.get(k) or {}
+        out[k] = {"maintenance": bool(inst.get("maintenance")),
+                  "login": bool(inst.get("login_required")),
+                  "ai": str((inst.get("ai_fetchers") or {}).get("block") or ""),
+                  "asleep": (inst.get("state") or "") in ("standby", "waking")}
+    return out
+
+
+@app.post("/m/api/aktion")
+def mobile_action():
+    """{instance, action, params} with the passkey's answer -> {ok, message}
+    or {ok: false, error}. Only from this node's own app: a foreign
+    pairing has no passkey here (stage 2b)."""
+    if not _same_origin():
+        return _mobile_json({"ok": False, "error": "Aktionen gehen nur aus der App dieses Knotens."},
+                            403)
+    body = request.get_json(silent=True) or {}
+    name = mobile_actions.clean_name(body.get("instance"))
+    action = str(body.get("action") or "")
+    payload, why = mobile_actions.clean(action, body.get("params"))
+    if why or not name:
+        return _mobile_json({"ok": False, "error": why or "Welche Instanz?"}, 400)
+    got = request.headers.get(MOBILE_CONFIRMED_HEADER, "").strip()
+    if not got or not hmac.compare_digest(got, mobile_actions.digest(name, action, payload)):
+        return _mobile_json({"ok": False, "error": (
+            "Die Aktion ist nicht mit dem Fingerabdruck bestätigt.")}, 403)
+    denied = require_instance_may(name, bindings.action(action, payload, caller_name()))
+    if denied:
+        text, status = denied if isinstance(denied, tuple) else ("Zugriff verweigert.", 403)
+        return _mobile_json({"ok": False, "error": str(text)}, status)
+    if not load_instances().get(name):
+        return _mobile_json({"ok": False, "error": "Instanz nicht gefunden."}, 404)
+    if _deploy_now(name):
+        return _mobile_json({"ok": False, "error": (
+            "Für diese Instanz läuft gerade ein Deployment — warte, bis es fertig ist.")}, 409)
+    title = mobile_actions.title(action, payload)
+    res = _queue_and_wait(name, {"action": action, **payload, "via": "mobile"}, MOBILE_ACT_WAIT)
+    if res is None:
+        return _mobile_json({"ok": True, "pending": True,
+                             "message": f"{title}: läuft noch — die Lage zeigt es gleich."}, 202)
+    if not res.get("ok"):
+        return _mobile_json({"ok": False, "error": f"{title}: "
+                             + str(res.get("message") or "abgelehnt")}, 409)
+    return _mobile_json({"ok": True, "message": f"{title}: erledigt."})
 
 
 @app.post("/m/api/kurzlink")
@@ -20649,7 +20716,7 @@ DEVICES_BODY = """
 <li>„Zum Startbildschirm hinzufügen“ bzw. „Installieren“.</li>
 <li>Die App vom Startbildschirm öffnen, „Koppeln“ tippen und den Code eingeben
     (war der QR-Code der Weg, steht er schon drin).</li>
-<li>In der App „Fingerabdruck hinterlegen“ — den brauchen später die Aktionen.</li>
+<li>In der App „Fingerabdruck hinterlegen“ — den brauchen die Aktionen: Wartung, Neustart, Anmeldung erzwingen, Aufwecken, KI-Abrufer, Seiten-Check. Jede fragt ihn vor dem Senden noch einmal; das Protokoll vermerkt <code>via: mobile</code>.</li>
 <li>Wer Meldungen aufs Handy will: in der App „Push einschalten“ und die Meldungsarten wählen.
     Die E-Mail bleibt; aufs Handy kommt nur die Betreffzeile.</li>
 </ol>

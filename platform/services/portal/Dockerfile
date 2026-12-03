@@ -20,6 +20,7 @@ COPY site_stats.py .
 COPY site_check.py .
 # RFC-0143: who may do what to an instance -- the rule, shared with the host
 COPY bindings.py .
+COPY mobile_actions.py .
 # oaap.core.updates 2.6: the host's care state, read from the file the
 # node writes; the module renders the same facts the CLI renders.
 COPY host_care.py .

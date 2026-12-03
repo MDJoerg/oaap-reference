@@ -518,3 +518,72 @@ def register_passkey(dev, client_data_b64, att_obj_b64, host, now):
                       "uv": bool(flags & 0x04), "created": now}
     dev["challenge"] = None
     return ""
+
+
+# ------------------------------------------------- the second confirmation (stage 3)
+#
+# Before an action (§6) the phone asks the fingerprint or face again: a
+# WebAuthn assertion with user verification, over a challenge identity
+# made for exactly that action (its digest, `mobile_actions.digest`).
+# One challenge, one try, two minutes.
+
+CONFIRM_TTL = 120
+
+
+def confirm_challenge(dev, digest, now):
+    """A fresh question for the passkey, bound to one action."""
+    ch = b64u(secrets.token_bytes(32))
+    dev["confirm"] = {"value": ch, "digest": str(digest), "expires": now + CONFIRM_TTL}
+    return ch
+
+
+def verify_assertion(dev, data, host, now):
+    """Check a WebAuthn assertion against the pending question. Returns
+    (digest, '') or ('', why). The question is spent either way."""
+    pk = dev.get("passkey") or {}
+    ch = dev.get("confirm") or {}
+    dev["confirm"] = None
+    if not pk.get("key"):
+        return "", "Auf diesem Handy ist kein Fingerabdruck hinterlegt."
+    if not ch.get("value") or ch.get("expires", 0) <= now:
+        return "", "Die Bestätigung ist abgelaufen — noch einmal tippen."
+    if not isinstance(data, dict):
+        return "", "Die Bestätigung ist nicht lesbar."
+    try:
+        cdata_raw = ub64u(data.get("clientDataJSON"))
+        cdata = json.loads(cdata_raw.decode("utf-8"))
+        auth = ub64u(data.get("authenticatorData"))
+        sig = ub64u(data.get("signature"))
+    except (ValueError, TypeError, UnicodeDecodeError, AttributeError):
+        return "", "Die Bestätigung ist nicht lesbar."
+    if not isinstance(cdata, dict) or cdata.get("type") != "webauthn.get":
+        return "", "Falscher WebAuthn-Vorgang."
+    if not hmac.compare_digest(str(cdata.get("challenge", "")), ch["value"]):
+        return "", "Die Bestätigung gehört zu einer anderen Anfrage."
+    if cdata.get("origin") != "https://" + host:
+        return "", "Die Bestätigung kommt von einer anderen Adresse."
+    if data.get("id") and data.get("id") != pk.get("id"):
+        return "", "Das ist nicht der Fingerabdruck dieser Kopplung."
+    if len(auth) < 37 or not hmac.compare_digest(auth[:32],
+                                                 hashlib.sha256(host.encode("ascii")).digest()):
+        return "", "Die Bestätigung gehört zu einer anderen Adresse."
+    flags = auth[32]
+    if not flags & 0x01 or not flags & 0x04:
+        return "", "Das Handy hat Fingerabdruck oder Gesicht nicht geprüft."
+    count = int.from_bytes(auth[33:37], "big")
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+        pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), ub64u(pk["key"]))
+        pub.verify(sig, auth + hashlib.sha256(cdata_raw).digest(), ec.ECDSA(hashes.SHA256()))
+    except (InvalidSignature, ValueError, TypeError):
+        return "", "Die Unterschrift des Handys stimmt nicht."
+    # a counter that does not grow: the key may have been copied (most
+    # platform passkeys always say 0 -- then there is nothing to compare)
+    old = int(pk.get("sign_count") or 0)
+    if count and old and count <= old:
+        return "", "Der Zähler des Passkeys ist nicht gewachsen — Fingerabdruck neu hinterlegen."
+    pk["sign_count"] = count
+    pk["used"] = now
+    return ch["digest"], ""

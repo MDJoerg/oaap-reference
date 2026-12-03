@@ -7528,6 +7528,8 @@ def audit_tenant(action, tenant, subject="", result="ok", who="root",
         entry["detail"] = detail
     for k, v in (extra or {}).items():
         entry.setdefault(k, v)
+    if AUDIT_VIA:
+        entry.setdefault("via", AUDIT_VIA)     # RFC-0142 §6: from a phone
     with open(TENANT_LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     try:
@@ -23225,7 +23227,12 @@ _COPY_GATE = _COPY_IDENTITY + " X-OAAP-Gate-Access X-OAAP-Gate-Label"
 # for such a token only). Only the portal behind that door reads it.
 DEVICE_ORIGIN_HEADER = "X-OAAP-Device-Origin"
 DEVICE_PREFLIGHT = "/auth/device/preflight"
-_COPY_DEVICE = _COPY_IDENTITY + " " + DEVICE_ORIGIN_HEADER
+# RFC-0142 stage 3: the action a phone's passkey confirmed (its digest),
+# named by /verify after it checked the passkey's answer -- struck and
+# copied at the same door, read by the portal's /m/api/aktion only.
+DEVICE_CONFIRMED_HEADER = "X-OAAP-Device-Confirmed"
+DEVICE_DOOR_HEADERS = (DEVICE_ORIGIN_HEADER, DEVICE_CONFIRMED_HEADER)
+_COPY_DEVICE = _COPY_IDENTITY + " " + " ".join(DEVICE_DOOR_HEADERS)
 
 # Names in the platform's namespace that the platform NEVER sets on a
 # request to an app (oaap.core.identity 2.6: no X-OAAP-Groups exists or
@@ -23306,8 +23313,8 @@ def _site_identity_stale(body):
               and ln not in ("request_header -X-OAAP-Act-Token",
                              "request_header -X-OAAP-Act-Assertion",
                              f"request_header -{MCP_DISCOVER_HEADER}",
-                             # RFC-0142 stage 2b: the /m/api door's own
-                             f"request_header -{DEVICE_ORIGIN_HEADER}")
+                             # RFC-0142 stage 2b/3: the /m/api door's own
+                             *(f"request_header -{h}" for h in DEVICE_DOOR_HEADERS))
               and ln not in not_platform}
     if strips and strips != {f"request_header -{h}" for h in IDENTITY_HEADERS}:
         return True
@@ -24292,7 +24299,8 @@ def mobile_routes(indent="\t"):
     # first -- request_header runs after forward_auth at one level, so the
     # strike stands outside the inner handle.
     lines.append(f"{i}handle /m/api/* {{")
-    lines.append(f"{i}\trequest_header -{DEVICE_ORIGIN_HEADER}")
+    # stage 3: the confirmed action, the same way
+    lines += [f"{i}\trequest_header -{h}" for h in DEVICE_DOOR_HEADERS]
     lines.append(f"{i}\t@m_api_preflight method OPTIONS")
     lines.append(f"{i}\thandle @m_api_preflight {{")
     lines += strip_identity(i + "\t\t")
@@ -26148,6 +26156,9 @@ RESTART_FROM_OUTSIDE = ("crash", "node", "external")
 # (the signed-in person, or the deploy hook); empty means the command line
 # or a timer, which restart_actor() tells apart.
 RESTART_BY = ""
+# RFC-0142 §6: set by the worker for one request that came from a paired
+# phone; audit_tenant adds `via: mobile` to each line while it is set
+AUDIT_VIA = ""
 
 
 def restart_actor():
@@ -41255,7 +41266,7 @@ def cmd_bulk(args):
 
 def cmd_process_deploys(_args):
     """Run queued deploy requests (invoked by the oaap-deployd path unit)."""
-    global DEADLINE
+    global DEADLINE, AUDIT_VIA
     import argparse as _argparse
     import contextlib
     import io
@@ -41331,6 +41342,10 @@ def cmd_process_deploys(_args):
         global RESTART_BY
         RESTART_BY = actor or ("Deploy-Hook" if action in ("redeploy", "deploy")
                                else "Knoten")
+        # RFC-0142 §6: an action from a paired phone says so in every audit
+        # line it causes (`via: mobile`). A label, never authority -- the
+        # judgment below is the same for every way in.
+        AUDIT_VIA = "mobile" if (actor and req.get("via") == "mobile") else ""
         # ...and "names nobody" is only an answer for the requests that
         # carry their own proof: the deploy hook and the artifact pair
         # (deploy token, checked by the portal; upload grant, spent
@@ -43751,8 +43766,10 @@ def cmd_process_deploys(_args):
             os.replace(res_tmp, os.path.join(results, f"{rid}.json"))
         os.remove(req_path)          # the claim: this request is answered
         DEADLINE = None
+        AUDIT_VIA = ""
         print(f"deploy {name}: {'OK' if ok else 'FAILED'} — {msg}")
         handled += 1
+    AUDIT_VIA = ""
     if handled:
         # What a rehearsal would cost, re-measured where the portal can
         # read it (spec 2.15.3). Here rather than in every branch: an
