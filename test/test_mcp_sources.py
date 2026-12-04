@@ -77,13 +77,16 @@ def block(body, opener):
     return None
 
 
-def listed(name):
-    """Die Liste, wie sie in der Site steht ([] ohne Block)."""
+def listed(name, platform=False):
+    """Die Liste, wie sie in der Site steht ([] ohne Block) -- ohne die
+    Quellen der Plattform selbst (Kanal `platform`: der Zwilling, die Lage),
+    die ihre eigenen Tests haben; mit platform=True die ganze Liste."""
     b = block(site(name), "handle /platform/mcp/sources {") or []
     resp = [x for x in b if x.startswith("respond `")]
     if not resp:
         return None
-    return json.loads(resp[0][len("respond `"):resp[0].rindex("`")])["sources"]
+    out = json.loads(resp[0][len("respond `"):resp[0].rindex("`")])["sources"]
+    return out if platform else [s for s in out if s.get("channel") != "platform"]
 
 
 # ------------------------------------------------------------- 1. Manifest
@@ -167,6 +170,8 @@ ok("… mit App, Version, Kanal, Pfad und der Adresse am Plattform-Gateway",
            "path": "/mcp", "address": f"http://{m.GATEWAY_CONTAINER}:8121/mcp",
            "door": f"http://{m.GATEWAY_CONTAINER}:8120/platform/mcp/to/kp",
            "discover": f"http://{m.GATEWAY_CONTAINER}:8120/platform/mcp/discover/kp"}, src)
+ok("… und dazu die Quelle der Plattform `lage` (RFC-0142 §7), als letzte",
+   [x["name"] for x in listed("gw", True) or []] == ["kp", "lage"], listed("gw", True))
 ok("das Gateway des anderen Mandanten sieht nur seine eigene Quelle",
    [s["name"] for s in listed("fremd-gw") or []] == ["fremd-kp"], listed("fremd-gw"))
 ok("eine Quelle ohne mcp_sources traegt keine Liste",

@@ -20506,13 +20506,15 @@ def mobile_icon(size):
     return resp
 
 
-def _mobile_reader_view():
+def _mobile_reader_view(place_tid=None):
     """(role, scope, keys, view, refusal): the picture this caller reads --
     situation.pick_for, and for a bound person (keys not None) cut down
     by situation.only. Every /m/api door that depends on what the person
-    sees asks here."""
+    sees asks here, and the chat's reading tools (§7) with the place their
+    gateway's door names -- a place only ever narrows what a person reads."""
     role, mine = caller_scope()
-    place_tid = host_tenant_scope(request.host)[0]
+    if place_tid is None:
+        place_tid = host_tenant_scope(request.host)[0]
     scope, keys, refusal = situation.pick_for(role, mine, place_tid, load_tenants(),
                                               _mobile_bound_keys(role))
     if refusal:
@@ -20538,9 +20540,33 @@ def mobile_lage():
             colour=mv.colour_hex(_mobile_icon_key() or ""),
             tenant_label=(tenant_name(scope) if scope and scope != "node" else ""),
             switches=_mobile_switches(view, bound=keys is not None),
-            node_switches={"reboot": _mobile_reboot()} if keys is None else {})))
+            node_switches={"reboot": _mobile_reboot()} if keys is None else {},
+            chat=_mobile_chat(scope))))
     resp.headers["Content-Type"] = "application/json; charset=utf-8"
     return _mobile_no_store(resp)
+
+
+MOBILE_CHAT_APP = "chat"            # appctl CHAT_APP_ID
+
+
+def _mobile_chat(scope):
+    """The tenant's chat for „Frag den Assistenten“ (RFC-0142 §7), '' without
+    one: the scope's tenant -- on a node with one tenant the node's view is
+    that tenant's -- never a rehearsal, production first. The chat itself
+    decides who may use it; the phone only names where it is."""
+    tid = scope if scope and scope != "node" else ("" if multi_tenant() else default_tenant_id())
+    if not tid:
+        return ""
+    cands = sorted((k, i) for k, i in load_instances().items()
+                   if i.get("app_id") == MOBILE_CHAT_APP and not i.get("rehearsal")
+                   and resolve_tenant(i.get("tenant")) == tid)
+    cands.sort(key=lambda c: (c[1].get("channel") or "production") != "production")
+    if not cands:
+        return ""
+    try:
+        return _site_url(*cands[0]).rstrip("/")
+    except Exception:  # noqa: BLE001 -- a link is a courtesy, never a failure
+        return ""
 
 
 # --- the phone makes short links (Jörg, 29.11.: „social media posts oft
@@ -20715,6 +20741,72 @@ def mobile_campaigns():
     if refusal:
         return _mobile_json({"ok": False, "error": refusal}, 403)
     return _mobile_json(_mobile_campaigns(scope, keys))
+
+
+# --- the chat's reading tools (RFC-0142 §7, stage 4, second part). The
+# platform names the source `lage` for every MCP gateway of a tenant
+# (appctl lage_mcp_source); its door carries the signed-in person and SETS
+# the gateway's tenant in lage_door.TENANT_HEADER. What a tool answers is
+# what the phone shows the same person -- the same reader functions. The
+# tools only read; the chat proposes, the person acts (I-41).
+
+import lage_door  # noqa: E402
+
+
+class _LageReader:
+    """What lage_door asks, answered with the phone's own functions for
+    the person of this request at the gateway's tenant."""
+
+    def __init__(self, place_tid):
+        self.place_tid = place_tid
+        self._read = None
+        label = tenant_label(place_tid) if place_tid else ""
+        self.base = _place_url(label) or (f"https://{external_host()}" if external_host() else "")
+
+    def _reader(self):
+        if self._read is None:
+            self._read = _mobile_reader_view(self.place_tid)
+        return self._read
+
+    def view(self):
+        _role, _scope, _keys, view, refusal = self._reader()
+        return view, refusal
+
+    def campaigns(self):
+        _role, scope, keys, _view, refusal = self._reader()
+        if refusal:
+            return {"ok": False, "error": refusal}
+        return _mobile_campaigns(scope, keys)
+
+
+@app.post(lage_door.LAGE_PATH)
+def lage_mcp():
+    """The source `lage` behind an MCP gateway's door (RFC-0142 §7)."""
+    tid = (request.headers.get(lage_door.TENANT_HEADER) or "").strip()
+    if not tid or tid not in load_tenants():
+        return _mobile_json({"error": "Die Lage als MCP-Quelle erreicht man nur durch "
+                                      "die Tür eines MCP-Gateways (RFC-0142 §7)."}, 403)
+    if not (request.content_type or "").startswith("application/json"):
+        return _mobile_json({"error": "MCP spricht JSON."}, 415)
+    if (request.content_length or 0) > 1024 * 1024:
+        return _mobile_json({"error": "Rumpf zu groß"}, 413)
+    try:
+        msg = json.loads(request.get_data(cache=False) or b"{}")
+    except ValueError:
+        return _mobile_json({"jsonrpc": "2.0", "id": None,
+                             "error": {"code": -32700, "message": "Parse error"}})
+    out = lage_door.answer(msg, lage_door.who_from(request.headers), _LageReader(tid))
+    if out is None:
+        return "", 202
+    resp = app.response_class(json.dumps(out, ensure_ascii=False, default=str),
+                              mimetype="application/json")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.get(lage_door.LAGE_PATH)
+def lage_mcp_get():
+    return "", 405, {"Allow": "POST"}
 
 
 # --- another node's app (RFC-0142 §4a, stage 2b). The gateway's /m/api

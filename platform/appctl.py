@@ -21830,6 +21830,9 @@ def mcp_sources_of(insts, scope):
     twin = twin_mcp_source(me, out)
     if twin:
         out.append(twin)
+    lage = lage_mcp_source(me, out)
+    if lage:
+        out.append(lage)
     return out
 
 
@@ -21861,6 +21864,33 @@ def twin_mcp_source(me, taken):
                          f"{MCP_DISCOVER_PREFIX}{TWIN_MCP_SOURCE}")}
 
 
+# RFC-0142 §7 (stage 4, second part): the picture as an MCP source -- the
+# chat's reading tools. Not an instance either: the portal serves it on
+# every node, so every gateway of a tenant is named it. Its door carries
+# the person; the portal answers what the phone shows that person, and
+# only reads. An instance of the tenant called `lage` with a door keeps
+# the name (one name, one source).
+LAGE_MCP_SOURCE = "lage"
+LAGE_MCP_PATH = "/situation/mcp"           # portal lage_door.LAGE_PATH
+LAGE_MCP_TARGET = "portal:8000"
+LAGE_MCP_VERSION = "0.1"
+LAGE_MCP_ROLES = ["admin", "keyuser", "server_admin", "tenant_admin", "user"]
+LAGE_TENANT_HEADER = "X-OAAP-Lage-Tenant"  # portal lage_door.TENANT_HEADER
+
+
+def lage_mcp_source(me, taken):
+    """The list entry of the picture for gateway `me`, or None: a port of
+    its own and a plain tenant id; the name taken keeps it."""
+    if not me.get("port") or any(s["name"] == LAGE_MCP_SOURCE for s in taken)             or not TWIN_TENANT_ID_RE.match(_instance_tenant_id(me)):
+        return None
+    door = f"http://{GATEWAY_CONTAINER}:{me['port']}{MCP_DOOR_PREFIX}{LAGE_MCP_SOURCE}"
+    return {"name": LAGE_MCP_SOURCE, "app": "oaap.core.situation",
+            "version": LAGE_MCP_VERSION, "channel": "platform", "path": LAGE_MCP_PATH,
+            "address": door, "door": door,
+            "discover": (f"http://{GATEWAY_CONTAINER}:{me['port']}"
+                         f"{MCP_DISCOVER_PREFIX}{LAGE_MCP_SOURCE}")}
+
+
 MCP_DOOR_PREFIX = "/platform/mcp/to/"
 # RFC-0073 §16 (D14): the discovery door. The body travels to identity as
 # this header, base64-encoded, which identity decodes and parses; the app gets the same bytes. Capped
@@ -21889,6 +21919,15 @@ def mcp_door_specs(insts, scope):
                         "groups": [], "tenant": instance_tenant_ref(me),
                         "target": TWIN_MCP_TARGET,
                         "set": {TWIN_TENANT_HEADER: _instance_tenant_id(me)}})
+            continue
+        if s.get("app") == "oaap.core.situation" and s["name"] == LAGE_MCP_SOURCE                 and s["name"] not in insts:
+            # RFC-0142 §7: the portal judges who reads what (the phone's
+            # rule); the door names the gateway's tenant -- SET, never passed on
+            me = insts.get(scope) or {}
+            out.append({"name": s["name"], "path": LAGE_MCP_PATH, "roles": LAGE_MCP_ROLES,
+                        "groups": [], "tenant": instance_tenant_ref(me),
+                        "target": LAGE_MCP_TARGET,
+                        "set": {LAGE_TENANT_HEADER: _instance_tenant_id(me)}})
             continue
         i = insts.get(s["name"]) or {}
         path = s["path"]
@@ -21939,8 +21978,9 @@ def mcp_door_lines(insts, scope):
 
 
 def _door_set_lines(d):
-    """The headers a door SETS after forward_auth (the twin's tenant, §2.16)
-    -- overwriting whatever the client sent under the same name."""
+    """The headers a door SETS after forward_auth (the twin's tenant, §2.16;
+    the picture's, RFC-0142 §7) -- overwriting whatever the client sent
+    under the same name."""
     out = []
     for k, v in sorted((d.get("set") or {}).items()):
         assert TWIN_TENANT_ID_RE.match(v), v

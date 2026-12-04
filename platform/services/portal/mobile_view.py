@@ -486,13 +486,13 @@ function renderLage(main){
   if(!u.length&&!d.length&&!c.length){
     const k=el('div','card calm');k.appendChild(el('div','','Alles ruhig'));
     k.appendChild(el('div','mute','Nichts Auffälliges, nichts anders als üblich.'));
-    main.appendChild(k);storeCard(main);return;}
+    main.appendChild(k);askCard(main,'Was war heute los? ');storeCard(main);return;}
   if(u.length)section(main,'Auffällig',u);
   if(d.length)section(main,'Anders als üblich',d);
   if(c.length)section(main,'Kommt',c);
   if((pic.node_switches||{}).reboot)actCard(main,'');
   if(!u.length)main.insertBefore(el('div','card mute','Nichts Auffälliges.'),main.firstChild);
-  storeCard(main);}
+  askCard(main,'Was war heute los? ');storeCard(main);}
 function num(n){return (n===null||n===undefined)?'–':Number(n).toLocaleString('de-DE');}
 function renderInst(main){
   const ks=Object.keys(pic.instances||{});
@@ -528,6 +528,15 @@ function renderInst(main){
       try{localStorage.setItem(OPEN_KEY,JSON.stringify(opened));}catch(e){}});
     main.appendChild(d);});
   storeCard(main);}
+// RFC-0142 §7: „Frag den Assistenten“ -- the tenant's chat with a started
+// question (the chat's ?frage=: a draft of a new conversation, never sent by
+// itself). The chat reads the picture with its tools (source `lage`) and
+// proposes; the buttons stay here. Only where the node names a chat.
+function askCard(main,frage){
+  const c=(who||{}).chat;if(!c||active==='all')return;
+  const k=el('div','card links');const a=el('a','','Frag den Assistenten');
+  a.href=c.replace(/[/]+$/,'')+'/?frage='+encodeURIComponent(frage)+'&kontext=lage';
+  a.target='_blank';a.rel='noopener';k.appendChild(a);main.appendChild(k);}
 function storeCard(main){
   main.appendChild(el('h2','','Store'));
   const c=el('div','card links');
@@ -606,7 +615,8 @@ function renderLink(main){
     if(!(g.links||[]).length)main.appendChild(el('div','card mute','Keine Kurzlinks.'));
     (g.links||[]).forEach(l=>main.appendChild(linkCard(l)));});
   main.appendChild(el('div','mute',(camp.through?'Zahlen bis '+shortDay(camp.through)+', „heute“ live. ':'')+
-    'Ein Link wird nie gelöscht, nur pausiert.'));}
+    'Ein Link wird nie gelöscht, nur pausiert.'));
+  askCard(main,'Welche Aktion lief diese Woche gut? ');}
 function renderLinkForm(main){
   // Jörg, 29.11.: posts entstehen am Handy -- den Link gleich hier machen und teilen
   if(!sl||!sl.ok){linkForm=false;main.appendChild(el('div','card mute',(sl&&sl.why)||'Hier lassen sich keine Kurzlinks anlegen.'));return;}
@@ -647,7 +657,8 @@ function renderLinkForm(main){
   main.appendChild(f);}
 function renderWoche(main){
   section(main,'Anders als üblich',pic.deviations||[],'Nichts war anders als üblich.');
-  section(main,'Was passiert ist',pic.happened||[],'Keine Aktionen in den letzten sieben Tagen.');}
+  section(main,'Was passiert ist',pic.happened||[],'Keine Aktionen in den letzten sieben Tagen.');
+  askCard(main,'Was war diese Woche anders als üblich? ');}
 function renderDetail(main,k){
   const i=pic.instances[k];if(!i){detail=null;return render();}
   const c=el('div','card');const r=el('div','row');r.appendChild(el('span','dot '+i.light));
@@ -679,7 +690,8 @@ function renderDetail(main,k){
   const h=(pic.happened||[]).filter(mine);if(h.length)section(main,'Diese Woche',h);
   actCard(main,k);
   const a=el('div','card');const l=el('a','','Im Portal öffnen');l.href=at(cur(),'/instances/'+encodeURIComponent(k));
-  a.appendChild(l);main.appendChild(a);}
+  a.appendChild(l);main.appendChild(a);
+  askCard(main,'Wie steht es um die Instanz „'+k+'“? ');}
 // RFC-0142 §6, stage 3: actions. A tap asks the node for a question bound
 // to exactly this action; a second tap answers it with the fingerprint
 // (Safari wants credentials.get() right inside the gesture), and the
@@ -943,15 +955,16 @@ def page(name, short, node="", key=""):
 
 
 def api_answer(view, scope, user, role, note="", shortlinks=None, node="", colour="",
-               tenant_label="", switches=None, node_switches=None):
+               tenant_label="", switches=None, node_switches=None, chat=""):
     """The JSON /m/api/lage returns; `shortlinks` says whether the screen
     *Kampagnen* has something to read and can make a link here ({ok, read,
     why, channels, service[, instances]}). `node`,
     `colour` and `tenant_label` name the place for the app's top bar --
-    a paired app's shell is the same for everybody (stage 2)."""
+    a paired app's shell is the same for everybody (stage 2). `chat` is
+    the tenant's chat for „Frag den Assistenten“ (§7), '' without one."""
     return {"ok": True, "view": view, "note": note,
             "who": {"user": user, "role": role, "scope": scope, "node": node,
-                    "colour": colour, "tenant_label": tenant_label},
+                    "colour": colour, "tenant_label": tenant_label, "chat": chat or ""},
             "shortlinks": shortlinks or {"ok": False, "why": "", "channels": []},
             # stage 3: the switches' state now, per instance of the view
             "switches": switches or {},

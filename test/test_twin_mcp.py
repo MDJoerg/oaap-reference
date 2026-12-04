@@ -90,7 +90,8 @@ a.save_registry(reg)
 a.save_profiles([])
 write_all()
 srcs = a.mcp_sources_of(a.load_registry()["instances"], "gw")
-ok("ohne Profil store: keine Quelle twin", [s["name"] for s in srcs] == ["help"], srcs)
+ok("ohne Profil store: keine Quelle twin",
+   [s["name"] for s in srcs if s["name"] != "lage"] == ["help"], srcs)
 ok("… und keine Tür für twin", "/platform/mcp/to/twin" not in site("gw"))
 
 a.save_profiles(["store"])
