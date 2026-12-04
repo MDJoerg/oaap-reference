@@ -30,8 +30,16 @@ Per instance and day:
 
 and over all days `bot_last`: when each named automaton was last seen.
 
+    arr, arrm
+             (RFC-0144 §4, D5) arrivals from a campaign: page views whose
+             address carried `utm_campaign=<key>` (appended by the tenant's
+             short-link service), per campaign key -- and of the visits that
+             began with such a view, those with more than one page
+
 What is NOT kept: an IP address, a user, a cookie, a query string, the
-User-Agent itself.
+User-Agent itself. Of a query string exactly two keys are read --
+`utm_campaign` (a campaign key, a-z0-9 and hyphen) and `utm_source` (a
+channel) -- and only the campaign key is kept, per day, as a count.
 
 **Visits** (0.1.399, Jörg 2026-11-27: "Tagessalz, 30 Min"). Views of one
 browser belong to one visit while no more than 30 minutes lie between them.
@@ -67,7 +75,7 @@ import secrets
 import socket
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 FORMAT = 1
 FILE = "site.json"
@@ -77,6 +85,10 @@ OTHER = "(weitere)"
 PATH_LEN = 120
 DEVICES = ("desktop", "mobil", "tablet")
 DEVICE_TITLES = {"desktop": "Desktop", "mobil": "Mobil", "tablet": "Tablet"}
+# RFC-0144 D5: a campaign key as the short-link service makes it (fixed,
+# lower case, digits, hyphen) -- anything else in utm_campaign is not ours
+CAMPAIGN_KEY_LEN = 64
+MAX_CAMPAIGNS = 50                # campaign keys per day and instance
 
 # (name shown, kind, needle in the User-Agent, lower case). Order matters:
 # the first match wins, the specific before the generic.
@@ -274,6 +286,27 @@ def _path(uri):
     return p[:PATH_LEN]
 
 
+def campaign_of(uri):
+    """`utm_campaign` of a request URI when it is a campaign key, else "".
+    Nothing else of the query string is looked at (D5)."""
+    if not isinstance(uri, str) or "?" not in uri:
+        return ""
+    q = uri.split("?", 1)[1].split("#", 1)[0]
+    if "utm_campaign=" not in q:
+        return ""
+    try:
+        pairs = parse_qsl(q, keep_blank_values=False, max_num_fields=50)
+    except ValueError:
+        return ""
+    for k, v in pairs:
+        if k == "utm_campaign":
+            v = v.strip()
+            ok = (0 < len(v) <= CAMPAIGN_KEY_LEN and v[0].isalnum()
+                  and all(c in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in v))
+            return v if ok else ""
+    return ""
+
+
 def _bump(d, key, cap=MAX_KEYS):
     if key not in d and len(d) >= cap:
         key = OTHER
@@ -335,6 +368,7 @@ def classify(d, hostmap):
     if not ctype.startswith("text/html"):
         return key, rec
     rec["what"] = "view"
+    rec["camp"] = campaign_of(req.get("uri"))
     rec["dev"] = device_of(ua, _hdr(headers, "Sec-Ch-Ua-Mobile"))
     ref = _hdr(headers, "Referer")
     if ref:
@@ -382,6 +416,8 @@ def fold(stats_by_key, lines, hostmap, now=None, verdict=None, visit=None):
             _bump(day["dev"], rec["dev"])
             if rec["ref"]:
                 _bump(day["ref"], rec["ref"])
+            if rec.get("camp"):
+                _bump(day.setdefault("arr", {}), rec["camp"], cap=MAX_CAMPAIGNS)
         elif rec["what"] == "notfound" or rec.get("nf"):
             _bump(day["nf"], rec["path"])
             if rec["what"] == "notfound":
@@ -431,7 +467,7 @@ def close_visits(stats_by_key, closed, load=None):
     began. `load(key)` gives the stats of a key not in `stats_by_key` yet.
     Returns the keys that changed."""
     changed = set()
-    for key, first, last, pages in closed:
+    for key, first, last, pages, *rest in closed:
         stats = stats_by_key.get(key)
         if not isinstance(stats, dict) and load:
             stats = stats_by_key[key] = load(key)
@@ -443,6 +479,10 @@ def close_visits(stats_by_key, closed, load=None):
         if pages > 1:
             day["multi"] = (day.get("multi") or 0) + 1
             day["dur"] = (day.get("dur") or 0) + max(0, int(last - first))
+            camp = rest[0] if rest and isinstance(rest[0], str) else ""
+            if camp:
+                # RFC-0144 §4: came through a campaign and stayed for more
+                _bump(day.setdefault("arrm", {}), camp, cap=MAX_CAMPAIGNS)
         changed.add(key)
     return changed
 
@@ -466,12 +506,14 @@ class Visits:
         v = mine.get(sid)
         ts = rec["ts"]
         if v and ts - v[1] > VISIT_IDLE:
-            self.ended.append((key, v[0], v[1], v[2]))
+            self.ended.append((key, v[0], v[1], v[2], v[3] if len(v) > 3 else ""))
             v = None
         if v is None:
             if len(mine) >= VISIT_CAP:
                 return
-            mine[sid] = [ts, ts, 1]
+            # the campaign the visit BEGAN with (RFC-0144 §4) -- a later page
+            # of the same visit carries no utm_ key
+            mine[sid] = [ts, ts, 1, rec.get("camp") or ""]
             return
         v[1] = max(v[1], ts)
         v[2] += 1
@@ -481,7 +523,7 @@ class Visits:
         for key, mine in list(self.open.items()):
             for sid, v in list(mine.items()):
                 if everything or now - v[1] > VISIT_IDLE:
-                    out.append((key, v[0], v[1], v[2]))
+                    out.append((key, v[0], v[1], v[2], v[3] if len(v) > 3 else ""))
                     del mine[sid]
             if not mine:
                 del self.open[key]
@@ -737,7 +779,9 @@ def read(base_dir, days=30, now=None):
            "visits": {"n": 0, "multi": 0, "dur": 0, "pages": 0,
                       "from": s.get("vis_from") or ""},
            # I-81 idea 5: two more numbers per day for the portal's bars
-           "series": {"search": [], "nf": []}}
+           "series": {"search": [], "nf": []},
+           # RFC-0144 §4: arrivals per campaign key [views, visits that stayed]
+           "arrivals": {}}
     for day in want:
         d = s["days"].get(day) or {}
         v = d.get("views") or 0
@@ -759,6 +803,10 @@ def read(base_dir, days=30, now=None):
         for i, n in enumerate((d.get("hours") or [])[:24]):
             if isinstance(n, int):
                 out["hours"][i] += n
+        for slot, src in ((0, "arr"), (1, "arrm")):
+            for k, n in (d.get(src) or {}).items():
+                if isinstance(n, int) and k != OTHER:
+                    out["arrivals"].setdefault(k, [0, 0])[slot] += n
     last = s.get("bot_last") or {}
     names = set(out["bots"]) | {n for n in last if n in BOT_KIND}
     out["bots"] = sorted(((n, BOT_KIND.get(n, "other"), out["bots"].get(n, 0),
@@ -875,6 +923,18 @@ def _when(ts):
     if not isinstance(ts, (int, float)) or isinstance(ts, bool):
         return ""
     return time.strftime("%d.%m.%Y %H:%M UTC", time.gmtime(ts))
+
+
+def arrivals_of_day(stats, day):
+    """{campaign key: [arrivals, stayed]} of one UTC day -- what the daily
+    pull of the short links collects from every instance of a tenant."""
+    d = ((stats or {}).get("days") or {}).get(day) or {}
+    out = {}
+    for slot, src in ((0, "arr"), (1, "arrm")):
+        for k, n in (d.get(src) or {}).items():
+            if isinstance(n, int) and k != OTHER:
+                out.setdefault(k, [0, 0])[slot] += n
+    return out
 
 
 def day_epoch(day):

@@ -8,6 +8,10 @@ day for all links of the platform's area, W3) and keeps per tenant:
       weeks     {YYYY-Www: {links: {id: c}, campaigns: {key: c}}}          then a year
       tree      {key: {parent, title, archived, starts_on, ends_on, depth}}
       meta      {id: {key, title, owner, channel, campaign, disabled}}
+      arrivals  {day: {campaign key: [arrivals, stayed]}}  90 days, then in weeks
+                (the follow-through, §4/D5: page views at the tenant's
+                instances that came with utm_campaign, and the visits among
+                them with more than one page)
       summary   what the view and the report read (summarize())
 
 Counts only (§4): calls, the provider's per-day estimate of visitors,
@@ -32,7 +36,30 @@ QUIET_MIN = 5             # a campaign with >= 5 calls the week before and none 
 
 def empty(tid=""):
     return {"schema": SCHEMA, "tenant": tid, "days": {}, "weeks": {}, "tree": {},
-            "meta": {}, "pulled_through": "", "pulled_at": "", "tried_at": "", "error": ""}
+            "meta": {}, "arrivals": {}, "pulled_through": "", "pulled_at": "", "tried_at": "",
+            "error": ""}
+
+
+def _arr_day(store, day):
+    """{key: [arrivals, stayed]} of one day, numbers only."""
+    out = {}
+    for k, v in ((store.get("arrivals") or {}).get(day) or {}).items():
+        if isinstance(v, (list, tuple)) and len(v) >= 2:
+            out[str(k)] = [int(v[0] or 0), int(v[1] or 0)]
+    return out
+
+
+def rollup_pairs(per_key, tree):
+    """rollup() for [arrivals, stayed] pairs."""
+    out = {}
+    for key, (a, m) in per_key.items():
+        if not key:
+            continue
+        for k in ancestors(key, tree) if key in tree else [key]:
+            e = out.setdefault(k, [0, 0])
+            e[0] += a
+            e[1] += m
+    return out
 
 
 def _date(day):
@@ -139,6 +166,15 @@ def trim(store, last_day):
             per_key[x.get("k", "")] = per_key.get(x.get("k", ""), 0) + x.get("c", 0)
         for k, n in rollup(per_key, store.get("tree") or {}).items():
             w["campaigns"][k] = w["campaigns"].get(k, 0) + n
+    for day in sorted(d for d in (store.get("arrivals") or {}) if d < keep_from):
+        per = _arr_day(store, day)
+        store["arrivals"].pop(day, None)
+        w = store["weeks"].setdefault(week_of(day), {"links": {}, "campaigns": {}})
+        wa = w.setdefault("arrivals", {})
+        for k, (a, m) in rollup_pairs(per, store.get("tree") or {}).items():
+            e = wa.setdefault(k, [0, 0])
+            e[0] += a
+            e[1] += m
     for w in sorted(store["weeks"])[:-WEEKS] if len(store["weeks"]) > WEEKS else []:
         store["weeks"].pop(w)
     return store
@@ -169,10 +205,27 @@ def summarize(store, last_day):
                     if x.get("o"):
                         per_owner.setdefault(x["o"], {}).setdefault(k, [0] * DAYS)[i] += x.get("c", 0)
 
-    def camp(k, s):
+    # §4 follow-through: arrivals per campaign, rolled up -- the tenant's
+    # numbers (an arrival carries the campaign, not the link or its owner)
+    arr7, arr90 = {}, {}
+    for i, d in enumerate(days):
+        for k, pair in rollup_pairs(_arr_day(store, d), tree).items():
+            for agg in ([arr90, arr7] if i >= DAYS - 7 else [arr90]):
+                e = agg.setdefault(k, [0, 0])
+                e[0] += pair[0]
+                e[1] += pair[1]
+    for k in arr90:
+        per_key.setdefault(k, [0] * DAYS)
+
+    def camp(k, s, arrivals=True):
         t = tree.get(k) or {}
-        return dict(_stats(s, days), title=t.get("title") or k, depth=t.get("depth") or 1,
-                    archived=bool(t.get("archived")), parent=t.get("parent") or "")
+        out = dict(_stats(s, days), title=t.get("title") or k, depth=t.get("depth") or 1,
+                   archived=bool(t.get("archived")), parent=t.get("parent") or "")
+        if arrivals:
+            # never in an owner's rows: arrivals are the tenant's, not one link's
+            out.update(arrived=(arr90.get(k) or [0, 0])[0], stayed=(arr90.get(k) or [0, 0])[1],
+                       arrived7=(arr7.get(k) or [0, 0])[0], stayed7=(arr7.get(k) or [0, 0])[1])
+        return out
 
     order = _tree_order(tree)
     rank = {k: i for i, k in enumerate(order)}
@@ -180,7 +233,7 @@ def summarize(store, last_day):
     return {"through": last_day, "days": DAYS,
             "links": {lid: _stats(s, days) for lid, s in per_link.items()},
             "campaigns": [dict(camp(k, s), key=k) for k, s in sort(per_key)],
-            "owners": {o: [dict(camp(k, s), key=k) for k, s in sort(cs)]
+            "owners": {o: [dict(camp(k, s, arrivals=False), key=k) for k, s in sort(cs)]
                        for o, cs in per_owner.items()}}
 
 
@@ -234,6 +287,13 @@ def week_part(store, week_days, prev_days):
         return links, per_key, per_key_ch, channels, calls, visitors
 
     links, per_key, per_key_ch, channels, calls, visitors = fold(have)
+    arr = {}
+    for d in have:
+        for k, (a, m) in _arr_day(store, d).items():
+            e = arr.setdefault(k, [0, 0])
+            e[0] += a
+            e[1] += m
+    arr_rolled = rollup_pairs(arr, tree)
     _, prev_key, _, _, prev_calls, _ = fold([d for d in prev_days if d in store["days"]])
     rolled, prev_rolled = rollup(per_key, tree), rollup(prev_key, tree)
     by_ch = {}
@@ -246,12 +306,17 @@ def week_part(store, week_days, prev_days):
     camps = [{"key": k, "title": (tree.get(k) or {}).get("title") or k,
               "depth": (tree.get(k) or {}).get("depth") or 1,
               "calls": rolled.get(k, 0), "prev": prev_rolled.get(k, 0),
-              "by_channel": by_ch.get(k, {})}
-             for k in order + sorted(set(rolled) - set(order)) if rolled.get(k) or prev_rolled.get(k)]
+              "by_channel": by_ch.get(k, {}),
+              "arrived": (arr_rolled.get(k) or [0, 0])[0], "stayed": (arr_rolled.get(k) or [0, 0])[1]}
+             for k in order + sorted((set(rolled) | set(arr_rolled)) - set(order))
+             if rolled.get(k) or prev_rolled.get(k) or arr_rolled.get(k)]
     quiet = [(tree.get(k) or {}).get("title") or k for k in order + sorted(set(prev_rolled) - set(order))
              if prev_rolled.get(k, 0) >= QUIET_MIN and not rolled.get(k)
              and not (tree.get(k) or {}).get("archived")]
+    top_arr = [k for k in arr_rolled if not (tree.get(k) or {}).get("parent")]
     return {"days": len(have), "of": len(week_days), "calls": calls, "visitors": visitors,
+            "arrived": sum(arr_rolled[k][0] for k in top_arr),
+            "stayed": sum(arr_rolled[k][1] for k in top_arr),
             "prev_calls": prev_calls if any(d in store["days"] for d in prev_days) else None,
             "links": len([1 for x in links.values() if x["c"]]),
             "top": [{"title": (meta.get(lid) or {}).get("title") or "",

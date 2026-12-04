@@ -3463,6 +3463,15 @@ SITE_PANEL = """
   <p class="muted" style="margin:.4rem 0 0">Besuche werden seit {{ vz.from }} gezählt — ein Besuch
      zählt, sobald 30 Minuten nichts mehr von ihm kam.</p>
   {% endif %}
+  {# RFC-0144 §4: über einen Kurzlink einer Kampagne angekommen #}
+  {% if s.arrivals %}
+  <p style="margin:.7rem 0 .2rem"><strong>Über Kampagnen angekommen</strong></p>
+  <table>
+    <tr><th>Kampagne</th><th>Seitenaufrufe</th><th>Besuche mit mehr als einer Seite</th></tr>
+    {% for k, pair in s.arrivals|dictsort(by="value", reverse=true) %}<tr>
+      <td>{{ i.campaign_titles.get(k) or k }}</td><td>{{ pair[0] }}</td><td>{{ pair[1] }}</td></tr>{% endfor %}
+  </table>
+  {% endif %}
   {% set peak = s.days|map(attribute=1)|max %}
   <div class="st-bars" role="img" aria-label="Seitenaufrufe je Tag">
     {% for day, v in s.days %}<span class="{{ 'zero' if not v }}" title="{{ day }}: {{ v }} Aufruf{{ 'e' if v != 1 }}"
@@ -11567,6 +11576,12 @@ def _instance_numbers(name, inst, i):
     i["site_days"] = sd if sd in (7, 30, 90) else 30
     i["site"] = (site_stats.read(instance_metrics.instance_dir(METRICS_DIR, tid, name),
                                  i["site_days"]) if tid else None)
+    # RFC-0144 §4: the campaigns' titles for "Über Kampagnen angekommen"
+    i["campaign_titles"] = {}
+    if tid and i["site"] and i["site"].get("arrivals"):
+        part = ((_shortlinks_view().get("tenants") or {}).get(tid) or {})
+        i["campaign_titles"] = {str(c.get("key")): str(c.get("title") or c.get("key"))
+                                for c in part.get("campaigns") or [] if isinstance(c, dict)}
     i["check"] = site_check.view(instance_metrics.instance_dir(METRICS_DIR, tid, name)
                                  if tid else "", name)
     return tid
@@ -13890,6 +13905,9 @@ def _shortlinks_campaigns(rows):
             continue
         out.append(dict(h, title=str(c.get("title") or c.get("key") or ""),
                         archived=bool(c.get("archived")),
+                        # RFC-0144 §4: arrivals at the tenant's instances (tenant page only)
+                        arrived=int(c.get("arrived") or 0), stayed=int(c.get("stayed") or 0),
+                        arrived7=int(c.get("arrived7") or 0), stayed7=int(c.get("stayed7") or 0),
                         pad=Markup("&nbsp;&nbsp;" * max(0, int(c.get("depth") or 1) - 1))))
     return out
 
@@ -14037,12 +14055,19 @@ TENANT_SHORTLINKS_BODY = """
 <div class="card" style="overflow-x:auto">
   <h2>Kampagnen</h2>
   <table>
-    <tr><th>Kampagne</th><th>7&nbsp;Tage</th><th>Vorwoche</th><th>90&nbsp;Tage</th><th>bester Tag</th><th>Verlauf</th></tr>
+    {% set arr = f.campaigns|selectattr("arrived")|list %}
+    <tr><th>Kampagne</th><th>7&nbsp;Tage</th><th>Vorwoche</th><th>90&nbsp;Tage</th><th>bester Tag</th><th>Verlauf</th>
+      {% if arr %}<th>angekommen<br><span class="muted">7&nbsp;T. / 90&nbsp;T.</span></th><th>geblieben<br><span class="muted">7&nbsp;T. / 90&nbsp;T.</span></th>{% endif %}</tr>
     {% for c in f.campaigns %}<tr>
       <td>{{ c.pad }}{{ c.title }}{% if c.archived %} <span class="badge off">archiviert</span>{% endif %}</td>
       <td>{{ c.last7 }}</td><td>{{ c.prev7 }}</td><td>{{ c.total }}</td>
-      <td>{% if c.best_n %}{{ c.best_day }} ({{ c.best_n }}){% else %}–{% endif %}</td><td>{{ c.spark }}</td></tr>{% endfor %}
+      <td>{% if c.best_n %}{{ c.best_day }} ({{ c.best_n }}){% else %}–{% endif %}</td><td>{{ c.spark }}</td>
+      {% if arr %}<td>{{ c.arrived7 }} / {{ c.arrived }}</td><td>{{ c.stayed7 }} / {{ c.stayed }}</td>{% endif %}</tr>{% endfor %}
   </table>
+  {% if arr %}<p class="muted"><strong>Angekommen</strong>: Seitenaufrufe auf den Instanzen dieses
+     Mandanten, die über einen Kurzlink der Kampagne kamen (der Kurzlinkdienst hängt
+     <code>utm_campaign</code> und <code>utm_source</code> an). <strong>Geblieben</strong>: davon
+     Besuche mit mehr als einer Seite.</p>{% endif %}
   <p class="muted">Alle Links über die Plattform; eine Kampagne zählt ihre Unterkampagnen mit.
      Angelegt und geordnet werden Kampagnen im Kurzlinkdienst selbst.</p>
 </div>

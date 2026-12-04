@@ -309,6 +309,7 @@ def build(lines, week_days, title, scope_is_node=True, history=None, tenant_name
         # RFC-0144 stage 2: the short links' week in one line
         summary.append(f"Kurzlinks: {links['calls']} Aufruf" + ("" if links["calls"] == 1 else "e")
                        + (f" (Vorwoche {links['prev_calls']})" if links.get("prev_calls") is not None else "")
+                       + (f", {links['arrived']} auf den eigenen Seiten angekommen" if links.get("arrived") else "")
                        + (f"; ruhig geworden: {', '.join(links['quiet'])}" if links.get("quiet") else ""))
     if (not events and not sent and not brake and not guarded and not exposed
             and not foreign["locks"] and not freed):
@@ -468,6 +469,10 @@ def links_section(p):
         out += [f"{p['calls']} Aufrufe über {p['links']} Link" + ("" if p["links"] == 1 else "s")
                 + (f", Vorwoche {prev}" if prev is not None else "")
                 + f"; Besucher je Tag geschätzt, zusammen {p['visitors']}.", ""]
+    if p.get("arrived"):
+        # RFC-0144 §4 follow-through: who came through a campaign's link
+        out += [f"Auf den eigenen Seiten angekommen: {p['arrived']}, davon "
+                f"{p.get('stayed', 0)} Besuche mit mehr als einer Seite.", ""]
     if p.get("top"):
         out += ["| Kurzlink | Instanz | Kanal | Kampagne | Aufrufe | Besucher |",
                 "|---|---|---|---|---|---|"]
@@ -479,11 +484,14 @@ def links_section(p):
     if p.get("campaigns"):
         chs = [c for c in ("print", "social", "web", "mail", "chat", "other", "")
                if any((k["by_channel"] or {}).get(c) for k in p["campaigns"])]
-        out += ["| Kampagne | Aufrufe | Vorwoche | " + " | ".join(CHANNEL_WORDS[c] for c in chs) + " |",
-                "|---|---|---|" + "---|" * len(chs)]
+        arr = any(k.get("arrived") for k in p["campaigns"])
+        out += ["| Kampagne | Aufrufe | Vorwoche | " + ("Angekommen | Geblieben | " if arr else "")
+                + " | ".join(CHANNEL_WORDS[c] for c in chs) + " |",
+                "|---|---|---|" + ("---|---|" if arr else "") + "---|" * len(chs)]
         for k in p["campaigns"]:
             pad = "\u00a0\u00a0" * (k["depth"] - 1)
             out.append(f"| {pad}{_cell(k['title'])} | {k['calls']} | {k['prev']} | "
+                       + (f"{k.get('arrived', 0)} | {k.get('stayed', 0)} | " if arr else "")
                        + " | ".join(str((k["by_channel"] or {}).get(c, 0)) for c in chs) + " |")
         out += ["", "Eine Kampagne zählt alle Ebenen unter ihr mit."]
     if p.get("quiet"):

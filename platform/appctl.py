@@ -20120,6 +20120,9 @@ def _shortlinks_tenant_view(insts, tid, sl, tenants):
         return rec
     rec.update({"area": str(about.get("area") or ""),
                 "hosts": [str(h) for h in (about.get("hosts") or [])][:10]})
+    # RFC-0144 §4 / D5: the provider appends utm_ only to targets on these
+    # names -- told again whenever the tenant's names change
+    rec["follow"] = shortlinks_follow_sync(key, prov, insts, tid)
     code, body = shortlinks_http(key, prov, "GET", "links")
     if code != 200 or not isinstance(body, dict):
         rec["error"] = f"links: {code or 'no answer'}"
@@ -20149,6 +20152,55 @@ def _shortlinks_tenant_view(insts, tid, sl, tenants):
     rec["links"].sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
     rec["stats_day"] = today if per or code == 200 else ""
     return rec
+
+
+def shortlinks_follow_hosts(insts, tid):
+    """Every public name of every instance of the tenant (canonical,
+    aliases, the node's automatic names) -- the names whose page statistics
+    count arrivals (D5). A rehearsal is no place a campaign leads to."""
+    host, _edge = load_external_conf()
+    out = set()
+    for name, inst in (insts or {}).items():
+        if instance_tenant_ref(inst) != tid or is_rehearsal(inst):
+            continue
+        for h in instance_names(inst) + instance_auto_hosts(name, inst, ext_host=host):
+            h = str(h or "").strip().lower().rstrip(".")
+            if h:
+                out.add(h)
+    return sorted(out)[:500]
+
+
+def shortlinks_follow_sync(key, prov, insts, tid):
+    """Tell the provider the tenant's names when they differ from what it
+    holds -> "ok" | "set" | "unsupported" (a provider before contract 0.2)
+    | "error". One GET a minute, a PUT only on a change."""
+    want = shortlinks_follow_hosts(insts, tid)
+    code, body = shortlinks_http(key, prov, "GET", "follow")
+    if code == 404:
+        return "unsupported"
+    if code != 200 or not isinstance(body, dict):
+        return "error"
+    if sorted(str(h) for h in (body.get("hosts") or [])) == want:
+        return "ok"
+    code, _body = shortlinks_http(key, prov, "PUT", "follow", {"hosts": want})
+    return "set" if code == 200 else "error"
+
+
+def shortlinks_arrivals(tid, day, insts=None):
+    """{campaign key: [arrivals, stayed]} of one UTC day over every
+    instance of the tenant, from their page statistics (RFC-0144 §4)."""
+    insts = insts if insts is not None else (load_registry().get("instances") or {})
+    out = {}
+    for name, inst in insts.items():
+        if instance_tenant_ref(inst) != tid or is_rehearsal(inst):
+            continue
+        stats = site_stats._load(os.path.join(
+            instance_metrics.instance_dir(METRICS_DIR, tid, name), site_stats.FILE))
+        for k, (a, m) in site_stats.arrivals_of_day(stats, day).items():
+            e = out.setdefault(k, [0, 0])
+            e[0] += a
+            e[1] += m
+    return out
 
 
 def shortlinks_view_write(reg=None, only=""):
@@ -20273,6 +20325,9 @@ def shortlinks_pull(tid, now=None, force=False):
             err = f"stats {day}: {code or 'no answer'}"
             break
         st["days"][day] = shortlinks_stats.day_entry(body.get("links"), _iso_now())
+        # the same day's arrivals at the tenant's instances (D5): the day is
+        # over (UTC), its visits were closed at midnight
+        st["arrivals"][day] = shortlinks_arrivals(tid, day, insts)
         st["pulled_through"] = day
         done.append(day)
     st["error"] = err
