@@ -48,6 +48,12 @@ NF_UP = 2.0
 CPU_MIN = 30.0                 # % of one core over the last hour ...
 CPU_UP = 3.0                   # ... and three times the week's mean
 CERT_DAYS = 14                 # a certificate ending within this is coming
+# campaigns (RFC-0144 §4, stage 2): the tenant's short-link store, by UTC day
+CAMP_MIN = 50                  # a campaign's calls on its last day: at least this ...
+CAMP_UP = 3.0                  # ... and three times its daily mean of the 14 days before
+CAMP_BASE = 14
+CAMP_FRESH = 2                 # the store reaches yesterday or the day before, else silence
+CAMP_ROWS = 5                  # campaigns per tenant in the picture's numbers
 
 HAPPENED_DAYS = 7
 HAPPENED_MAX = 40
@@ -222,6 +228,66 @@ def deviations_of(name, tid, stats, cpu, now):
     return out
 
 
+def _de_day(day):
+    try:
+        y, m, d = str(day).split("-")
+        return f"{int(d)}.{int(m)}."
+    except ValueError:
+        return str(day)
+
+
+def campaigns_of(tid, summary, now):
+    """The tenant's campaigns in the picture (RFC-0144 §4) -> (numbers, deviations).
+
+    `summary` is shortlinks_stats.summarize of the tenant's store (the
+    daily pull, by UTC day: the provider counts no "today"). Numbers: the
+    top-level campaigns with the most calls of the last 7 days, with what
+    arrived and stayed -- the tenant's own numbers, never an owner's.
+    Deviation: a campaign whose last day had at least CAMP_MIN calls and
+    CAMP_UP times its mean of the CAMP_BASE days before; of a campaign and
+    its parent only the topmost that qualifies is named (the parent counts
+    the child, §10). A store older than CAMP_FRESH days says nothing."""
+    s = summary if isinstance(summary, dict) else {}
+    through = str(s.get("through") or "")
+    if not through or through < _day(now - CAMP_FRESH * 86400):
+        return None, []
+    camps = [c for c in s.get("campaigns") or [] if isinstance(c, dict) and c.get("key")]
+    up = {}
+    for c in camps:
+        series = [_int(x) for x in c.get("series") or []]
+        if len(series) < 2:
+            continue
+        last, base = series[-1], series[-1 - CAMP_BASE:-1]
+        mean = sum(base) / CAMP_BASE
+        if last >= CAMP_MIN and last >= CAMP_UP * mean:
+            up[c["key"]] = (c, last, mean)
+    devs = []
+    link = "/tenant/shortlinks"
+    for key, (c, last, mean) in sorted(up.items()):
+        if (c.get("parent") or "") in up:
+            continue
+        title = str(c.get("title") or key)[:80]
+        when = _de_day(through)
+        if mean >= 1:
+            text = (f"Kampagne „{title}“: am {when} {_times(last, mean)} so viele Aufrufe "
+                    f"wie üblich ({last} statt etwa {round(mean)})")
+        else:
+            text = f"Kampagne „{title}“ ist angelaufen: {last} Aufrufe am {when}"
+        devs.append(entry("info", text, "", tid, link, "campaign.up"))
+    rows = [{"key": c["key"], "title": str(c.get("title") or c["key"])[:80],
+             "last7": _int(c.get("last7")), "prev7": _int(c.get("prev7")),
+             "arrived7": _int(c.get("arrived7")), "stayed7": _int(c.get("stayed7"))}
+            for c in camps if not c.get("parent")
+            and (c.get("last7") or c.get("prev7") or c.get("arrived7"))]
+    rows.sort(key=lambda r: (-r["last7"], -r["prev7"], r["key"]))
+    if not rows:
+        return None, devs
+    return {"through": through, "rows": rows[:CAMP_ROWS], "more": max(0, len(rows) - CAMP_ROWS),
+            "last7": sum(r["last7"] for r in rows), "prev7": sum(r["prev7"] for r in rows),
+            "arrived7": sum(r["arrived7"] for r in rows),
+            "stayed7": sum(r["stayed7"] for r in rows)}, devs
+
+
 def light_of(state, check_red, unusual_levels):
     if state == "down" or "red" in unusual_levels:
         return "red"
@@ -267,7 +333,9 @@ def build(inp):
     (notify.CATALOGUE), pages (NOTIFY_PAGES), checks {key: {red, yellow,
     at, cert_days, lights}}, stats {key: site.json}, cpu {key: {cpu, mem,
     cpu_hour, cpu_week}}, plan (reboot plan) + plan_text, log (audit lines),
-    words (action -> German), seen ({tid: {key: {opened, seen}}}, D7)."""
+    words (action -> German), seen ({tid: {key: {opened, seen}}}, D7),
+    campaigns ({tid: shortlinks_stats.summarize of the tenant's store},
+    RFC-0144 §4)."""
     now = int(inp.get("now") or time.time())
     tenants = inp.get("tenants") or {}
     cat = inp.get("catalogue") or {}
@@ -368,6 +436,15 @@ def build(inp):
 
     happened = happened_of(inp.get("log"), now, words)
 
+    camp_nums = {}
+    for tid, summ in sorted((inp.get("campaigns") or {}).items()):
+        if tid not in tenants:
+            continue
+        nums, devs = campaigns_of(tid, summ, now)
+        deviations += devs
+        if nums:
+            camp_nums[tid] = dict(nums, label=tenants.get(tid, tid))
+
     def view(scope, keep):
         u = [e for e in unusual if keep(e)]
         if scope == "node":
@@ -380,6 +457,10 @@ def build(inp):
                 "happened": [e for e in happened if keep(e)],
                 "coming": _sorted([e for e in coming if keep(e) or not e["tenant"]]),
                 "instances": insts,
+                # RFC-0144 §4: the tenant's campaigns, 7 days -- the node's
+                # view carries every tenant's
+                "campaigns": {t: v for t, v in camp_nums.items()
+                              if scope == "node" or t == scope},
                 "tenants": tenants if scope == "node" and len(tenants) > 1 else {}}
 
     out = {"node": view("node", lambda e: True)}
@@ -510,6 +591,8 @@ def only(view, keys):
         out[part] = [e for e in (view.get(part) or []) if about(e)]
     out["coming"] = [e for e in (view.get("coming") or []) if coming(e)]
     out["tenants"] = {}
+    # a tenant's campaigns are the tenant's numbers, no instance's (RFC-0144 §4)
+    out["campaigns"] = {}
     out["bound"] = True
     if out.get("scope") == "node":   # the node's name is not theirs
         out["label"] = "Meine Instanzen"

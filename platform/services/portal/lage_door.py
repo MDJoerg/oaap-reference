@@ -186,6 +186,18 @@ def week_of(view, base):
             "passiert_7_tage": _entries(view, "happened", base),
             "instanzen": [_inst_row(k, i, base, week=True) for k, i in
                           sorted(((view or {}).get("instances") or {}).items())],
+            # RFC-0144 §4: the tenant's campaigns, the last 7 full days (UTC)
+            "kampagnen_7_tage": [
+                {"bereich": g.get("label") or "", "bis": g.get("through") or "",
+                 "aufrufe": g.get("last7"), "aufrufe_vorwoche": g.get("prev7"),
+                 "angekommen": g.get("arrived7"), "geblieben": g.get("stayed7"),
+                 "kampagnen": [{"titel": r.get("title") or "", "aufrufe": r.get("last7"),
+                                "aufrufe_vorwoche": r.get("prev7"),
+                                "angekommen": r.get("arrived7"),
+                                "geblieben": r.get("stayed7")}
+                               for r in g.get("rows") or []],
+                 "wo": _where(base, "/tenant/shortlinks")}
+                for _t, g in sorted(((view or {}).get("campaigns") or {}).items())],
             "hinweis": PROPOSE}
 
 

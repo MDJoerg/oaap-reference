@@ -655,8 +655,21 @@ function renderLinkForm(main){
       warn('');made=Object.assign({title:ti.value},j);render();
     }catch(e){warn('Keine Verbindung — nichts angelegt.');go.disabled=false;go.textContent='Kurzlink anlegen';}};
   main.appendChild(f);}
+// RFC-0144 §4: the tenant's campaigns, the last 7 full days (UTC) against the 7 before
+function campNums(main){
+  const cs=pic.campaigns||{};const ts=Object.keys(cs);if(!ts.length)return;
+  ts.forEach(t=>{const g=cs[t];const c=el('div','card');
+    c.appendChild(el('div','mute','Kampagnen, 7 Tage bis '+new Date(g.through+'T12:00:00Z').toLocaleDateString('de-DE')
+      +(pic.scope==='node'&&ts.length>1?' · '+g.label:'')));
+    const kv=el('div','kv');kv.style.marginTop='6px';
+    const add=(a,b)=>{kv.appendChild(el('b','',a));kv.appendChild(el('span','',b));};
+    add('Alle',num(g.last7)+' Aufrufe (Vorwoche '+num(g.prev7)+')'+(g.arrived7?', '+num(g.arrived7)+' angekommen, '+num(g.stayed7)+' geblieben':''));
+    (g.rows||[]).forEach(r=>add(r.title,num(r.last7)+' (Vorwoche '+num(r.prev7)+')'+(r.arrived7?' · '+num(r.arrived7)+' angekommen, '+num(r.stayed7)+' geblieben':'')));
+    if(g.more)add('…','und '+g.more+' weitere');
+    c.appendChild(kv);main.appendChild(c);});}
 function renderWoche(main){
   section(main,'Anders als üblich',pic.deviations||[],'Nichts war anders als üblich.');
+  campNums(main);
   section(main,'Was passiert ist',pic.happened||[],'Keine Aktionen in den letzten sieben Tagen.');
   askCard(main,'Was war diese Woche anders als üblich? ');}
 function renderDetail(main,k){

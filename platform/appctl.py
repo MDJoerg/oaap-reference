@@ -10421,7 +10421,17 @@ def situation_inputs(now=None):
     since = now - situation.HAPPENED_DAYS * 86400
     log = [e for e in read_tenant_log(limit=5000)
            if (situation._epoch(e.get("when")) or 0) >= since]
+    # RFC-0144 §4: what the daily pull kept of each tenant's campaigns
+    campaigns = {}
+    for tid in tenants:
+        try:
+            summ = shortlinks_store_read(tid).get("summary")
+        except (OSError, ValueError, TypeError):
+            summ = None
+        if isinstance(summ, dict) and summ.get("campaigns"):
+            campaigns[tid] = summ
     return {"now": now, "tenants": tenants, "instances": instances, "live": live,
+            "campaigns": campaigns,
             "matters": (_notify_state_rw() or {}).get("matters") or {},
             "catalogue": notify.CATALOGUE, "pages": NOTIFY_PAGES,
             "checks": checks, "stats": stats, "cpu": cpu, "plan": plan,
@@ -19994,6 +20004,19 @@ def _tenant_shortlinks_cli(args):
               + (f" ({days[0]} .. {days[-1]})" if days else " -- nothing missing"))
         shortlinks_view_write(only=tid)
         return
+    if want == "twin":
+        # RFC-0144 §11: the mirror into the tenant's twin now, the last 30 days
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            die("run as root (sudo oaap tenant shortlinks <tenant> twin)")
+        tid = resolve_tenant_arg(label)
+        res = shortlinks_twin(tid, full=True)
+        if not res.get("ok"):
+            die(f"the twin mirror did not run: {res.get('error') or '?'}")
+        print(f"tenant '{label}': {res['campaigns']} campaign(s), {res['links']} link(s), "
+              f"{res['removed']} removed, {res['rows']} row(s) and {res['points']} point(s) "
+              "written into the tenant's twin"
+              + (f" -- {res['error']}" if res.get("error") else ""))
+        return
     if want == "check":
         # RFC-0144 stage 3: the daily check of the targets now, for this tenant
         if hasattr(os, "geteuid") and os.geteuid() != 0:
@@ -20024,6 +20047,10 @@ def _tenant_shortlinks_cli(args):
               f"(since {sl.get('since', '?')[:10]}, by {sl.get('by', '?')})"
               + ("" if live else " -- NOT usable now (removed, moved or no longer offering)"))
         print(f"  apps asking for short links: {', '.join(users) or '-'}")
+        st = shortlinks_store_read(tid)
+        print(f"  pulled through {st.get('pulled_through') or '-'}; mirrored into the twin "
+              f"through {st.get('twin_through') or '-'}"
+              + (f" -- {st['twin_error']}" if st.get("twin_error") else ""))
         return
     if hasattr(os, "geteuid") and os.geteuid() != 0:
         die("run as root (sudo oaap tenant shortlinks ...)")
@@ -20312,6 +20339,9 @@ def shortlinks_pull(tid, now=None, force=False):
             st["tree"] = shortlinks_stats.tree_of(body.get("campaigns"))
         code, body = shortlinks_http(key, prov, "GET", "links")
         if code == 200 and isinstance(body, dict):
+            # the links the provider names now -- the twin mirror's (§11)
+            st["listed"] = sorted({str(x["id"]) for x in body.get("links") or []
+                                   if isinstance(x, dict) and x.get("id")})
             for link in body.get("links") or []:
                 if isinstance(link, dict) and link.get("id"):
                     camp = link.get("campaign") if isinstance(link.get("campaign"), dict) else {}
@@ -20372,7 +20402,109 @@ def shortlinks_pull_minute(now=None):
                 shortlinks_view_write(only=tid)
         except Exception as exc:                        # noqa: BLE001
             print(f"shortlinks pull {tid[:8]}: {type(exc).__name__}: {exc}", file=sys.stderr)
+    for tid, t in tenants.items():
+        # §11: the mirror follows the pull -- after a pull, or again after
+        # SHORTLINKS_RETRY when it failed
+        if not (isinstance(t.get("shortlinks"), dict) and t["shortlinks"].get("instance")):
+            continue
+        try:
+            st = shortlinks_store_read(tid)
+            fresh = bool(out.get(tid))
+            if not st.get("pulled_through") or (
+                    (st.get("twin_through") or "") >= st["pulled_through"] and not fresh):
+                continue
+            tried = report._epoch(st.get("twin_at")) if st.get("twin_at") else 0
+            if not fresh and tried and now - tried < SHORTLINKS_RETRY:
+                continue
+            shortlinks_twin(tid, now)
+        except Exception as exc:                        # noqa: BLE001
+            print(f"shortlinks twin {tid[:8]}: {type(exc).__name__}: {exc}", file=sys.stderr)
     return out
+
+
+# RFC-0144 §11, stage 2: the tenant's campaigns and short links mirrored
+# into the tenant's own twin -- the provider is the master (D12), the twin
+# a mirror, one direction. The host makes the plan from the store
+# (shortlinks_stats.mirror_plan); shortlinks_run.py in the twin's container
+# writes (it holds the credentials), as the asset reader does.
+SHORTLINKS_TWIN_READY = os.path.join(SHORTLINKS_STORE_DIR, "twin-ready.json")
+_SHORTLINKS_MODEL = None
+
+
+def _shortlinks_model():
+    """shortlinks_model from the twin's own directory -- the one source the
+    image reads too."""
+    global _SHORTLINKS_MODEL
+    if _SHORTLINKS_MODEL is None:
+        import importlib.util
+        here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "services", "twin")
+        spec = importlib.util.spec_from_file_location(
+            "shortlinks_model", os.path.join(here, "shortlinks_model.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _SHORTLINKS_MODEL = mod
+    return _SHORTLINKS_MODEL
+
+
+def _shortlinks_twin_ready(tid):
+    """'' once the tenant's twin carries the mirror's types and its time
+    series exist (once per model version), else why not."""
+    sm = _shortlinks_model()
+    ready = _read_json_file(SHORTLINKS_TWIN_READY) or {}
+    if ready.get(tid) == sm.VERSION:
+        return ""
+    try:
+        _model_ensure_schema()
+        _twin_ensure_schema(tid)
+        model_register_data_model(sm.ORIGIN, sm.PACKAGE, sm.VERSION, sm.data_model(),
+                                  tenant_id=tid)
+        timeseries_enable(tid)
+    except SystemExit:
+        return LAST_DIE or "the twin could not be prepared"
+    ready[tid] = sm.VERSION
+    os.makedirs(SHORTLINKS_STORE_DIR, mode=0o700, exist_ok=True)
+    _write_json_private(SHORTLINKS_TWIN_READY, ready)
+    return ""
+
+
+def shortlinks_twin(tid, now=None, full=False):
+    """Write the tenant's campaigns, links and the days not yet written
+    into its twin -> the result of shortlinks_run.py ({ok, error, rows,
+    points, campaigns, links, removed}). `full` writes the last
+    MIRROR_DAYS again (a point already there is not written twice). The
+    store keeps how far it got (twin_through) and why not (twin_error)."""
+    now = int(now or time.time())
+    st = shortlinks_store_read(tid)
+    res = {"ok": False, "error": "", "rows": 0, "points": 0, "campaigns": 0, "links": 0,
+           "removed": 0}
+    plan = shortlinks_stats.mirror_plan(st, "" if full else (st.get("twin_through") or ""))
+    if plan is None:
+        res["error"] = "nothing pulled yet"
+        return res
+    if not has_profile("store"):
+        res["error"] = "this node has no twin (no store)"
+    else:
+        res["error"] = _shortlinks_twin_ready(tid)
+    if not res["error"]:
+        try:
+            r = subprocess.run(["docker", "exec", "-i", TWIN_CONTAINER, "python",
+                                "shortlinks_run.py"],
+                               input=json.dumps({"now": now, "tenant": tid, "plan": plan}),
+                               capture_output=True, text=True, timeout=180)
+            got = json.loads((r.stdout or "").strip().splitlines()[-1])
+            if isinstance(got, dict):
+                res.update(got)
+            else:
+                res["error"] = "the twin gave no answer"
+        except (subprocess.SubprocessError, OSError, ValueError, IndexError) as exc:
+            res["error"] = f"the twin did not run it ({type(exc).__name__})"
+    st = shortlinks_store_read(tid)
+    st["twin_at"] = _iso_now()
+    st["twin_error"] = "" if res.get("ok") and not res.get("error") else str(res.get("error"))[:300]
+    if res.get("ok"):
+        st["twin_through"] = plan["through"]
+    shortlinks_store_write(tid, st)
+    return res
 
 
 def shortlinks_week_part(scope, week_days):
@@ -47799,7 +47931,7 @@ def build_parser():
     pten.add_argument("target", nargs="?", help="the new label, for 'rename'; for 'domain': "
                                                   "a domain to bind (RFC-0115), or check|off|remove; "
                                                   "for 'shortlinks': an instance, or "
-                                                  "show|off|pull|check (RFC-0144)")
+                                                  "show|off|pull|twin|check (RFC-0144)")
     pten.add_argument("--name", dest="title", default="",
                       help="the customer's name in plain words, e.g. 'Kunde Meier GmbH'")
     pten.add_argument("--account", default="",

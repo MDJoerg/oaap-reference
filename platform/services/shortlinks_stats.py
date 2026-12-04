@@ -13,6 +13,10 @@ day for all links of the platform's area, W3) and keeps per tenant:
                 instances that came with utm_campaign, and the visits among
                 them with more than one page)
       summary   what the view and the report read (summarize())
+      listed    the provider's link ids at the last pull (the twin mirror's
+                links; one it no longer lists is marked removed there)
+      twin_through, twin_at, twin_error   the mirror into the tenant's
+                twin (RFC-0144 §11): the last day written, when, why not
 
 Counts only (§4): calls, the provider's per-day estimate of visitors,
 referrer hosts and device classes -- no address, no client. Days are the
@@ -325,3 +329,58 @@ def week_part(store, week_days, prev_days):
                      "campaign": (tree.get(x["k"]) or {}).get("title") or x["k"],
                      "calls": x["c"], "visitors": x["v"]} for lid, x in top if x["c"]],
             "campaigns": camps, "channels": channels, "quiet": quiet}
+
+
+# ------------------------------------------------------------- twin mirror
+# RFC-0144 §11 (stage 2): what the node writes into the tenant's twin after
+# a pull. The twin's series keep a day raw for 31 days (policy `long`), so
+# the mirror reaches MIRROR_DAYS back -- a first run as much, later only
+# the days after the last one written.
+MIRROR_DAYS = 30
+
+
+def mirror_plan(store, since="", mirror_days=MIRROR_DAYS):
+    """The plan shortlinks_run.py writes, or None before the first pull:
+    {through, days, campaigns: [tree entry + key], links: [meta + id],
+    calls: {"campaign:<key>"|"link:<id>": {day: n}} (a campaign rolled up
+    the tree, §10), arrivals: {key: {day: [arrived, stayed]}} (rolled up)}.
+    The links are those the provider listed at the last pull (`listed`);
+    a link it no longer lists is left out, and the mirror marks it
+    removed. Counts only: nothing of `ref`/`dev`, no target, no address."""
+    through = str(store.get("pulled_through") or "")
+    if not through:
+        return None
+    first = day_add(through, -(max(1, mirror_days) - 1))
+    if since and day_add(since, 1) > first:
+        first = day_add(since, 1)
+    days = sorted(d for d in store.get("days") or {} if first <= d <= through)
+    tree = store.get("tree") or {}
+    meta = store.get("meta") or {}
+    listed = store.get("listed")
+    ids = sorted(meta) if not isinstance(listed, list) else sorted(
+        str(i) for i in listed if str(i) in meta)
+    calls, arrivals = {}, {}
+    for d in days:
+        per_key = {}
+        for lid, x in ((store["days"].get(d) or {}).get("links") or {}).items():
+            n = int(x.get("c") or 0)
+            calls.setdefault("link:" + lid, {})[d] = n
+            if x.get("k"):
+                per_key[x["k"]] = per_key.get(x["k"], 0) + n
+        for k, n in rollup(per_key, tree).items():
+            if k in tree:
+                calls.setdefault("campaign:" + k, {})[d] = n
+        for k, pair in rollup_pairs(_arr_day(store, d), tree).items():
+            if k in tree:
+                arrivals.setdefault(k, {})[d] = pair
+    campaigns = [dict(tree[k], key=k) for k in _tree_order(tree) if k in tree]
+    campaigns += [dict(v, key=k) for k, v in sorted(tree.items())
+                  if k not in {c["key"] for c in campaigns}]
+    links = [{"id": i, "key": str(meta[i].get("key") or ""),
+              "title": str(meta[i].get("title") or "")[:200],
+              "owner": str(meta[i].get("owner") or ""),
+              "channel": str(meta[i].get("channel") or ""),
+              "campaign": str(meta[i].get("campaign") or ""),
+              "disabled": bool(meta[i].get("disabled"))} for i in ids]
+    return {"through": through, "days": days, "campaigns": campaigns, "links": links,
+            "calls": calls, "arrivals": arrivals}
