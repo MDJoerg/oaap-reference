@@ -39,13 +39,16 @@ ACTIONS["owner"] = ACTIONS["caretaker"] | frozenset({
 
 # §5 / D4: the matters about an instance its bound people hear by mail --
 # Betreuer and Verantwortliche by default, Beobachter only if they switch
-# one on; each person may switch their own off per type. The short-link
-# types of RFC-0144 join here later.
-NOTIFY_TYPES = ("instance.down", "site.google", "site.notfound", "site.check")
+# one on; each person may switch their own off per type. RFC-0144 stage 3
+# adds the short-link types: the link's owner instance is the instance.
+NOTIFY_TYPES = ("instance.down", "site.google", "site.notfound", "site.check",
+                "link.surge", "link.dead")
 NOTIFY_TITLES = {"instance.down": "Instanz ausgefallen",
                  "site.google": "Google meldet ein Problem",
                  "site.notfound": "Viele „nicht gefunden“",
-                 "site.check": "Seiten-Check"}
+                 "site.check": "Seiten-Check",
+                 "link.surge": "Kurzlink hebt ab",
+                 "link.dead": "Kurzlink führt ins Leere"}
 # The recipient's name in the notification log (the tenant's lists keep
 # their own names; this one is no list anybody edits)
 RECIPIENT = "Zuständige der Instanz"

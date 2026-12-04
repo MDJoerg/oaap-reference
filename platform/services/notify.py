@@ -94,6 +94,16 @@ CATALOGUE = {
     "site.check": {"category": "operations", "scope": "tenant", "matter": True,
                    "title": "Der Seiten-Check fand einen roten Punkt",
                    "subject": "[{mandant}] {instanz}: Seiten-Check rot ({kurz})"},
+    # RFC-0144 stage 3 (§5, D6): a tenant's short links. `link.surge` is an
+    # event, once per link and day; `link.dead` a matter per link without
+    # reminder that closes when the target answers again. The instance is
+    # the link's owner (else the short-link service itself).
+    "link.surge": {"category": "operations", "scope": "tenant", "matter": False,
+                   "title": "Ein Kurzlink hebt ab",
+                   "subject": "[{mandant}] {instanz}: Kurzlink hebt ab ({kurz} Aufrufe heute)"},
+    "link.dead": {"category": "operations", "scope": "tenant", "matter": True,
+                  "title": "Ein Kurzlink führt ins Leere",
+                  "subject": "[{mandant}] {instanz}: Kurzlink führt ins Leere ({kurz})"},
     # Stage 2 (RFC-0080 §4.2)
     "instance.down": {"category": "health", "scope": "tenant", "matter": True,
                       "title": "Eine Produktiv-Instanz ist ausgefallen",

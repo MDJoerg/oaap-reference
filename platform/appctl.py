@@ -99,6 +99,7 @@ import idp_admin  # noqa: E402
 import site_stats  # noqa: E402
 # RFC-0144 stage 2: a tenant's short-link counts over time.
 import shortlinks_stats  # noqa: E402
+import shortlinks_watch  # noqa: E402
 # RFC-0141: the site check -- rules and store, shared with the portal.
 import site_check  # noqa: E402
 # RFC-0143: people bound to an instance -- the rule, shared with the portal.
@@ -3030,7 +3031,9 @@ NOTIFY_PAGES = {"backup.failed": "/health", "backup.missing": "/health",
                 "link.down": "/health", "disk.trend": "/health", "disk.soon": "/health",
                 "site.google": "/instances/{instanz}?tab=statistik",
                 "site.notfound": "/instances/{instanz}?tab=statistik",
-                "site.check": "/instances/{instanz}?tab=statistik"}
+                "site.check": "/instances/{instanz}?tab=statistik",
+                "link.surge": "/instances/{instanz}?tab=kurzlinks",
+                "link.dead": "/instances/{instanz}?tab=kurzlinks"}
 
 
 def notify_event(ntype, tid, instanz="", kurz="", text="", op="event", key="", own=False,
@@ -3974,6 +3977,12 @@ def notify_conditions(facts=None, now=None):
             cur.setdefault(tid, {}).update(conds)
     except Exception as e:                          # noqa: BLE001
         print(f"notify: site watch: {type(e).__name__}: {e}", file=sys.stderr)
+    # RFC-0144 stage 3: a short link whose target is gone (link.dead)
+    try:
+        for tid, conds in shortlinks_dead_conditions().items():
+            cur.setdefault(tid, {}).update(conds)
+    except Exception as e:                          # noqa: BLE001
+        print(f"notify: short links: {type(e).__name__}: {e}", file=sys.stderr)
     # RFC-0085 stage 2: the fleet (on a hub) and the hub (on an entry)
     try:
         cur.setdefault(dflt, {}).update(fleet_conditions(now))
@@ -4046,6 +4055,9 @@ def notify_matters(facts=None, now=None):
                 if (op == "close" and rec.get("type") == "site.check"
                         and not site_check_of(reg.get(rec.get("instanz")))):
                     continue      # the check switched off: nothing was fixed
+                if (op == "close" and rec.get("type") == "link.dead"
+                        and not shortlinks_link_active(tid, key.split("/", 1)[-1])):
+                    continue      # paused or gone: nobody reaches it, nothing was fixed
                 dauer = ""
                 if op == "close":
                     lasted = notify.matter_duration(rec, now)
@@ -4211,6 +4223,11 @@ def notify_minute(facts=None):
         shortlinks_pull_minute()
     except Exception as e:                          # noqa: BLE001
         print(f"shortlinks pull: {type(e).__name__}: {e}", file=sys.stderr)
+    try:
+        # RFC-0144 stage 3: link.surge now, the daily check of the targets
+        shortlinks_watch_minute()
+    except Exception as e:                          # noqa: BLE001
+        print(f"shortlinks watch: {type(e).__name__}: {e}", file=sys.stderr)
     try:
         ledger_minute()
         report_minute()
@@ -19974,6 +19991,21 @@ def _tenant_shortlinks_cli(args):
               + (f" ({days[0]} .. {days[-1]})" if days else " -- nothing missing"))
         shortlinks_view_write(only=tid)
         return
+    if want == "check":
+        # RFC-0144 stage 3: the daily check of the targets now, for this tenant
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            die("run as root (sudo oaap tenant shortlinks <tenant> check)")
+        tid = resolve_tenant_arg(label)
+        res = shortlinks_check_run(tid, force=True)
+        if res.get("error"):
+            die(res["error"])
+        print(f"tenant '{label}': checked {res['checked']} target(s), "
+              f"{res['failed']} without an answer or with an error"
+              + (f", {res['over']} over the limit of {shortlinks_watch.CHECK_MAX} not checked"
+                 if res.get("over") else "")
+              + (f"; dead (two days in a row): {', '.join(res['dead'])}" if res.get("dead")
+                 else ""))
+        return
     if want == "show":
         tid = resolve_tenant_arg(label)
         t = load_tenants().get(tid) or {}
@@ -20305,6 +20337,258 @@ def shortlinks_week_part(scope, week_days):
         return None
 
 
+# RFC-0144 stage 3 (§5): being told. `link.surge` from today's calls in the
+# view (read every minute) against the 14 days of the store; `link.dead`
+# from one daily check of each active link's target -- in a unit of its own,
+# so the minute job is never held for the seconds 200 targets can take.
+# What was checked lives in apps/shortlinks/<tenant>.watch.json (0600), its
+# own file beside the counts: the pull and the check never write one file.
+SHORTLINKS_CHECK_UNIT = "oaap-shortlinks-check"
+SHORTLINKS_CHECK_AFTER = "01:00"   # UTC: after the pull, before the morning report
+SHORTLINKS_CHECK_RESPAWN = 7200    # a check that did not finish is started again after 2 h
+
+
+def shortlinks_watch_path(tid):
+    return os.path.join(SHORTLINKS_STORE_DIR, f"{tid}.watch.json")
+
+
+def shortlinks_watch_read(tid):
+    try:
+        with open(shortlinks_watch_path(tid), encoding="utf-8") as f:
+            w = json.load(f)
+        if isinstance(w, dict) and w.get("schema") == shortlinks_watch.SCHEMA:
+            for k, v in shortlinks_watch.empty().items():
+                w.setdefault(k, v)
+            return w
+    except (OSError, ValueError):
+        pass
+    return shortlinks_watch.empty()
+
+
+def shortlinks_watch_update(tid, fn):
+    """Read, change and write the watch file under a lock: the minute job
+    (told), the daily unit (checks) and the worker (a retarget) may meet."""
+    import fcntl
+    os.makedirs(SHORTLINKS_STORE_DIR, mode=0o700, exist_ok=True)
+    path = shortlinks_watch_path(tid)
+    lock = os.open(path + ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        w = shortlinks_watch_read(tid)
+        w = fn(w) or w
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(w, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, path)
+        return w
+    finally:
+        os.close(lock)
+
+
+def shortlinks_view_read():
+    """{tid: the tenant's part of shortlinks-view.json} -- what the portal
+    shows is what stage 3 judges."""
+    try:
+        with open(SHORTLINKS_VIEW, encoding="utf-8") as f:
+            t = (json.load(f) or {}).get("tenants") or {}
+        return t if isinstance(t, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def _shortlinks_fresh(rec):
+    """A tenant's view part stage 3 may judge: the service answered."""
+    return bool(isinstance(rec, dict) and rec.get("usable") and not rec.get("error"))
+
+
+def shortlinks_owner_of(tid, insts=None):
+    """link -> the instance a matter about it is about: its owner, while
+    that is an instance of the tenant; else the short-link service itself
+    (a link made in the Wegweiser's own UI has no owner)."""
+    insts = insts if insts is not None else (load_registry().get("instances") or {})
+    service = shortlinks_provider_key(insts, tid) or ""
+
+    def owner_of(link):
+        o = str((link or {}).get("owner") or "")
+        if o in insts and instance_tenant_ref(insts[o]) == tid:
+            return o
+        return service
+    return owner_of
+
+
+def shortlinks_link_active(tid, lid):
+    """Is the link still in the platform's area and not paused? A link.dead
+    that ends because the link was paused or removed closes without
+    „Behoben“ -- nothing was fixed."""
+    rec = shortlinks_view_read().get(tid) or {}
+    for link in rec.get("links") or []:
+        if str(link.get("id")) == str(lid):
+            return not link.get("disabled")
+    return False
+
+
+def shortlinks_dead_conditions():
+    """{tid: {"link.dead/<id>": condition}}. While a tenant's service does
+    not answer, its open link.dead matters stay as they are -- a provider
+    that is down for a minute neither fixes nor breaks a printed link."""
+    out = {}
+    view = shortlinks_view_read()
+    if not view:
+        return out
+    insts = load_registry().get("instances") or {}
+    opened = _notify_state_rw().get("matters") or {}
+    for tid, rec in view.items():
+        if not _shortlinks_fresh(rec):
+            keep = {k: {f: v for f, v in m.items() if f not in ("opened", "last_sent")}
+                    for k, m in (opened.get(tid) or {}).items()
+                    if isinstance(m, dict) and m.get("type") == "link.dead"}
+            if keep:
+                out[tid] = keep
+            continue
+        conds = shortlinks_watch.dead(rec.get("links"), shortlinks_watch_read(tid)["checks"],
+                                      shortlinks_owner_of(tid, insts))
+        if conds:
+            out[tid] = conds
+    return out
+
+
+def shortlinks_watch_minute(now=None):
+    """The minute job's part of stage 3: `link.surge` once per link and UTC
+    day, and the start of the daily check after SHORTLINKS_CHECK_AFTER.
+    Never raises. -> {tid: number of surges told}."""
+    now = now or time.time()
+    out = {}
+    view = shortlinks_view_read()
+    if not view:
+        return out
+    insts = load_registry().get("instances") or {}
+    today = _utc_day(now)
+    for tid, rec in view.items():
+        try:
+            if not _shortlinks_fresh(rec):
+                continue
+            w = shortlinks_watch_read(tid)
+            # the view's today is the provider's UTC day; a view from
+            # yesterday (backup night) is not today's count
+            if rec.get("stats_day") == today:
+                hits = shortlinks_watch.surges(rec.get("links"),
+                                               shortlinks_store_read(tid).get("days") or {},
+                                               w.get("told") or {}, today)
+                owner_of = shortlinks_owner_of(tid, insts)
+                for link, calls, mean in hits:
+                    notify_event("link.surge", tid, instanz=owner_of(link), kurz=str(calls),
+                                 text=shortlinks_watch.surge_text(link, calls, mean),
+                                 key="link.surge/" + str(link["id"]))
+                if hits or set((w.get("told") or {}).values()) - {today}:
+                    ids = [str(x[0]["id"]) for x in hits]
+
+                    def mark(ww, ids=ids):
+                        told = shortlinks_watch.told_trim(ww.get("told"), today)
+                        told.update({i: today for i in ids})
+                        ww["told"] = told
+                        return ww
+                    shortlinks_watch_update(tid, mark)
+                out[tid] = len(hits)
+            if (time.strftime("%H:%M", time.gmtime(now)) >= SHORTLINKS_CHECK_AFTER
+                    and (w.get("checked") or "") < today and rec.get("links")):
+                started = report._epoch(w.get("check_started")) if w.get("check_started") else 0
+                if not started or now - started >= SHORTLINKS_CHECK_RESPAWN:
+                    shortlinks_watch_update(tid, lambda ww: dict(ww, check_started=_iso_now()))
+                    shortlinks_check_spawn(tid)
+        except Exception as exc:                        # noqa: BLE001
+            print(f"shortlinks watch {tid[:8]}: {type(exc).__name__}: {exc}", file=sys.stderr)
+    return out
+
+
+def shortlinks_check_spawn(tid):
+    """The daily check in a unit of its own (the reason site_check_spawn
+    gives). The unit name keeps a second one for the tenant out."""
+    label = (load_tenants().get(tid) or {}).get("label") or tid
+    argv = [sys.executable, os.path.abspath(__file__), "tenant", "shortlinks", label, "check"]
+    unit = f"{SHORTLINKS_CHECK_UNIT}-{hashlib.sha256(tid.encode()).hexdigest()[:10]}"
+    if shutil.which("systemd-run"):
+        r = subprocess.run(["systemd-run", f"--unit={unit}", "--collect", "--nice=10",
+                            f"--setenv=OAAP_DATA_DIR={DATA_DIR}"] + argv,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, text=True, timeout=30, check=False)
+        return r.returncode == 0
+    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True,
+                     env=dict(os.environ, OAAP_DATA_DIR=DATA_DIR))
+    return True
+
+
+def _shortlinks_probe():
+    """The site check's honest User-Agent and pace (D7: reading only).
+    IPv4 only: behind a router the AAAA may name the router itself (M2)."""
+    return site_check.Probe(site_check.user_agent(load_external()), ipv4_only=True,
+                            gap=shortlinks_watch.CHECK_GAP, timeout=shortlinks_watch.CHECK_TIMEOUT)
+
+
+def _shortlinks_ask(probe, url):
+    """One HEAD, no redirect followed; a server that does not do HEAD
+    (405/501) is asked with a GET that reads at most 1 KiB."""
+    r = probe.get(url, limit=0, method="HEAD")
+    if r.get("status") in (405, 501):
+        r = probe.get(url, limit=1024)
+    return int(r.get("status") or 0), str(r.get("err") or "")
+
+
+def shortlinks_check_run(tid, force=False, probe=None):
+    """D7: one check of every active link's target of the tenant (at most
+    CHECK_MAX) -> {checked, failed, over, dead, error}. Without `force` a
+    day already checked is not checked again."""
+    view = shortlinks_view_read().get(tid)
+    if not _shortlinks_fresh(view):
+        shortlinks_view_write(only=tid)
+        view = shortlinks_view_read().get(tid)
+    if not _shortlinks_fresh(view):
+        return {"error": "the tenant's short-link service did not answer -- nothing checked"}
+    today = _utc_day()
+    if not force and (shortlinks_watch_read(tid).get("checked") or "") >= today:
+        return {"checked": 0, "failed": 0, "over": 0, "dead": []}
+    links, over = shortlinks_watch.to_check(view.get("links"))
+    probe = probe or _shortlinks_probe()
+    got = {}
+    for link in links:
+        status, err = _shortlinks_ask(probe, str(link["target_url"]))
+        got[str(link["id"])] = (str(link["target_url"]), status, err)
+    live = [str(x.get("id")) for x in view.get("links") or []]
+
+    def put(w):
+        checks = shortlinks_watch.checks_trim(w.get("checks"), live)
+        for lid, (target, status, err) in got.items():
+            checks[lid] = shortlinks_watch.record(checks.get(lid), target, today, status, err,
+                                                  _iso_now())
+        w["checks"], w["checked"] = checks, today
+        w.pop("check_started", None)
+        return w
+    w = shortlinks_watch_update(tid, put)
+    dead = shortlinks_watch.dead(view.get("links"), w["checks"], lambda _l: "")
+    return {"checked": len(got), "over": over,
+            "failed": sum(1 for _t, st, _e in got.values() if not shortlinks_watch.alive(st)),
+            "dead": sorted(c["kurz"] for c in dead.values())}
+
+
+def shortlinks_check_one(tid, lid, target, probe=None):
+    """After a retarget or resume: the link's (new) target now -> alive?
+    Never raises; a link.dead closes in the next minute when it answers."""
+    try:
+        status, err = _shortlinks_ask(probe or _shortlinks_probe(), target)
+        day = _utc_day()
+
+        def put(w):
+            w["checks"][str(lid)] = shortlinks_watch.record(
+                w["checks"].get(str(lid)), target, day, status, err, _iso_now())
+            return w
+        shortlinks_watch_update(tid, put)
+        return shortlinks_watch.alive(status)
+    except Exception as exc:                            # noqa: BLE001
+        print(f"shortlinks check {lid}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return False
+
+
 def _shortlinks_target(raw):
     target = str(raw or "").strip()
     if len(target) > 2000 or not SHORTLINKS_TARGET_RE.match(target):
@@ -20366,6 +20650,12 @@ def shortlinks_job(name, inst, req, who="portal", role="-"):
     audit_tenant("instance.shortlinks", tid, name, who=who, role=role,
                  detail=f"{op} {link.get('url') or ''}"[:300])
     shortlinks_view_write(only=tid)
+    if op in ("retarget", "resume") and link.get("id"):
+        # RFC-0144 stage 3: the new target is checked now -- a link.dead
+        # closes in the next minute, not after tomorrow's check
+        target = patch.get("target_url") or link.get("target_url") or ""
+        if target and shortlinks_check_one(tid, str(link["id"]), target):
+            msg += " -- the target answers"
     return msg
 
 
@@ -47435,7 +47725,9 @@ def build_parser():
                            "merged (RFC-0041 K6)")
     pten.add_argument("name", nargs="?", help="tenant label (default: 'default')")
     pten.add_argument("target", nargs="?", help="the new label, for 'rename'; for 'domain': "
-                                                  "a domain to bind (RFC-0115), or check|off|remove")
+                                                  "a domain to bind (RFC-0115), or check|off|remove; "
+                                                  "for 'shortlinks': an instance, or "
+                                                  "show|off|pull|check (RFC-0144)")
     pten.add_argument("--name", dest="title", default="",
                       help="the customer's name in plain words, e.g. 'Kunde Meier GmbH'")
     pten.add_argument("--account", default="",
