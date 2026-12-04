@@ -20531,9 +20531,7 @@ def mobile_lage():
         resp = make_response(mv.dumps({"ok": False, "error": refusal}), 403)
     else:
         note = "" if view else "Die Lage wird alle fünf Minuten berechnet — gleich noch einmal."
-        links = (_mobile_shortlinks(scope) if keys is None else
-                 {"ok": False, "why": "Kurzlinks kommen für Zuständige mit den Kampagnen "
-                  "(Stufe 4) — bis dahin im Portal.", "channels": []})
+        links = _mobile_shortlinks(scope) if keys is None else _mobile_shortlinks_bound(keys)
         resp = make_response(mv.dumps(mv.api_answer(
             view, scope, caller_name(), role if keys is None else situation.BOUND_ROLE, note,
             shortlinks=links, node=_mobile_node(),
@@ -20569,8 +20567,10 @@ def _mobile_bound_keys(role=None):
 
 
 def _mobile_shortlinks(scope):
-    """{ok, why, channels} for the app's screen *Kurzlink*."""
-    out = {"ok": False, "why": "", "channels": [list(c) for c in SHORTLINK_CHANNELS if c[0]]}
+    """{ok, read, why, channels} for the app's screen *Kampagnen*: `ok` --
+    a link can be made here; `read` -- there is something to read."""
+    out = {"ok": False, "read": False, "why": "",
+           "channels": [list(c) for c in SHORTLINK_CHANNELS if c[0]]}
     if not scope or scope == "node":
         out["why"] = ("Kurzlinks entstehen je Mandant — öffne die App am Ort des Mandanten "
                       "oder als dessen Verwalter.")
@@ -20580,8 +20580,141 @@ def _mobile_shortlinks(scope):
         out["why"] = ("Dieser Mandant hat keinen Kurzlinkdienst — im Portal unter "
                       "Mandant → Kurzlinks einen wählen.")
         return out
-    out.update(ok=True, service=local_name(sl, load_instances()[sl]))
+    out.update(ok=True, read=True, service=local_name(sl, load_instances()[sl]))
     return out
+
+
+def _mobile_link_role(insts, key, me):
+    """The binding's role of a bound person on one instance, or ''."""
+    b, _via = bindings.binding_of(insts, key, me, resolve_tenant)
+    return str((b or {}).get("role") or "")
+
+
+def _mobile_shortlinks_bound(keys):
+    """The same for a bound person (stage 4, first part): they read the
+    links of their instances whose tenant has a service, and a
+    Verantwortliche makes links for THEIR instance -- the link's owner is
+    that instance (RFC-0144 §2), never the service. `instances` lists
+    where a link may be made: [key, name]."""
+    out = {"ok": False, "read": False, "why": "", "instances": [],
+           "channels": [list(c) for c in SHORTLINK_CHANNELS if c[0]]}
+    insts, tenants, me = load_instances(), load_tenants(), caller_name()
+    for k in sorted(set(keys or [])):
+        inst = insts.get(k) or {}
+        tid = resolve_tenant(inst.get("tenant"))
+        sl = str(((tenants.get(tid) or {}).get("shortlinks") or {}).get("instance") or "")
+        if not sl or not insts.get(sl):
+            continue
+        out["read"] = True
+        if (not inst.get("rehearsal")
+                and "shortlinks" in bindings.ACTIONS.get(_mobile_link_role(insts, k, me), ())):
+            out["instances"].append([k, local_name(k, inst)])
+    out["ok"] = bool(out["instances"])
+    if not out["read"]:
+        out["why"] = "Für deine Instanzen gibt es keinen Kurzlinkdienst."
+    elif not out["ok"]:
+        out["why"] = ("Kurzlinks legen die Verantwortlichen einer Instanz an — du liest "
+                      "ihre Zahlen.")
+    return out
+
+
+# --- the screen *Kampagnen* (RFC-0142 stage 4, RFC-0144 §4 „the phone,
+# screen Kampagnen“): from the node's short-link view, what this caller
+# may read -- the tenant's links and campaigns for its administrators;
+# for a bound person the links and campaigns of their instances, one group
+# per instance. Counts only, as everywhere (§4). Fetched when the screen
+# opens, not with every minute's picture: a tenant may have 500 links.
+MOBILE_SERIES_DAYS = 14
+
+
+def _mobile_hist(h):
+    h = h if isinstance(h, dict) else {}
+    best = h.get("best") if isinstance(h.get("best"), list) else ["", 0]
+    return {"last7": int(h.get("last7") or 0), "prev7": int(h.get("prev7") or 0),
+            "total": int(h.get("total") or 0),
+            "best": [str(best[0] or ""), int(best[1] or 0)] if len(best) > 1 else ["", 0],
+            "series": [int(v or 0) for v in (h.get("series") or [])][-MOBILE_SERIES_DAYS:]}
+
+
+def _mobile_link_row(link, may):
+    return dict(_mobile_hist(link.get("history")),
+                id=str(link.get("id") or ""), url=str(link.get("url") or ""),
+                target=str(link.get("target_url") or ""), title=str(link.get("title") or ""),
+                channel=_SHORTLINK_CHANNEL_TITLE.get(link.get("channel") or "",
+                                                     str(link.get("channel") or "")),
+                campaign=str(link.get("campaign") or ""), owner=str(link.get("owner") or ""),
+                paused=bool(link.get("disabled")), today=int(link.get("today_calls") or 0),
+                may=bool(may))
+
+
+def _mobile_camp_rows(rows):
+    return [dict(_mobile_hist(c), key=str(c.get("key") or ""),
+                 title=str(c.get("title") or c.get("key") or ""),
+                 depth=max(1, min(8, int(c.get("depth") or 1))), archived=bool(c.get("archived")))
+            for c in (rows or []) if isinstance(c, dict)]
+
+
+def _mobile_campaigns(scope, keys):
+    """{ok, groups: [{title, instance, problem, campaigns, links}], why,
+    through}. A link may be changed (`may`) by the tenant's administrators
+    when its owner is an instance of the tenant -- a link made in the
+    provider's own UI has none and is changed there -- and by a bound
+    Verantwortliche of the owner. The node judges again."""
+    sv = _shortlinks_view().get("tenants") or {}
+    insts = load_instances()
+    out = {"ok": True, "groups": [], "why": "", "through": ""}
+
+    def through(part):
+        d = str(part.get("history_through") or "")
+        out["through"] = max(out["through"], d)
+    if keys is None:
+        if not scope or scope == "node":
+            out["why"] = ("Kampagnen gibt es je Mandant — öffne die App am Ort des Mandanten "
+                          "oder als dessen Verwalter.")
+            return out
+        part = sv.get(scope) or {}
+        if not part:
+            out["why"] = (_mobile_shortlinks(scope)["why"] or
+                          "Der Knoten hat die Kurzlinks noch nicht gelesen — gleich noch einmal.")
+            return out
+        through(part)
+        own = lambda o: bool(o) and o in insts and resolve_tenant(  # noqa: E731
+            insts[o].get("tenant")) == scope and not insts[o].get("rehearsal")
+        out["groups"].append({
+            "title": tenant_name(scope) or scope, "instance": "",
+            "problem": _shortlinks_problem(part),
+            "campaigns": _mobile_camp_rows(part.get("campaigns")),
+            "links": [_mobile_link_row(x, own(x.get("owner"))) for x in part.get("links") or []
+                      if isinstance(x, dict)]})
+        return out
+    me = caller_name()
+    for k in sorted(set(keys)):
+        inst = insts.get(k) or {}
+        part = sv.get(resolve_tenant(inst.get("tenant"))) or {}
+        if not part:
+            continue
+        through(part)
+        may = (not inst.get("rehearsal")
+               and "shortlinks" in bindings.ACTIONS.get(_mobile_link_role(insts, k, me), ()))
+        links = [_mobile_link_row(x, may) for x in part.get("links") or []
+                 if isinstance(x, dict) and x.get("owner") == k]
+        camps = _mobile_camp_rows((part.get("campaigns_by_owner") or {}).get(k))
+        if links or camps:
+            out["groups"].append({"title": local_name(k, inst), "instance": k,
+                                  "problem": _shortlinks_problem(part),
+                                  "campaigns": camps, "links": links})
+    if not out["groups"]:
+        out["why"] = "Deine Instanzen haben noch keine Kurzlinks."
+    return out
+
+
+@app.get("/m/api/kampagnen")
+def mobile_campaigns():
+    """The screen *Kampagnen*: what this caller may read (above)."""
+    _role, scope, keys, _view, refusal = _mobile_reader_view()
+    if refusal:
+        return _mobile_json({"ok": False, "error": refusal}, 403)
+    return _mobile_json(_mobile_campaigns(scope, keys))
 
 
 # --- another node's app (RFC-0142 §4a, stage 2b). The gateway's /m/api
@@ -20724,6 +20857,23 @@ def _mobile_spool(name, action, payload):
         if not _mobile_image_back(inst):
             return None, None, None, "Es gibt kein voriges Abbild mehr, auf das es zurückginge."
         return name, {"action": "rebuild", "op": "back"}, "rebuild", ""
+    if action in mobile_actions.SHORTLINK_OPS:
+        # stage 4, first part: only a link this instance owns, with the
+        # address (and the target) the phone showed
+        part = (_shortlinks_view().get("tenants") or {}).get(resolve_tenant(inst.get("tenant"))) or {}
+        link = next((x for x in part.get("links") or [] if isinstance(x, dict)
+                     and str(x.get("id") or "") == payload["link"] and x.get("owner") == name), None)
+        if not link or str(link.get("url") or "") != payload["url"]:
+            return None, None, None, ("Diesen Kurzlink gibt es bei dieser Instanz nicht (mehr) — "
+                                      "die Kampagnen neu laden.")
+        op = mobile_actions.SHORTLINK_OPS[action]
+        if op == "retarget" and str(link.get("target_url") or "") != payload["from"]:
+            return None, None, None, ("Das Ziel hat sich inzwischen geändert — die Kampagnen neu "
+                                      "laden und noch einmal fragen.")
+        req = {"action": "shortlinks", "op": op, "link": payload["link"]}
+        if op == "retarget":
+            req["target"] = payload["to"]
+        return name, req, "shortlinks", ""
     return name, {"action": action, **payload}, bindings.action(action, payload,
                                                                 caller_name()), ""
 
@@ -20794,6 +20944,10 @@ def mobile_action():
             return _mobile_json({"ok": False, "error": str(text)}, status)
         return _mobile_json({"ok": False, "error": "Instanz nicht gefunden."}, 404)
     target, req, act, why = _mobile_spool(name, action, payload)
+    # the permission even when what the phone showed is gone: a bound
+    # person who may hears „changed meanwhile“, not „not allowed“
+    if not act and action in mobile_actions.SHORTLINK_OPS:
+        act = "shortlinks"
     denied = require_instance_may(name, act or bindings.action(action, payload, caller_name()))
     if denied:
         text, status = denied if isinstance(denied, tuple) else ("Zugriff verweigert.", 403)
@@ -20814,6 +20968,8 @@ def mobile_action():
             # a widening of what production may reach is read at a screen
             text = ("die neue Version darf mehr erreichen oder von mehr Leuten erreicht "
                     "werden — das liest und bestätigt man im Portal, nicht am Handy.")
+        elif action in mobile_actions.SHORTLINK_OPS and "no such short link" in text:
+            text = "diese Instanz hat den Kurzlink nicht (mehr)."
         return _mobile_json({"ok": False, "error": f"{title}: {text}"}, 409)
     return _mobile_json({"ok": True, "message": f"{title}: erledigt."})
 
@@ -20865,15 +21021,24 @@ def mobile_shortlink():
     # its token, not a cookie, carried the call
     if not _same_origin() and not _mobile_home():
         return _mobile_json({"ok": False, "error": "Zugriff verweigert: fremde Herkunft."}, 403)
-    role, mine = caller_scope()
-    scope, refusal = situation.pick(role, mine, host_tenant_scope(request.host)[0], load_tenants())
+    _role, scope, keys, _view, refusal = _mobile_reader_view()
     if refusal:
         return _mobile_json({"ok": False, "error": refusal}, 403)
-    avail = _mobile_shortlinks(scope)
-    if not avail["ok"]:
-        return _mobile_json({"ok": False, "error": avail["why"]}, 409)
-    sl = str(load_tenants()[scope]["shortlinks"]["instance"])
     body = request.get_json(silent=True) or {}
+    if keys is None:
+        avail = _mobile_shortlinks(scope)
+        if not avail["ok"]:
+            return _mobile_json({"ok": False, "error": avail["why"]}, 409)
+        # an administrator's link has the service itself as its source
+        sl = str(load_tenants()[scope]["shortlinks"]["instance"])
+    else:
+        # stage 4, first part: a bound Verantwortliche's link belongs to
+        # their instance (its owner), chosen on the phone
+        avail = _mobile_shortlinks_bound(keys)
+        sl = str(body.get("instance") or "")
+        if sl not in [k for k, _n in avail["instances"]]:
+            return _mobile_json({"ok": False, "error": avail["why"] or (
+                "Für diese Instanz legst du keine Kurzlinks an.")}, 403)
     target = str(body.get("target") or "").strip()[:2000]
     if not target.startswith("https://"):
         return _mobile_json({"ok": False, "error": "Das Ziel muss mit https:// beginnen."}, 400)

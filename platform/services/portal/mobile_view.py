@@ -253,7 +253,7 @@ label.chk input{width:20px;height:20px;vertical-align:-4px}
 <button data-v="lage" class="on">Lage</button>
 <button data-v="inst">Instanzen</button>
 <button data-v="woche">Woche</button>
-<button data-v="link" id="navlink" hidden>Kurzlink</button>
+<button data-v="link" id="navlink" hidden>Kampagnen</button>
 </nav>
 <script>
 "use strict";
@@ -265,6 +265,9 @@ const IDS_KEY = 'oaap.m.ids', ACT_KEY = 'oaap.m.active';
 let opened = {};
 try{opened=JSON.parse(localStorage.getItem(OPEN_KEY)||'{}')||{};}catch(e){}
 let pic = null, who = null, view = 'lage', detail = null, stale = false, sl = null, made = null;
+// stage 4: the screen *Kampagnen* -- fetched when it opens; the form for a new link
+let camp = null, campErr = '', linkForm = false;
+const slOn=()=>!!(sl&&(sl.ok||sl.read));
 // RFC-0142 §4a: the identities of this phone -- one per pairing
 let ids = [];
 try{ids=(JSON.parse(localStorage.getItem(IDS_KEY)||'[]')||[]).filter(x=>x&&x.id);}catch(e){}
@@ -532,9 +535,81 @@ function storeCard(main){
    ['/store/laeufe','Läufe (alle aktualisieren, übernehmen, neu bauen)']].forEach(x=>{
     const a=el('a','',x[1]);a.href=x[0];c.appendChild(a);});
   main.appendChild(c);}
+// RFC-0142 stage 4 / RFC-0144 §4: the screen *Kampagnen* -- what the links
+// and campaigns this person may read did: today, the last 7 days against the
+// 7 before, the best day, 14 days as bars. Counts only.
+async function fetchCamp(){
+  if(active==='all')return;
+  try{const r=await api(cur(),'/m/api/kampagnen');
+    const ct=r.headers.get('content-type')||'';
+    const j=ct.includes('json')?await r.json().catch(()=>({ok:false})):{ok:false,error:'Anmeldung abgelaufen'};
+    if(!j.ok){campErr=j.error||('Fehler '+r.status);camp=null;}else{camp=j;campErr='';}}
+  catch(e){campErr='Keine Verbindung — die Kampagnen kommen, wenn das Netz wieder da ist.';}
+  if(view==='link'&&!detail&&!busy())render();}
+function shortDay(d){const x=String(d||'').split('-');return x.length===3?x[2]+'.'+x[1]+'.':String(d||'');}
+function spark(series){const top=Math.max(1,...series);const b=el('div','bars');b.style.height='36px';b.style.gap='2px';
+  series.forEach(v=>{const bar=el('div');bar.style.height=Math.max(3,Math.round(v*100/top))+'%';
+    if(!v)bar.style.opacity='.25';b.appendChild(bar);});return b;}
+function sevenLine(x){return '7 Tage '+num(x.last7)+' (davor '+num(x.prev7)+')';}
+function campCard(c){const d=el('div','card');
+  const t=el('div','',c.title);t.style.paddingLeft=((c.depth-1)*14)+'px';d.appendChild(t);
+  d.appendChild(el('div','mute',[sevenLine(c),'gesamt '+num(c.total),c.archived?'archiviert':''].filter(Boolean).join(' · ')));
+  if(c.series&&c.series.length)d.appendChild(spark(c.series));return d;}
+function linkCard(l){const c=el('div','card');
+  const top=el('div','row');const t=el('div');t.style.flex='1';t.style.minWidth='0';
+  t.appendChild(el('div','',l.title||l.url));
+  t.appendChild(el('div','mute',[l.title?l.url:'',l.channel,l.campaign].filter(Boolean).join(' · ')));
+  top.appendChild(t);if(l.paused){const g=el('span','tag','pausiert');g.style.background='var(--grey)';top.appendChild(g);}c.appendChild(top);
+  const m=['heute '+num(l.today),sevenLine(l)];if(l.best&&l.best[1])m.push('bester Tag '+shortDay(l.best[0])+' ('+num(l.best[1])+')');
+  c.appendChild(el('div','mute',m.join(' · ')));
+  const to=el('div','mute','→ '+l.target);to.style.wordBreak='break-all';c.appendChild(to);
+  if(l.series&&l.series.length)c.appendChild(spark(l.series));
+  linkActs(c,l);return c;}
+function linkActs(c,l){
+  // pause, resume, retarget -- with the fingerprint, like every action (§6);
+  // only who may (the node judges again)
+  if(!l.may)return;
+  const p=cur(),mk='L:'+l.id,k=l.owner;
+  const say=t=>{const d=el('div','mute',t);d.style.marginTop='6px';c.appendChild(d);};
+  if(!p)return say('Pausieren und Umleiten gehen mit einem gekoppelten Konto und Fingerabdruck.');
+  if(p.base)return say('Pausieren und Umleiten gehen in der App von '+hostOf(p.base)+'.');
+  if(!p.passkey)return say('Für Pausieren und Umleiten zuerst unter Konten „Fingerabdruck hinterlegen“.');
+  const m=actMsg[mk];if(m){const d=el('div',m.err?'err':'',m.t);d.style.marginTop='6px';c.appendChild(d);}
+  const row=el('div');row.style.cssText='display:flex;flex-wrap:wrap;gap:8px;margin-top:8px';c.appendChild(row);
+  const btn=(t,fn,sec)=>{const b=el('button','btn'+(sec?' sec':''),t);b.onclick=fn;row.appendChild(b);};
+  if(pend&&pend.mk===mk){
+    if(pend.retarget){const lab=el('label','f','Neues Ziel (https://…)');const inp=el('input');inp.type='url';
+      inp.inputMode='url';inp.autocapitalize='none';inp.value=l.target;lab.appendChild(inp);c.insertBefore(lab,row);
+      btn('Weiter',()=>{const v=inp.value.trim();
+        if(!v.startsWith('https://')||v.indexOf(' ')>=0){warn('Das Ziel muss mit https:// beginnen.');return;}
+        if(v===l.target){warn('Das ist das bisherige Ziel.');return;}
+        warn('');ask(p,k,'shortlink-retarget',{link:l.id,url:l.url,from:l.target,to:v},mk);});}
+    else if(!pend.q)c.insertBefore(el('div','mute','Frage den Knoten …'),row);
+    else{const d=el('div','',pend.q.title);d.style.marginTop='6px';d.style.wordBreak='break-all';c.insertBefore(d,row);
+      btn('Mit Fingerabdruck bestätigen',confirmAct);}
+    btn('Abbrechen',()=>{pend=null;render();},true);return;}
+  btn(l.paused?'Fortsetzen':'Pausieren',()=>ask(p,k,l.paused?'shortlink-resume':'shortlink-pause',
+    {link:l.id,url:l.url},mk),!l.paused);
+  btn('Ziel ändern',()=>{pend={mk:mk,k:k,p:p,retarget:true};delete actMsg[mk];render();},true);}
 function renderLink(main){
+  if(made||linkForm)return renderLinkForm(main);
+  if(sl&&sl.ok){const b=el('button','btn','Neuer Kurzlink');b.onclick=()=>{linkForm=true;render();};main.appendChild(b);}
+  if(!camp){main.appendChild(el('div','card mute',campErr||'Lade die Kampagnen …'));return;}
+  const gs=camp.groups||[];
+  if(!gs.length){main.appendChild(el('div','card mute',camp.why||'Noch keine Kurzlinks.'));return;}
+  const many=gs.length>1||gs.some(g=>g.instance);
+  gs.forEach(g=>{const pre=many?g.title+' · ':'';
+    if(g.problem)main.appendChild(el('div','card err',g.problem));
+    const cs=(g.campaigns||[]).filter(c=>!c.archived||c.last7||c.prev7);
+    if(cs.length){main.appendChild(el('h2','',pre+'Kampagnen'));cs.forEach(c=>main.appendChild(campCard(c)));}
+    main.appendChild(el('h2','',pre+'Kurzlinks'));
+    if(!(g.links||[]).length)main.appendChild(el('div','card mute','Keine Kurzlinks.'));
+    (g.links||[]).forEach(l=>main.appendChild(linkCard(l)));});
+  main.appendChild(el('div','mute',(camp.through?'Zahlen bis '+shortDay(camp.through)+', „heute“ live. ':'')+
+    'Ein Link wird nie gelöscht, nur pausiert.'));}
+function renderLinkForm(main){
   // Jörg, 29.11.: posts entstehen am Handy -- den Link gleich hier machen und teilen
-  if(!sl||!sl.ok){main.appendChild(el('div','card mute',(sl&&sl.why)||'Hier lassen sich keine Kurzlinks anlegen.'));return;}
+  if(!sl||!sl.ok){linkForm=false;main.appendChild(el('div','card mute',(sl&&sl.why)||'Hier lassen sich keine Kurzlinks anlegen.'));return;}
   if(made){const c=el('div','card');c.appendChild(el('div','mute','Neuer Kurzlink'));
     const u=el('div','big',made.url||made.message);c.appendChild(u);
     if(made.qr){const q=el('div','qr');q.innerHTML=made.qr;c.appendChild(q);}
@@ -545,19 +620,26 @@ function renderLink(main){
       (navigator.clipboard?navigator.clipboard.writeText(made.url):Promise.reject()).then(()=>{b.textContent='Kopiert';},
         ()=>{const r=document.createRange();r.selectNodeContents(u);const s=getSelection();s.removeAllRanges();s.addRange(r);});};row.appendChild(b);}
     const n=el('button','btn sec','Noch einen');n.onclick=()=>{made=null;render();};row.appendChild(n);
+    const bk=el('button','btn sec','Zu den Kampagnen');bk.onclick=()=>{made=null;linkForm=false;render();fetchCamp();};row.appendChild(bk);
     c.appendChild(row);c.appendChild(el('div','mute','Ziel: '+made.target));main.appendChild(c);return;}
   const f=el('form','card');
   const fld=(lab,inp)=>{const l=el('label','f',lab);l.appendChild(inp);f.appendChild(l);return inp;};
+  // stage 4: a bound Verantwortliche makes the link for one of THEIR instances
+  let inst=null;
+  if(sl.instances&&sl.instances.length){inst=document.createElement('select');sl.instances.forEach(x=>{
+    const o=document.createElement('option');o.value=x[0];o.textContent=x[1];inst.appendChild(o);});fld('Für die Instanz',inst);}
   const t=document.createElement('input');t.type='url';t.required=true;t.placeholder='https://…';t.autocomplete='url';
   t.inputMode='url';t.pattern='https://.+';fld('Ziel (https://…)',t);
   const ti=document.createElement('input');ti.maxLength=200;ti.placeholder='z. B. Post Sommerfest';fld('Titel',ti);
   const ch=document.createElement('select');(sl.channels||[]).forEach(x=>{const o=document.createElement('option');
     o.value=x[0];o.textContent=x[1];if(x[0]==='social')o.selected=true;ch.appendChild(o);});fld('Kanal',ch);
   const go=el('button','btn','Kurzlink anlegen');go.type='submit';f.appendChild(go);
-  f.appendChild(el('div','mute','Beim Kurzlinkdienst '+(sl.service||'')+'. Ein Link wird nie gelöscht, nur pausiert — im Portal.'));
+  const no=el('button','btn sec','Abbrechen');no.type='button';no.onclick=()=>{linkForm=false;render();};f.appendChild(no);
+  f.appendChild(el('div','mute',(sl.service?'Beim Kurzlinkdienst '+sl.service+'. ':'')+'Ein Link wird nie gelöscht, nur pausiert — unter Kampagnen.'));
   f.onsubmit=async ev=>{ev.preventDefault();go.disabled=true;go.textContent='Lege an …';
+    const body={target:t.value,title:ti.value,channel:ch.value};if(inst)body.instance=inst.value;
     try{const r=await api(cur(),'/m/api/kurzlink',{method:'POST',
-        headers:{'Content-Type':'application/json'},body:JSON.stringify({target:t.value,title:ti.value,channel:ch.value})});
+        headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
       const j=await r.json().catch(()=>({ok:false,error:'Fehler '+r.status}));
       if(!j.ok){warn(j.error||('Fehler '+r.status));go.disabled=false;go.textContent='Kurzlink anlegen';return;}
       warn('');made=Object.assign({title:ti.value},j);render();
@@ -603,16 +685,19 @@ function renderDetail(main,k){
 // (Safari wants credentials.get() right inside the gesture), and the
 // answer rides with the action to /m/api -- the node checks both.
 let pend = null, actMsg = {};
-async function ask(p,k,action,params){
+// `mk` names where the question and its answer show: the instance's card
+// (its key), or one short link's (stage 4: 'L:'+id)
+async function ask(p,k,action,params,mk){
+  mk=(mk===undefined)?k:mk;
   if(action==='maintenance'&&params.on&&params.message===undefined){
-    pend={k:k,p:p,action:action,params:params,text:true};render();return;}
+    pend={k:k,mk:mk,p:p,action:action,params:params,text:true};render();return;}
   const body=JSON.stringify({instance:k,action:action,params:params});
-  pend={k:k,p:p,action:action,params:params,body:body,q:null};delete actMsg[k];render();
+  pend={k:k,mk:mk,p:p,action:action,params:params,body:body,q:null};delete actMsg[mk];render();
   try{const r=await api(p,'/auth/device/confirm',{method:'POST',headers:{'Content-Type':'application/json'},body:body});
     const q=await r.json().catch(()=>({ok:false,error:'Fehler '+r.status}));
     if(!q.ok)throw new Error(q.error||('Fehler '+r.status));
-    if(pend&&pend.k===k&&pend.body===body)pend.q=q;}
-  catch(e){pend=null;actMsg[k]={err:true,t:e.message||String(e)};}
+    if(pend&&pend.mk===mk&&pend.body===body)pend.q=q;}
+  catch(e){pend=null;actMsg[mk]={err:true,t:e.message||String(e)};}
   render();}
 async function confirmAct(){
   const x=pend;if(!x||!x.q)return;let m;
@@ -626,7 +711,7 @@ async function confirmAct(){
     const j=await r.json().catch(()=>({ok:false,error:'Fehler '+r.status}));
     m=j.ok?{t:j.message||'Erledigt.'}:{err:true,t:j.error||('Fehler '+r.status)};}
   catch(e){m={err:true,t:(e&&e.name==='NotAllowedError')?'Abgebrochen — nichts geschehen.':(e.message||String(e))};}
-  pend=null;actMsg[x.k]=m;render();load();}
+  pend=null;actMsg[x.mk]=m;render();load();if(view==='link')fetchCamp();}
 function actCard(main,k){
   const p=cur();const c=el('div','card');c.appendChild(el('div','mute','Aktionen'));main.appendChild(c);
   const say=t=>{const d=el('div','mute',t);d.style.marginTop='6px';c.appendChild(d);};
@@ -636,7 +721,7 @@ function actCard(main,k){
   const m=actMsg[k];if(m){const d=el('div',m.err?'err':'',m.t);d.style.marginTop='6px';c.appendChild(d);}
   const row=el('div');row.style.cssText='display:flex;flex-wrap:wrap;gap:8px;margin-top:10px';c.appendChild(row);
   const btn=(t,fn,sec)=>{const b=el('button','btn'+(sec?' sec':''),t);b.onclick=fn;row.appendChild(b);return b;};
-  if(pend&&pend.k===k){
+  if(pend&&pend.mk===k){
     if(pend.text){const l=el('label','f','Satz für Besucher (freiwillig)');const inp=el('input');inp.maxLength=500;
       inp.placeholder='Wir sind gleich wieder da.';l.appendChild(inp);c.insertBefore(l,row);
       btn('Weiter',()=>{const x=pend;ask(x.p,k,x.action,Object.assign({},x.params,{message:inp.value.trim()}));});}
@@ -673,7 +758,7 @@ function actCard(main,k){
 function renderIds(main){
   // RFC-0142 §4a: the identities of this phone, „Alle“, and a new pairing
   main.appendChild(el('h2','','Konten auf diesem Handy'));
-  const pick=(id)=>{active=id;saveIds();view='lage';detail=null;pic=null;restore();load();};
+  const pick=(id)=>{active=id;saveIds();view='lage';detail=null;pic=null;camp=null;linkForm=false;made=null;restore();load();};
   if(ids.length>1){const c=el('div','card tap idc');
     c.appendChild(el('span','sw'));c.lastChild.style.background='linear-gradient(90deg,'+ids.map(idColour).join(',')+')';
     const t=el('div');t.appendChild(el('div','','Alle'));t.appendChild(el('div','mute','Die Lage aller Konten zusammen'));
@@ -759,7 +844,7 @@ function render(){
   const place=header();
   $('#nav').style.display=view==='ids'?'none':'';
   document.querySelectorAll('nav button').forEach(b=>{b.hidden=(active==='all'&&b.dataset.v!=='lage')||
-    (b.dataset.v==='link'&&!(sl&&sl.ok));});
+    (b.dataset.v==='link'&&!slOn());});
   if(view==='ids'){$('#back').hidden=false;$('#title').textContent='Konten';
     $('#sub').textContent=place;renderIds(main);window.scrollTo(0,0);return;}
   if(active==='all'&&!detail){$('#back').hidden=true;
@@ -778,9 +863,9 @@ $('#back').onclick=()=>{if(view==='ids'){view='lage';render();}else history.back
 $('#who').onclick=()=>{view='ids';detail=null;render();};
 window.onpopstate=()=>{detail=null;if(fromAll){fromAll=false;active='all';}render();};
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{view=b.dataset.v;
-  if(detail){detail=null;history.back();}render();});
+  if(detail){detail=null;history.back();}render();if(view==='link'&&!linkForm&&!made)fetchCamp();});
 function warn(t){const w=$('#warn');w.hidden=!t;w.textContent=t||'';}
-const busy=()=>(view==='link'&&!detail)||view==='ids'||!!pend;
+const busy=()=>(view==='link'&&!detail&&(linkForm||!!made))||view==='ids'||!!pend;
 async function fetchLage(p){
   // one identity's picture -> {pic, who, sl} or {error, login}
   const r=await api(p,'/m/api/lage');
@@ -813,12 +898,14 @@ async function load(){
       stale=true;if(!busy())render();return;}
     if(!p)cookieOk=true;
     pic=q.pic;who=q.who;sl=q.sl;stale=false;warn('');
-    $('#navlink').hidden=!(sl&&sl.ok);if(view==='link'&&!(sl&&sl.ok))view='lage';
+    $('#navlink').hidden=!slOn();if(view==='link'&&!slOn())view='lage';
+    if(view==='link'&&!(sl&&sl.ok))linkForm=false;
     const j={note:q.note};
     try{localStorage.setItem(cacheKey(),JSON.stringify({pic:pic,who:who}));}catch(e){}
     if(!pic){warn(j.note||'Die Lage wird gerade zum ersten Mal berechnet.');}
     // the minute's reload must not wipe a link being typed or just made
-    if(view==='link'&&!detail&&sl&&sl.ok){if(pic)$('#sub').textContent=(NODE?NODE+' · ':'')+
+    if(view==='link'&&!detail&&!busy())fetchCamp();
+    if(view==='link'&&!detail&&(linkForm||made)&&sl&&sl.ok){if(pic)$('#sub').textContent=(NODE?NODE+' · ':'')+
       (pic.scope==='node'?'ganzer Knoten':'Mandant '+(pic.label||pic.scope))+' · Stand '+hm(pic.measured);return;}
     render();
   }catch(e){stale=true;warn('Keine Verbindung — letzte bekannte Lage.');if(!busy())render();}
@@ -858,7 +945,8 @@ def page(name, short, node="", key=""):
 def api_answer(view, scope, user, role, note="", shortlinks=None, node="", colour="",
                tenant_label="", switches=None, node_switches=None):
     """The JSON /m/api/lage returns; `shortlinks` says whether the screen
-    *Kurzlink* can make one here ({ok, why, channels, service}). `node`,
+    *Kampagnen* has something to read and can make a link here ({ok, read,
+    why, channels, service[, instances]}). `node`,
     `colour` and `tenant_label` name the place for the app's top bar --
     a paired app's shell is the same for everybody (stage 2)."""
     return {"ok": True, "view": view, "note": note,

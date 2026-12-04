@@ -15,6 +15,9 @@ still true, so a confirmation never ships a version nobody saw.
 Third part: one action of the node, not of an instance -- the planned
 reboot one day later (`reboot-postpone`, the server_admin's), with the
 plan it saw and where it moves; its instance is "".
+Stage 4, first part: a short link paused, resumed or retargeted, named
+with its address and (retarget) the target it led to -- its instance is
+the one that owns the link (RFC-0144 §2).
 Never on the phone (D6): removing an instance or data, users and roles,
 tenants, domains, keys and secrets, the server's package updates,
 backups and restores. They are not listed here, so they cannot be asked
@@ -29,7 +32,8 @@ import re
 # action -> fields. A field is "bool" (required, true/false), a number
 # (optional text of at most that many characters), a tuple of the
 # allowed words (required; "" may be one of them), "key" (a required
-# instance key) or "zip" (a required retained package's file name).
+# instance key), "zip" (a required retained package's file name), "link"
+# (a required short link's id) or "https" (a required https address).
 VERSION_MAX = 64
 ACTIONS = {
     "maintenance": {"on": "bool", "message": 500},
@@ -46,11 +50,25 @@ ACTIONS = {
     # third part: the node's planned reboot, from `at` (the plan's time as
     # the phone saw it) to `to` (one day later, host_care.postpone_to)
     "reboot-postpone": {"at": 40, "to": 16},
+    # stage 4, first part: a short link of the instance that owns it
+    # (RFC-0144 §2) -- paused, answering again, or leading elsewhere. `url`
+    # is the link as the phone showed it, `from` the target it saw: the
+    # portal sends the action only while both are still true.
+    "shortlink-pause": {"link": "link", "url": 300},
+    "shortlink-resume": {"link": "link", "url": 300},
+    "shortlink-retarget": {"link": "link", "url": 300, "from": 2000, "to": "https"},
 }
 # Actions of the node: no instance, the digest names "" (§6: the server_admin's)
 NODE_ACTIONS = frozenset({"reboot-postpone"})
+# The phone's short-link actions -> the operation of the spool action `shortlinks`
+SHORTLINK_OPS = {"shortlink-pause": "pause", "shortlink-resume": "resume",
+                 "shortlink-retarget": "retarget"}
 NAME_MAX = 120
+URL_MAX = 2000
 _ZIP = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.zip")
+_LINK = re.compile(r"[A-Za-z0-9_-]{1,64}")
+# the node's own rule for a target (appctl SHORTLINKS_TARGET_RE)
+_HTTPS = re.compile(r"https://[A-Za-z0-9.-]+(:\d{1,5})?([/?#]\S*)?")
 
 TITLES = {"maintenance": ("Wartung an", "Wartung aus"),
           "login-required": ("Anmeldung erzwingen", "Anmeldung freigeben"),
@@ -83,6 +101,14 @@ def clean(action, params):
             out[k] = v.strip() if isinstance(v, str) and _ZIP.fullmatch(v.strip()) else ""
             if not out[k]:
                 return None, "Unbekanntes Paket."
+        elif kind == "link":
+            out[k] = v.strip() if isinstance(v, str) and _LINK.fullmatch(v.strip()) else ""
+            if not out[k]:
+                return None, "Welcher Kurzlink?"
+        elif kind == "https":
+            out[k] = v.strip() if isinstance(v, str) else ""
+            if len(out[k]) > URL_MAX or not _HTTPS.fullmatch(out[k]):
+                return None, "Das Ziel muss mit https:// beginnen und eine Adresse sein."
         elif isinstance(kind, tuple):
             v = "" if v is None else v
             if not isinstance(v, str) or v not in kind:
@@ -135,6 +161,13 @@ def title(action, payload):
     if action == "reboot-postpone":
         return (f"Geplanten Neustart verschieben: {p.get('at') or '?'} → "
                 f"{p.get('to') or '?'}")
+    if action == "shortlink-pause":
+        return f"Kurzlink pausieren: {p.get('url') or p.get('link') or '?'}"
+    if action == "shortlink-resume":
+        return f"Kurzlink fortsetzen: {p.get('url') or p.get('link') or '?'}"
+    if action == "shortlink-retarget":
+        return (f"Kurzlink umleiten: {p.get('url') or p.get('link') or '?'} — "
+                f"{p.get('from') or '?'} → {p.get('to') or '?'}")
     t = TITLES.get(action, action)
     if isinstance(t, tuple):
         return t[0] if (payload or {}).get("on") else t[1]
