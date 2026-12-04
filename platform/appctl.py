@@ -8633,12 +8633,14 @@ def cmd_migrate_stream_close(_args):
     # 0.1.103: the permanent access log drops query strings and
     # credential values (_log_filter). It is written into the external,
     # instance-address and edge sites; one written before keeps logging
-    # full URIs until regenerated.
+    # full URIs until regenerated. 0.1.426: all of the query but
+    # `utm_campaign` (RFC-0144 §17) -- a site from 0.1.103 to 0.1.425
+    # drops that too, and the page statistics never see an arrival.
     unfiltered = [f for f in ("external.caddy", "instance-addresses.caddy",
                               "edge.caddy")
                   if "/logs/external-access.log" in
                   (_read_file(os.path.join(CADDY_APPS_DIR, f)) or "")
-                  and "request>uri regexp" not in
+                  and LOG_URI_KEEP_RE not in
                   (_read_file(os.path.join(CADDY_APPS_DIR, f)) or "")]
     if not stale and not edge_stale and not unfiltered and not edge_shallow             and not trust_changed:
         return
@@ -8656,8 +8658,9 @@ def cmd_migrate_stream_close(_args):
               f"{', edge routes too' if edge_stale else ''}. A deployment no "
               "longer cuts every other app's open connections.")
     if unfiltered:
-        print("  The gateway access log no longer records query strings or "
-              f"credential values ({', '.join(unfiltered)} rewritten).")
+        print("  The gateway access log records no query string but a "
+              "campaign key (utm_campaign), and no credential values "
+              f"({', '.join(unfiltered)} rewritten).")
     if edge_shallow:
         print("  Edge routes now also forward a tenant's instances "
               "(<instance>.<tenant>.<node>), not only names one level down.")
@@ -24700,6 +24703,17 @@ def write_app_caddy(name, inst):
 # reason the URI does: an app may redirect to a URL carrying a token.
 REDACTED = "REDACTED"
 
+# The query string is dropped from every gateway access log (0.1.103) --
+# all of it but one `utm_campaign=<campaign key>` (RFC-0144 §17, 0.1.426):
+# the page statistics count a campaign's arrivals from this log, and a key
+# the short-link service made is no secret and names no one. Anything else
+# in the query (tokens, e-mail addresses, search words) goes as before.
+# No `{n,m}` in the pattern: braces in a Caddyfile token belong to
+# placeholders; site_stats.campaign_of enforces the length.
+LOG_URI_KEEP_RE = (r"^([^?]*)(?:(\?)(?:[^#]*&)?(utm_campaign=[a-z0-9][a-z0-9-]*)"
+                   r"(?:[&#].*)?|\?.*)?$")
+LOG_URI_KEEP_TO = "$1$2$3"
+
 
 def _log_filter(indent):
     """The `format filter` block every gateway access log carries."""
@@ -24708,7 +24722,7 @@ def _log_filter(indent):
         f"{i}format filter {{",
         f"{i}\twrap json",
         f"{i}\tfields {{",
-        f'{i}\t\trequest>uri regexp "\\?.*$" ""',
+        f'{i}\t\trequest>uri regexp "{LOG_URI_KEEP_RE}" "{LOG_URI_KEEP_TO}"',
         f"{i}\t\trequest>headers>Authorization replace {REDACTED}",
         f"{i}\t\trequest>headers>Cookie replace {REDACTED}",
         # All five, from the one list (RFC-0040): two of the new ones
@@ -27351,8 +27365,11 @@ def _scrub_record(e):
     req = e.get("request") or {}
     uri = req.get("uri")
     if isinstance(uri, str) and "?" in uri:
-        req["uri"] = uri.split("?", 1)[0]
-        changed = True
+        # the live filter's rule, campaign key included (RFC-0144 §17)
+        new_uri = re.sub(LOG_URI_KEEP_RE, r"\1\2\3", uri)
+        if new_uri != uri:
+            req["uri"] = new_uri
+            changed = True
     rules = [("request", "Authorization", "replace"),
              ("request", "Cookie", "replace"),
              ("request", "Proxy-Authorization", "delete")]

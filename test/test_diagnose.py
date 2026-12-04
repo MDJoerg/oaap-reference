@@ -298,8 +298,8 @@ ok("die Aufzeichnung ist begrenzt", "roll_size 2mib" in site
    "eine Stunde Dauerfeuer darf kein Plattenproblem werden")
 
 print("      -- und jetzt die vier MUSS-NICHT-Regeln, am erzeugten Text:")
-ok("der Query-Teil wird weggeschnitten",
-   'request>uri regexp "\\?.*$" ""' in site,
+ok("der Query-Teil wird weggeschnitten (bis auf einen Kampagnen-Kurznamen, RFC-0144 §17)",
+   f'request>uri regexp "{a.LOG_URI_KEEP_RE}" "$1$2$3"' in site,
    "im Zugriffsprotokoll des Gateways stehen ganze URIs, und Token sind "
    "schon in Query-Strings gelandet")
 ok("der WERT von Authorization wird ersetzt, nicht geloescht",

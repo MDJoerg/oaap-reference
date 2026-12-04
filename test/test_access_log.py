@@ -52,7 +52,7 @@ def read(name):
 
 
 FILTER = "\n".join(m._log_filter("\t\t"))
-MUST = ['request>uri regexp "\\?.*$" ""',
+MUST = [f'request>uri regexp "{m.LOG_URI_KEEP_RE}" "$1$2$3"',
         "request>headers>Authorization replace REDACTED",
         "request>headers>Cookie replace REDACTED",
         "request>headers>Proxy-Authorization delete",
@@ -67,6 +67,39 @@ ok("das Protokoll bleibt JSON (das Portal liest ts/host/remote_ip/status)",
 ok("kein Feld, das das Portal liest, wird geloescht oder ersetzt",
    not any(f in FILTER for f in ("request>host", "request>remote_ip",
                                   " status ", "ts ")))
+
+print("\n=== was von der Adresse bleibt (RFC-0144 §17) ===")
+# Go's regexp (Caddy) and Python's re agree on this pattern: leftmost-first,
+# an unmatched group expands to "". Caddy writes $1, Python \1.
+import re
+KEEP = re.compile(m.LOG_URI_KEEP_RE)
+
+
+def kept(uri):
+    return KEEP.sub(r"\1\2\3", uri)
+
+
+for uri, want in (("/", "/"), ("/a/b", "/a/b"),
+                  ("/a?token=geheim", "/a"),
+                  ("/a?utm_campaign=sommer-fest&utm_source=print", "/a?utm_campaign=sommer-fest"),
+                  ("/a?token=geheim&utm_campaign=sommer", "/a?utm_campaign=sommer"),
+                  ("/a?utm_campaign=sommer&mail=x%40y.de", "/a?utm_campaign=sommer"),
+                  ("/a?utm_campaign=Sommer&t=1", "/a"),
+                  ("/a?utm_campaign=-x", "/a"),
+                  ("/a?xutm_campaign=sommer", "/a"),
+                  ("/a?utm_campaign=a%20b", "/a"),
+                  ("/?utm_campaign=k1", "/?utm_campaign=k1")):
+    ok(f"{uri} -> {want}", kept(uri) == want, kept(uri))
+rec = {"request": {"uri": "/a?token=geheim&utm_campaign=sommer", "headers": {}}}
+ok("die nachtraegliche Bereinigung folgt derselben Regel",
+   m._scrub_record(rec) and rec["request"]["uri"] == "/a?utm_campaign=sommer", rec)
+rec = {"request": {"uri": "/a?utm_campaign=sommer", "headers": {}}}
+ok("... und laesst eine schon passende Zeile in Ruhe",
+   not m._scrub_record(rec) and rec["request"]["uri"] == "/a?utm_campaign=sommer", rec)
+ok("keine geschweiften Klammern im Muster (Caddyfile-Platzhalter)",
+   "{" not in m.LOG_URI_KEEP_RE and "}" not in m.LOG_URI_KEEP_RE)
+ok("kein Anfuehrungszeichen im Muster (steht in einem \"...\"-Token)",
+   '"' not in m.LOG_URI_KEEP_RE)
 
 print("\n=== eine Quelle fuer beide Protokolle ===")
 ok("das Diagnose-Protokoll traegt wortgleich denselben Filter",
@@ -120,6 +153,23 @@ for name in ("external.caddy", "instance-addresses.caddy", "edge.caddy"):
 ok("genau ein Neuladen", len(reloads) == 1, reloads)
 m.cmd_migrate_stream_close(None)
 ok("zweiter Lauf tut nichts", len(reloads) == 1, reloads)
+
+# a node from 0.1.103 to 0.1.425: filtered, but the campaign key goes too
+OLD_URI = 'request>uri regexp "\\?.*$" ""'
+NEW_URI = f'request>uri regexp "{m.LOG_URI_KEEP_RE}" "$1$2$3"'
+for name in ("external.caddy", "instance-addresses.caddy", "edge.caddy"):
+    body = read(name)
+    with open(os.path.join(m.CADDY_APPS_DIR, name), "w", encoding="utf-8") as f:
+        f.write(body.replace(NEW_URI, OLD_URI))
+    ok(f"Ausgangslage 0.1.425: {name} wirft utm_campaign weg",
+       OLD_URI in read(name) and NEW_URI not in read(name))
+m.cmd_migrate_stream_close(None)
+for name in ("external.caddy", "instance-addresses.caddy", "edge.caddy"):
+    ok(f"{name} behaelt danach utm_campaign",
+       NEW_URI in read(name) and OLD_URI not in read(name))
+ok("wieder genau ein Neuladen", len(reloads) == 2, reloads)
+m.cmd_migrate_stream_close(None)
+ok("und danach keins mehr", len(reloads) == 2, reloads)
 
 print("\n=== Edge von vor 0.1.240: nur eine Ebene ===")
 body = read("edge.caddy")
