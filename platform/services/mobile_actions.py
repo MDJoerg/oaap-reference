@@ -12,6 +12,9 @@ the production instance it was promoted into, and back to the previous
 retained package or the image a rebuild kept. The versions the phone
 showed are fields of the action: the portal sends it only while they are
 still true, so a confirmation never ships a version nobody saw.
+Third part: one action of the node, not of an instance -- the planned
+reboot one day later (`reboot-postpone`, the server_admin's), with the
+plan it saw and where it moves; its instance is "".
 Never on the phone (D6): removing an instance or data, users and roles,
 tenants, domains, keys and secrets, the server's package updates,
 backups and restores. They are not listed here, so they cannot be asked
@@ -40,7 +43,12 @@ ACTIONS = {
     "promote": {"from": "key", "version": VERSION_MAX, "now": VERSION_MAX},
     "rollback": {"artifact": "zip", "version": VERSION_MAX, "now": VERSION_MAX},
     "rebuild-back": {},
+    # third part: the node's planned reboot, from `at` (the plan's time as
+    # the phone saw it) to `to` (one day later, host_care.postpone_to)
+    "reboot-postpone": {"at": 40, "to": 16},
 }
+# Actions of the node: no instance, the digest names "" (§6: the server_admin's)
+NODE_ACTIONS = frozenset({"reboot-postpone"})
 NAME_MAX = 120
 _ZIP = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.zip")
 
@@ -91,6 +99,15 @@ def clean(action, params):
     return out, ""
 
 
+def instance_of(action, name):
+    """(instance, why): the instance an action names -- "" for an action
+    of the node, whatever was sent; otherwise a clean key or a refusal."""
+    if action in NODE_ACTIONS:
+        return "", ""
+    n = clean_name(name)
+    return n, ("" if n else "Welche Instanz?")
+
+
 def clean_name(name):
     """The instance key as the phone sent it, or '' (the node judges it)."""
     n = str(name or "").strip()
@@ -115,6 +132,9 @@ def title(action, payload):
                 f"{p.get('now') or '?'} (aus {p.get('from') or '?'})")
     if action == "rollback":
         return f"Zurück auf {p.get('version') or '?'} statt {p.get('now') or '?'}"
+    if action == "reboot-postpone":
+        return (f"Geplanten Neustart verschieben: {p.get('at') or '?'} → "
+                f"{p.get('to') or '?'}")
     t = TITLES.get(action, action)
     if isinstance(t, tuple):
         return t[0] if (payload or {}).get("on") else t[1]

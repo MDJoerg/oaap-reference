@@ -495,8 +495,8 @@ if portal is not None:
     ok("App: Wartung an fragt nach dem Satz für Besucher", "Satz für Besucher" in page)
     ok("App: während einer Bestätigung lädt die Minute nichts neu", "||!!pend" in page)
     ok("App: Test → Produktion, Zurück und voriges Abbild nur, wo es einen Weg gibt",
-       "if(pr)btn(" in page and "go('promote'" in page and "if(bk)btn(" in page
-       and "go('rollback'" in page and "if(s.image_back)btn(" in page)
+       "if(pr)b2('promote'" in page and "go('promote'" in page and "if(bk)b2('rollback'" in page
+       and "go('rollback'" in page and "if(s.image_back)b2('rebuild'" in page)
 
     print("=== Portal: Versionen vom Handy (zweiter Teil) ===")
     portal._deploy_now = lambda name: False

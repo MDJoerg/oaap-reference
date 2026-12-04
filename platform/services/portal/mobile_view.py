@@ -451,10 +451,29 @@ function entryCard(e, showInst, idp){
   if(e.since)meta.push('seit '+dayTime(e.since));
   if(e.when)meta.push(dayTime(e.when)+(e.who?' · '+e.who:''));
   if(meta.length)t.appendChild(el('div','mute',meta.join(' · ')));
+  if(e.matter)seenLine(t,e,idp||cur());
   c.appendChild(t);
   if(e.instance&&pic.instances[e.instance]){const k=e.instance,mine=pic;
     c.onclick=()=>{if(idp){fromAll=true;active=idp.id;pic=mine;}openDetail(k);};}
   return c;}
+// RFC-0142 D7, stage 3: „Lage gesehen“ -- who has seen an open matter,
+// and a button for whoever has not. It mails nothing and closes nothing,
+// so no fingerprint; the node judges who may.
+let seenMsg = {};
+function seenLine(t,e,p){
+  const sn=e.seen||[];const id=(e.tenant||'')+'/'+e.matter;
+  if(sn.length)t.appendChild(el('div','mute','Gesehen: '+sn.map(x=>x.person+' '+dayTime(x.at)).join(', ')));
+  const m=seenMsg[id];if(m)t.appendChild(el('div',m.err?'err':'mute',m.t));
+  if(!p||p.base||sn.some(x=>x.person===p.user)||(m&&!m.err))return;
+  const b=el('button','btn sec','Gesehen');b.style.marginTop='6px';
+  b.onclick=async ev=>{ev.stopPropagation();b.disabled=true;
+    try{const r=await api(p,'/m/api/gesehen',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({tenant:e.tenant,matter:e.matter})});
+      const j=await r.json().catch(()=>({ok:false,error:'Fehler '+r.status}));
+      seenMsg[id]=j.ok?{t:j.message||'Gesehen.'}:{err:true,t:j.error||('Fehler '+r.status)};}
+    catch(x){seenMsg[id]={err:true,t:x.message||String(x)};}
+    render();load();};
+  t.appendChild(b);}
 function section(main, title, rows, empty){
   main.appendChild(el('h2','',title));
   if(!rows.length){if(empty)main.appendChild(el('div','card mute',empty));return;}
@@ -468,6 +487,7 @@ function renderLage(main){
   if(u.length)section(main,'Auffällig',u);
   if(d.length)section(main,'Anders als üblich',d);
   if(c.length)section(main,'Kommt',c);
+  if((pic.node_switches||{}).reboot)actCard(main,'');
   if(!u.length)main.insertBefore(el('div','card mute','Nichts Auffälliges.'),main.firstChild);
   storeCard(main);}
 function num(n){return (n===null||n===undefined)?'–':Number(n).toLocaleString('de-DE');}
@@ -621,25 +641,35 @@ function actCard(main,k){
       inp.placeholder='Wir sind gleich wieder da.';l.appendChild(inp);c.insertBefore(l,row);
       btn('Weiter',()=>{const x=pend;ask(x.p,k,x.action,Object.assign({},x.params,{message:inp.value.trim()}));});}
     else if(!pend.q){const d=el('div','mute','Frage den Knoten …');c.insertBefore(d,row);}
-    else{const d=el('div','',pend.q.title+' — '+k);d.style.marginTop='6px';c.insertBefore(d,row);
+    else{const d=el('div','',pend.q.title+(k?' — '+k:''));d.style.marginTop='6px';c.insertBefore(d,row);
       btn('Mit Fingerabdruck bestätigen',confirmAct);}
     btn('Abbrechen',()=>{pend=null;render();},true);return;}
-  const s=(pic.switches||{})[k]||{};const go=(a,prm)=>()=>ask(p,k,a,prm);
-  if(s.asleep){btn('Aufwecken',go('wake',{}));return;}
-  btn(s.maintenance?'Wartung aus':'Wartung an',go('maintenance',{on:!s.maintenance}));
-  btn('Neu starten',go('restart',{}),true);
-  btn(s.login?'Anmeldung freigeben':'Anmeldung erzwingen',go('login-required',{on:!s.login}),true);
-  if(s.ai!=='all')btn('Alle KI-Abrufer sperren',go('ai-fetchers',{level:'all'}),true);
-  if(s.ai)btn('KI-Abrufer zulassen',go('ai-fetchers',{level:''}),true);
-  btn('Seiten-Check jetzt prüfen',go('site-check',{op:'run'}),true);
+  const go=(a,prm)=>()=>ask(p,k,a,prm);
+  if(k===''){// stage 3, third part: the node's own -- the planned reboot
+    const rb=(pic.node_switches||{}).reboot;
+    if(rb)btn('Neustart um einen Tag verschieben ('+rb.at+' → '+rb.to+')',go('reboot-postpone',{at:rb.at,to:rb.to}));
+    return;}
+  const s=(pic.switches||{})[k]||{};
+  // stage 3, third part: a bound person sees what the binding allows
+  // (`may`, bindings.ACTIONS); an administrator gets no list -- everything
+  const can=a=>!s.may||s.may.indexOf(a)>=0;let any=false;
+  const b2=(a,t,fn,sec)=>{if(can(a)){any=true;btn(t,fn,sec);}};
+  if(s.asleep){b2('wake','Aufwecken',go('wake',{}));if(!any)say('Aufwecken darf hier, wer die Instanz betreut.');return;}
+  b2('maintenance',s.maintenance?'Wartung aus':'Wartung an',go('maintenance',{on:!s.maintenance}));
+  b2('restart','Neu starten',go('restart',{}),true);
+  b2('login-required',s.login?'Anmeldung freigeben':'Anmeldung erzwingen',go('login-required',{on:!s.login}),true);
+  if(s.ai!=='all')b2('ai-fetchers','Alle KI-Abrufer sperren',go('ai-fetchers',{level:'all'}),true);
+  if(s.ai)b2('ai-fetchers','KI-Abrufer zulassen',go('ai-fetchers',{level:''}),true);
+  b2('site-check:run','Seiten-Check jetzt prüfen',go('site-check',{op:'run'}),true);
   // stage 3, second part: versions, each with from -> to on the button and
   // again in the question; only where a way exists (F1)
   const pr=s.promote,bk=s.back;
-  if(pr)btn('Test → Produktion ('+pr.now+' → '+pr.version+')',
+  if(pr)b2('promote','Test → Produktion ('+pr.now+' → '+pr.version+')',
     go('promote',{from:pr.from,version:pr.version,now:pr.now}));
-  if(bk)btn('Zurück auf '+bk.version+' (läuft: '+bk.now+')',
+  if(bk)b2('rollback','Zurück auf '+bk.version+' (läuft: '+bk.now+')',
     go('rollback',{artifact:bk.artifact,version:bk.version,now:bk.now}),true);
-  if(s.image_back)btn('Zurück auf das vorige Abbild',go('rebuild-back',{}),true);}
+  if(s.image_back)b2('rebuild','Zurück auf das vorige Abbild',go('rebuild-back',{}),true);
+  if(!any)say('Als Beobachter liest du die Lage dieser Instanz; schalten dürfen Betreuer und Verantwortliche.');}
 function renderIds(main){
   // RFC-0142 §4a: the identities of this phone, „Alle“, and a new pairing
   main.appendChild(el('h2','','Konten auf diesem Handy'));
@@ -758,7 +788,7 @@ async function fetchLage(p){
   if(r.redirected||!ct.includes('json'))return {error:'Anmeldung abgelaufen',login:true};
   const j=await r.json().catch(()=>({ok:false}));
   if(!r.ok||!j.ok)return {error:j.error||(p&&p.err)||('Fehler '+r.status),login:r.status===401};
-  if(j.view)j.view.switches=j.switches||{};
+  if(j.view){j.view.switches=j.switches||{};j.view.node_switches=j.node_switches||{};}
   if(p){p.who=j.who;p.role=(j.who||{}).role||'';
     if(j.who&&j.who.tenant_label&&!p.tenant){p.tenant=j.who.tenant_label;}saveIds();}
   return {pic:j.view,who:j.who,sl:j.shortlinks||null,note:j.note};}
@@ -826,7 +856,7 @@ def page(name, short, node="", key=""):
 
 
 def api_answer(view, scope, user, role, note="", shortlinks=None, node="", colour="",
-               tenant_label="", switches=None):
+               tenant_label="", switches=None, node_switches=None):
     """The JSON /m/api/lage returns; `shortlinks` says whether the screen
     *Kurzlink* can make one here ({ok, why, channels, service}). `node`,
     `colour` and `tenant_label` name the place for the app's top bar --
@@ -836,7 +866,9 @@ def api_answer(view, scope, user, role, note="", shortlinks=None, node="", colou
                     "colour": colour, "tenant_label": tenant_label},
             "shortlinks": shortlinks or {"ok": False, "why": "", "channels": []},
             # stage 3: the switches' state now, per instance of the view
-            "switches": switches or {}}
+            "switches": switches or {},
+            # stage 3, third part: the node's own (the planned reboot)
+            "node_switches": {k: v for k, v in (node_switches or {}).items() if v}}
 
 
 def dumps(obj):

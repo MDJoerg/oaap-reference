@@ -78,6 +78,7 @@ DUE_GRACE = 900             # 2.7.1: the minute job reboots within this after T
 PROTECT_DEFAULT_DAYS = 7    # 2.7.2
 PROTECT_MAX_DAYS = 30
 DEFER_AFTER_DAYS = 7        # 2.7.3: a care plan held longer is `deferred`
+POSTPONE_DAYS = 1           # RFC-0142 §6: the phone moves a plan by one day
 
 
 def sh(cmd, timeout=30, env=None):
@@ -1032,6 +1033,46 @@ def manual_plan(at_text, reason, who, critical=False, now=None, tz=None):
         "wish": iso(at), "at": iso(at), "at_local": local_text(at, tz),
         "held_by": [], "overridden": [], "state": "planned",
         "shortened": (at - now).total_seconds() < LEAD,
+    }
+
+
+def postpone_to(at_local, days=POSTPONE_DAYS):
+    """RFC-0142 §6: where a plan moves -- the same hour on the node's
+    clock `days` later, 'YYYY-MM-DD HH:MM' (no zone word: it may change
+    across the switch night). From the plan's `at_local`; '' if that is
+    no such text. The portal shows it, the node computes it again."""
+    try:
+        at = datetime.strptime(str(at_local or "")[:16], "%Y-%m-%d %H:%M")
+    except ValueError:
+        return ""
+    return (at + timedelta(days=days)).strftime("%Y-%m-%d %H:%M")
+
+
+def postpone_plan(stored, who, now=None, tz=None, days=POSTPONE_DAYS):
+    """RFC-0142 §6 („Geplanten Neustart verschieben“, server_admin): the
+    stored plan, `days` later at the same hour, as a hand-made plan --
+    a measured plan would come back next minute at its own time, a
+    hand-made one is kept until the reboot (compute_plan). Urgency and
+    reason stay; a care plan stays held by protections. Raises
+    ValueError when there is nothing to move."""
+    now = now or datetime.now(timezone.utc)
+    tz = tz or timezone.utc
+    if not stored or not stored.get("at") or stored.get("state") == "rebooting":
+        raise ValueError("no planned reboot to postpone")
+    to = postpone_to(stored.get("at_local"), days)
+    if not to:
+        raise ValueError("the plan has no time on the node's clock")
+    at = datetime.strptime(to, "%Y-%m-%d %H:%M").replace(tzinfo=tz)
+    if at <= now:
+        raise ValueError("a day later is still in the past -- plan it anew")
+    return {
+        "source": "manual", "kernel": stored.get("kernel", ""),
+        "urgency": stored.get("urgency") or "care",
+        "reason": stored.get("reason") or "Neustart", "by": who or "root",
+        "announced": stored.get("announced") or iso(now),
+        "wish": iso(at), "at": iso(at), "at_local": local_text(at, tz),
+        "held_by": [], "overridden": [], "state": "planned", "shortened": False,
+        "postponed_from": stored.get("at_local", ""),
     }
 
 

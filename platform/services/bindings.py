@@ -200,3 +200,13 @@ def mine(insts, person, resolve):
         if b:
             out.append((k, b, via))
     return out
+
+
+def working(insts, person, users, resolve):
+    """The instances whose binding WORKS for the person -- bound, active
+    account, the instance's tenant (`judge` with `people:self`, the action
+    every role has). What a bound person sees on the phone (RFC-0142
+    stage 3) and whose matters they may mark as seen; the portal and the
+    node ask this one function."""
+    return [k for k, _b, _via in mine(insts, person, resolve)
+            if judge(person, k, "people:self", insts, users, resolve)[1].startswith("bound:")]

@@ -44,7 +44,7 @@ ok("einfacher Benutzer: nur Apps", labels(plain) == ["Apps"], plain)
 ok("einfacher Benutzer: keine Seitenleiste", not nv.show_side(plain))
 
 server_admin = {"is_user_admin": True, "can_health": True, "can_store": True,
-                "can_build": True, "has_cohorts": True}
+                "can_build": True, "has_cohorts": True, "can_devices": True}
 g = nv.nav_groups(server_admin, "health")
 ok("Serververwalter auf Einzelknoten: alles ausser Zwilling und Mandant",
    labels(g) == ["Apps", "Instanzen", "Gesundheit", "Aufbau", "Datenträger", "Platz",
@@ -70,6 +70,10 @@ ok("support: Apps + Gesundheit, eine Gruppe",
 user = nv.nav_groups({"can_twin": True}, "twin")
 ok("Benutzer mit Zwilling: zwei Gruppen, leere fehlen",
    [x["title"] for x in user] == ["Betrieb", "Katalog & Daten"], user)
+
+bound = nv.nav_groups({"has_bindings": True, "can_devices": True}, "devices")
+ok("gebundene Person (RFC-0142 Stufe 3): Meine Instanzen und Geräte, sonst nichts",
+   labels(bound) == ["Apps", "Meine Instanzen", "Geräte"], labels(bound))
 
 ok("unbekanntes Merkmal blendet aus statt ein",
    labels(nv.nav_groups({"irgendwas": True}, "apps")) == ["Apps"])

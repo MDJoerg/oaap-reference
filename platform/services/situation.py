@@ -51,6 +51,7 @@ CERT_DAYS = 14                 # a certificate ending within this is coming
 
 HAPPENED_DAYS = 7
 HAPPENED_MAX = 40
+SEEN_MAX = 20                  # D7: who saw a matter -- a few names, never a log
 
 # audit actions the picture names; report.EVENT_WORDS covers the node's,
 # these are the instance actions a person on the phone wants to see.
@@ -266,7 +267,7 @@ def build(inp):
     (notify.CATALOGUE), pages (NOTIFY_PAGES), checks {key: {red, yellow,
     at, cert_days, lights}}, stats {key: site.json}, cpu {key: {cpu, mem,
     cpu_hour, cpu_week}}, plan (reboot plan) + plan_text, log (audit lines),
-    words (action -> German)."""
+    words (action -> German), seen ({tid: {key: {opened, seen}}}, D7)."""
     now = int(inp.get("now") or time.time())
     tenants = inp.get("tenants") or {}
     cat = inp.get("catalogue") or {}
@@ -277,6 +278,7 @@ def build(inp):
     live = inp.get("live") or {}
     words = dict(inp.get("words") or {})
     words.update(ACTION_WORDS)
+    seen_store = inp.get("seen") or {}
 
     unusual, deviations, coming, node_only = [], [], [], []
     instances = {}
@@ -302,6 +304,11 @@ def build(inp):
             e = entry(LEVEL_OF_CATEGORY.get(c.get("category"), "yellow"), text, inst,
                       tid, link, typ)
             e["since"] = str(m.get("began") or m.get("opened") or "")
+            # D7 (stage 3): the matter's key, and who has seen it -- for
+            # this opening only; a matter that closed and opened again
+            # starts with nobody
+            e["matter"] = str(key)
+            e["seen"] = seen_of(seen_store, tid, key, m)
             (node_only if c.get("scope") == "node" else unusual).append(e)
             if inst:
                 matter_inst.add((inst, typ))
@@ -403,6 +410,110 @@ def pick(role, own_tid, place_tid, tenants):
     return None, ("Die Lage sehen Verwalter: erfordert die Rolle server_admin "
                   "oder tenant_admin.")
 
+
+
+# ------------------------------------------------------------------ D7
+
+def may_ack(roles, own_tid, matter_tid, instance, node_scope, bound=()):
+    """D7: may a person mark this matter as seen? Whoever receives it --
+    whoever the picture shows it to (`pick_for`, `only`): a server_admin
+    every matter; a tenant_admin those of their tenant, not the node's
+    own; a bound person those about an instance whose binding works
+    (`bound`, bindings.working). The node and the portal ask this one
+    function."""
+    roles = set(roles or ())
+    if "server_admin" in roles:
+        return True
+    if node_scope or not own_tid or own_tid != matter_tid:
+        return False
+    if "tenant_admin" in roles:
+        return True
+    return bool(instance) and instance in set(bound or ())
+
+
+def seen_of(store, tid, key, matter):
+    """[{person, at}] who saw this opening of the matter, newest first."""
+    rec = ((store or {}).get(tid) or {}).get(key) or {}
+    if not isinstance(rec, dict) or not isinstance(matter, dict):
+        return []
+    if str(rec.get("opened") or "") != str(matter.get("opened") or ""):
+        return []
+    out = [{"person": str(x.get("person") or "")[:60], "at": str(x.get("at") or "")}
+           for x in (rec.get("seen") or []) if isinstance(x, dict) and x.get("person")]
+    return sorted(out, key=lambda x: x["at"], reverse=True)[:SEEN_MAX]
+
+
+def seen_add(store, matters, tid, key, person, at):
+    """-> (new store, True) with `person` seen now; (store, False) when
+    the matter is not open. Acks of closed matters are dropped on the
+    way -- the file never grows beyond the open matters."""
+    m = ((matters or {}).get(tid) or {}).get(key)
+    new = {}
+    for t, ms in (store or {}).items():
+        for k, rec in (ms or {}).items() if isinstance(ms, dict) else ():
+            cur = ((matters or {}).get(t) or {}).get(k)
+            if (isinstance(cur, dict) and isinstance(rec, dict)
+                    and str(rec.get("opened") or "") == str(cur.get("opened") or "")):
+                new.setdefault(t, {})[k] = rec
+    if not isinstance(m, dict):
+        return new, False
+    rec = new.setdefault(tid, {}).get(key) or {"opened": str(m.get("opened") or ""), "seen": []}
+    seen = [x for x in rec.get("seen") or [] if isinstance(x, dict) and x.get("person") != person]
+    seen.insert(0, {"person": person, "at": at})
+    new[tid][key] = {"opened": rec["opened"], "seen": seen[:SEEN_MAX]}
+    return new, True
+
+
+BOUND_ROLE = "zuständig"       # what the app's top bar names a bound person
+
+
+def pick_for(role, own_tid, place_tid, tenants, bound=()):
+    """`pick`, and the bound persons (stage 3, RFC-0143): -> (scope, keys,
+    refusal). `keys` None = the whole scope; a list = only these
+    instances -- the reader then MUST pass the view through `only`.
+
+    A person who is neither server_admin nor tenant_admin but bound to
+    instances (`bound`: the keys whose binding works, judged by the
+    caller with bindings.judge) reads their tenant's view, cut down to
+    those instances; on a single-tenant node, where no tenant view
+    exists, the node's -- cut down the same way. On another tenant's
+    place nothing."""
+    scope, refusal = pick(role, own_tid, place_tid, tenants)
+    if not refusal:
+        return scope, None, None
+    keys = sorted({str(k) for k in (bound or ()) if k})
+    if role in ("server_admin", "tenant_admin") or not keys:
+        return None, None, refusal
+    if place_tid and place_tid != own_tid:
+        return None, None, "Dieser Ort gehört zu einem anderen Mandanten."
+    return (own_tid if own_tid and own_tid in (tenants or {}) else "node"), keys, None
+
+
+def only(view, keys):
+    """The view of a bound person: their instances and the entries about
+    them -- nothing about another instance, nothing of the node's own
+    (disks, updates), no list of tenants. What stops every app (a planned
+    reboot: no instance, no tenant) stays: it stops theirs too."""
+    if not view:
+        return view
+    keep = set(keys or ())
+
+    def about(e):
+        return (e.get("instance") or "") in keep
+
+    def coming(e):
+        return about(e) or (not e.get("instance") and not e.get("tenant"))
+
+    out = dict(view)
+    out["instances"] = {k: v for k, v in (view.get("instances") or {}).items() if k in keep}
+    for part in ("unusual", "deviations", "happened"):
+        out[part] = [e for e in (view.get(part) or []) if about(e)]
+    out["coming"] = [e for e in (view.get("coming") or []) if coming(e)]
+    out["tenants"] = {}
+    out["bound"] = True
+    if out.get("scope") == "node":   # the node's name is not theirs
+        out["label"] = "Meine Instanzen"
+    return out
 
 def safe_scope(scope):
     """A scope as a file name: 'node' or a tenant id (letters, digits, -)."""

@@ -480,7 +480,7 @@ if portal is not None:
     a = mv.api_answer(None, "t-bec", "vera", "tenant_admin", node="", colour="#123456", tenant_label="bec")
     ok("API: Ort und Farbe für die Kopfzeile", a["who"]["colour"] == "#123456" and a["who"]["tenant_label"] == "bec")
     import nav_view  # noqa: E402
-    g = nav_view.nav_groups({"is_user_admin": True}, "devices")
+    g = nav_view.nav_groups({"can_devices": True}, "devices")
     ok("Navigation: Geräte unter Menschen & Zugänge",
        any(link["href"] == "/geraete" and link["active"] for grp in g for link in grp["links"]))
 

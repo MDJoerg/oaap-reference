@@ -5762,6 +5762,7 @@ def page(body_template, title, active, status=200, **ctx):
         "can_events": bool(caller & {"server_admin", "tenant_admin"}),
         # RFC-0143 stage 2: "Meine Instanzen" for whoever is bound to one
         "has_bindings": _has_bindings(),
+        "can_devices": bool(caller & {"server_admin", "tenant_admin"}) or _has_bindings(),
     }
     groups = nav_view.nav_groups(flags, active)
     # Long pages without tabs: jump marks from what THIS caller sees (6.2.3).
@@ -20505,22 +20506,41 @@ def mobile_icon(size):
     return resp
 
 
+def _mobile_reader_view():
+    """(role, scope, keys, view, refusal): the picture this caller reads --
+    situation.pick_for, and for a bound person (keys not None) cut down
+    by situation.only. Every /m/api door that depends on what the person
+    sees asks here."""
+    role, mine = caller_scope()
+    place_tid = host_tenant_scope(request.host)[0]
+    scope, keys, refusal = situation.pick_for(role, mine, place_tid, load_tenants(),
+                                              _mobile_bound_keys(role))
+    if refusal:
+        return role, None, None, None, refusal
+    view = situation_view(scope)
+    if keys is not None:        # a bound person: their instances only (stage 3)
+        view = situation.only(view, keys)
+    return role, scope, keys, view, None
+
+
 @app.get("/m/api/lage")
 def mobile_lage():
     """The picture this caller may read, as JSON (§2: filtered by the reader)."""
-    role, mine = caller_scope()
-    place_tid = host_tenant_scope(request.host)[0]
-    scope, refusal = situation.pick(role, mine, place_tid, load_tenants())
+    role, scope, keys, view, refusal = _mobile_reader_view()
     if refusal:
         resp = make_response(mv.dumps({"ok": False, "error": refusal}), 403)
     else:
-        view = situation_view(scope)
         note = "" if view else "Die Lage wird alle fünf Minuten berechnet — gleich noch einmal."
+        links = (_mobile_shortlinks(scope) if keys is None else
+                 {"ok": False, "why": "Kurzlinks kommen für Zuständige mit den Kampagnen "
+                  "(Stufe 4) — bis dahin im Portal.", "channels": []})
         resp = make_response(mv.dumps(mv.api_answer(
-            view, scope, caller_name(), role, note, shortlinks=_mobile_shortlinks(scope),
-            node=_mobile_node(), colour=mv.colour_hex(_mobile_icon_key() or ""),
+            view, scope, caller_name(), role if keys is None else situation.BOUND_ROLE, note,
+            shortlinks=links, node=_mobile_node(),
+            colour=mv.colour_hex(_mobile_icon_key() or ""),
             tenant_label=(tenant_name(scope) if scope and scope != "node" else ""),
-            switches=_mobile_switches(view))))
+            switches=_mobile_switches(view, bound=keys is not None),
+            node_switches={"reboot": _mobile_reboot()} if keys is None else {})))
     resp.headers["Content-Type"] = "application/json; charset=utf-8"
     return _mobile_no_store(resp)
 
@@ -20533,6 +20553,19 @@ def mobile_lage():
 # the host judges again. A link is per tenant, so the node's view makes none.
 
 _MOBILE_LINK_RE = re.compile(r"^new short link (https?://\S+) -> ")
+
+
+def _mobile_bound_keys(role=None):
+    """The instances a person who administers nothing is bound to and
+    whose binding works (active account, the instance's tenant) -- the
+    same rule as every door (`bindings.judge`). Empty for administrators:
+    they read whole scopes."""
+    if role is None:
+        role = caller_scope()[0]
+    me = caller_name()
+    if role in ("server_admin", "tenant_admin") or not me:
+        return []
+    return bindings.working(load_instances(), me, identity_users(), resolve_tenant)
 
 
 def _mobile_shortlinks(scope):
@@ -20595,15 +20628,23 @@ MOBILE_CONFIRMED_HEADER = "X-OAAP-Device-Confirmed"
 MOBILE_ACT_WAIT = 30        # the phone waits this long, then hears „läuft noch“
 
 
-def _mobile_switches(view):
+def _mobile_switches(view, bound=False):
     """The switches' state now, from the registry -- the picture is up to
     five minutes old, and a button must show what it would change. With
     the ways a version can go (stage 3, second part): only where one
-    exists (F1), each with from -> to."""
+    exists (F1), each with from -> to. For a bound person (stage 3,
+    third part) `may` lists what the binding allows (bindings.ACTIONS) --
+    the app shows only those buttons; the node judges again."""
     insts = load_instances()
+    me = caller_name() if bound else ""
     out = {}
     for k in ((view or {}).get("instances") or {}):
         inst = insts.get(k) or {}
+        if bound:
+            b, _via = bindings.binding_of(insts, k, me, resolve_tenant)
+            may = sorted(bindings.ACTIONS.get(b.get("role"), ()))
+        else:
+            may = None
         out[k] = {"maintenance": bool(inst.get("maintenance")),
                   "login": bool(inst.get("login_required")),
                   "ai": str((inst.get("ai_fetchers") or {}).get("block") or ""),
@@ -20611,6 +20652,8 @@ def _mobile_switches(view):
                   "promote": _mobile_promote(k, inst, insts),
                   "back": _mobile_back(k, inst),
                   "image_back": _mobile_image_back(inst)}
+        if may is not None:
+            out[k]["may"] = may
     return out
 
 
@@ -20685,6 +20728,44 @@ def _mobile_spool(name, action, payload):
                                                                 caller_name()), ""
 
 
+def _mobile_reboot():
+    """{at, to} for the server_admin when a reboot is planned that can
+    still move (stage 3, third part), else None -- from the node's care
+    measurement; the node compares again before it moves anything."""
+    if "server_admin" not in caller_roles():
+        return None
+    plan = (care_facts() or {}).get("plan") or {}
+    if not plan.get("at") or plan.get("state") not in ("planned", "overdue"):
+        return None
+    to = host_care.postpone_to(plan.get("at_local"))
+    return {"at": str(plan.get("at_local") or ""), "to": to} if to else None
+
+
+def _mobile_node_action(action, payload):
+    """An action of the node (mobile_actions.NODE_ACTIONS), confirmed with
+    the fingerprint: so far the planned reboot one day later."""
+    if "server_admin" not in caller_roles():
+        return _mobile_json({"ok": False, "error": (
+            "Den Neustart des Knotens verschiebt der server_admin.")}, 403)
+    now = _mobile_reboot()
+    if not now or now["at"] != payload.get("at") or now["to"] != payload.get("to"):
+        return _mobile_json({"ok": False, "error": (
+            "Inzwischen hat sich der Plan geändert — die Lage neu laden.")}, 409)
+    title = mobile_actions.title(action, payload)
+    res = _queue_and_wait("", {"action": "care-reboot", "op": "postpone",
+                               "at": payload["at"], "to": payload["to"], "via": "mobile"},
+                          MOBILE_ACT_WAIT)
+    if res is None:
+        return _mobile_json({"ok": True, "pending": True,
+                             "message": f"{title}: läuft noch — die Lage zeigt es gleich."}, 202)
+    if not res.get("ok"):
+        text = str(res.get("message") or "abgelehnt")
+        if "moved meanwhile" in text:
+            text = "inzwischen hat sich der Plan geändert — die Lage neu laden."
+        return _mobile_json({"ok": False, "error": f"{title}: {text}"}, 409)
+    return _mobile_json({"ok": True, "message": f"{title}: erledigt."})
+
+
 @app.post("/m/api/aktion")
 def mobile_action():
     """{instance, action, params} with the passkey's answer -> {ok, message}
@@ -20694,15 +20775,18 @@ def mobile_action():
         return _mobile_json({"ok": False, "error": "Aktionen gehen nur aus der App dieses Knotens."},
                             403)
     body = request.get_json(silent=True) or {}
-    name = mobile_actions.clean_name(body.get("instance"))
     action = str(body.get("action") or "")
     payload, why = mobile_actions.clean(action, body.get("params"))
-    if why or not name:
-        return _mobile_json({"ok": False, "error": why or "Welche Instanz?"}, 400)
+    name, why_name = mobile_actions.instance_of(action, body.get("instance"))
+    why = why or why_name
+    if why:
+        return _mobile_json({"ok": False, "error": why}, 400)
     got = request.headers.get(MOBILE_CONFIRMED_HEADER, "").strip()
     if not got or not hmac.compare_digest(got, mobile_actions.digest(name, action, payload)):
         return _mobile_json({"ok": False, "error": (
             "Die Aktion ist nicht mit dem Fingerabdruck bestätigt.")}, 403)
+    if action in mobile_actions.NODE_ACTIONS:
+        return _mobile_node_action(action, payload)
     if not load_instances().get(name):
         denied = require_instance_admin(name)
         if denied:
@@ -20732,6 +20816,45 @@ def mobile_action():
                     "werden — das liest und bestätigt man im Portal, nicht am Handy.")
         return _mobile_json({"ok": False, "error": f"{title}: {text}"}, 409)
     return _mobile_json({"ok": True, "message": f"{title}: erledigt."})
+
+
+# --- „Lage gesehen“ (RFC-0142 D7, stage 3): an acknowledgement on an open
+# matter, shown to everyone who receives it; it mails nothing and closes
+# nothing, so it asks for no fingerprint. The portal offers it for what
+# the person's picture shows; the node judges again (situation.may_ack).
+
+MOBILE_SEEN_WAIT = 20
+
+
+@app.post("/m/api/gesehen")
+def mobile_seen():
+    """{tenant, matter} -> {ok, message} or {ok: false, error}."""
+    if not _same_origin():
+        return _mobile_json({"ok": False, "error": "Das geht nur aus der App dieses Knotens."}, 403)
+    body = request.get_json(silent=True) or {}
+    tid, key = str(body.get("tenant") or "")[:64], str(body.get("matter") or "")[:300]
+    if not tid or not key:
+        return _mobile_json({"ok": False, "error": "Welche Meldung?"}, 400)
+    _role, _scope, _keys, view, refusal = _mobile_reader_view()
+    if refusal:
+        return _mobile_json({"ok": False, "error": refusal}, 403)
+    if not any(e.get("matter") == key and e.get("tenant") == tid
+               for e in ((view or {}).get("unusual") or [])):
+        return _mobile_json({"ok": False, "error": (
+            "Diese Meldung ist nicht (mehr) in deiner Lage.")}, 404)
+    res = _queue_and_wait("", {"action": "matter-seen", "tenant": tid, "matter": key,
+                               "via": "mobile"}, MOBILE_SEEN_WAIT)
+    if res is None:
+        return _mobile_json({"ok": True, "pending": True,
+                             "message": "Gesehen — die Lage zeigt es gleich."}, 202)
+    if not res.get("ok"):
+        text = str(res.get("message") or "abgelehnt")
+        if "no longer open" in text:
+            text = "Die Meldung ist inzwischen erledigt."
+        elif "not one you receive" in text:
+            text = "Diese Meldung erhältst du nicht."
+        return _mobile_json({"ok": False, "error": text}, 409)
+    return _mobile_json({"ok": True, "message": "Als gesehen vermerkt — die anderen sehen es."})
 
 
 @app.post("/m/api/kurzlink")
@@ -20856,9 +20979,10 @@ def identity_devices():
 
 
 def _may_pair():
-    """Who gets the button: those the phone shows a picture to (situation.pick,
-    stage 2 -- bound persons follow with stage 3)."""
-    return bool(caller_roles() & {"server_admin", "tenant_admin"})
+    """Who gets the button: those the phone shows a picture to
+    (situation.pick_for) -- administrators, and since stage 3 the persons
+    bound to an instance."""
+    return bool(caller_roles() & {"server_admin", "tenant_admin"}) or bool(_mobile_bound_keys())
 
 
 def _devices_page(code="", status=200):
@@ -20889,7 +21013,8 @@ def devices_pair():
         return "Zugriff verweigert: fremde Herkunft.", 403
     if not _may_pair():
         return redirect("/geraete?err=" + quote(
-            "Die Handy-App zeigt bisher nur server_admin und tenant_admin eine Lage."), code=303)
+            "Die Handy-App zeigt eine Lage Verwaltern und den Zuständigen einer Instanz."),
+            code=303)
     try:
         r = INTERNAL.post(f"{IDENTITY}/internal/devices/code",
                           json={"actor": caller_name(), "host": request.host}, timeout=5)

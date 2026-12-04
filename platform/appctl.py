@@ -2909,6 +2909,10 @@ NOTIFY_FILE = os.path.join(APPS_DIR, "notifications.json")
 NOTIFY_LOG_FILE = os.path.join(APPS_DIR, "notify-log.jsonl")
 NOTIFY_DIR = os.path.join(DATA_DIR, "data", "notify")
 NOTIFY_STATE_FILE = os.path.join(NOTIFY_DIR, "state.json")
+# RFC-0142 D7: who has seen an open matter („Lage gesehen“). Its own file,
+# written by the spool worker only -- the minute job rewrites state.json
+# and must never lose (or race with) an acknowledgement.
+NOTIFY_SEEN_FILE = os.path.join(NOTIFY_DIR, "seen.json")
 NOTIFY_OUTBOX_DIR = os.path.join(NOTIFY_DIR, "outbox")
 
 # audit action + result -> message type. One table: the audit line and the
@@ -4061,6 +4065,56 @@ def notify_matters(facts=None, now=None):
 
 
 NOTIFY_VIEW_FILE = os.path.join(APPS_DIR, "notify-view.json")
+
+
+def matter_seen_job(req, actor):
+    """RFC-0142 D7: „Lage gesehen“ -- the actor marks an open matter as
+    seen. Visible to everyone who receives the matter, mails nothing,
+    closes nothing. Who may: whoever the picture shows it to
+    (situation.may_ack, judged here from identity's store and the
+    registry, never from the request). -> (ok, sentence)."""
+    tid = str(req.get("tenant") or "")
+    key = str(req.get("matter") or "")
+    if not tid or not key or len(key) > 300 or not situation.safe_scope(tid):
+        return False, "which matter? (tenant and matter key)"
+    m = ((_notify_state_rw().get("matters") or {}).get(tid) or {}).get(key)
+    if not isinstance(m, dict):
+        return False, "this matter is no longer open"
+    users = _read_identity_users() or []
+    u = next((x for x in users if x.get("username") == actor), None) or {}
+    insts = load_registry().get("instances") or {}
+    typ = m.get("type") or key.split("/")[0]
+    inst = str(m.get("instanz") or "")
+    if not situation.may_ack(u.get("roles") or [], resolve_tenant(u.get("tenant")) or "",
+                             resolve_tenant(tid) or tid, inst if inst in insts else "",
+                             (notify.CATALOGUE.get(typ) or {}).get("scope") == "node",
+                             bindings.working(insts, actor, users, resolve_tenant)):
+        audit_tenant("matter.seen", resolve_tenant(tid) or ensure_default_tenant(),
+                     subject=key, result="denied", who=actor or "-",
+                     detail="does not receive this matter")
+        return False, "this matter is not one you receive"
+    try:
+        with open(NOTIFY_SEEN_FILE, encoding="utf-8") as f:
+            store = json.load(f) or {}
+    except (OSError, ValueError):
+        store = {}
+    store, ok = situation.seen_add(store, _notify_state_rw().get("matters") or {},
+                                   tid, key, actor, _iso_now())
+    if not ok:
+        return False, "this matter is no longer open"
+    os.makedirs(NOTIFY_DIR, mode=0o700, exist_ok=True)
+    tmp = NOTIFY_SEEN_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(store, f, indent=1, ensure_ascii=False)
+    os.replace(tmp, NOTIFY_SEEN_FILE)
+    audit_tenant("matter.seen", resolve_tenant(tid) or ensure_default_tenant(),
+                 subject=key, who=actor)
+    try:                    # the others see it now, not in five minutes
+        situation_write(force=True)
+    except Exception:  # noqa: BLE001 -- the next run writes it anyway
+        pass
+    return True, "marked as seen"
 
 
 def notify_view_write():
@@ -10352,7 +10406,9 @@ def situation_inputs(now=None):
             "catalogue": notify.CATALOGUE, "pages": NOTIFY_PAGES,
             "checks": checks, "stats": stats, "cpu": cpu, "plan": plan,
             "plan_text": host_care.plan_text(plan, de=True) if plan else "",
-            "log": log, "words": report.EVENT_WORDS}
+            "log": log, "words": report.EVENT_WORDS,
+            # D7: who has seen which open matter (root's file, joined here)
+            "seen": _read_json_file(NOTIFY_SEEN_FILE) or {}}
 
 
 def situation_write(now=None, force=False):
@@ -15319,6 +15375,37 @@ def care_job(req, name, inst, act_tenant, role, actor):
         return False, str(e), tid
     _care_fresh(who=who, role=role)
     return True, msg, tid
+
+
+def care_reboot_job(req, actor, role):
+    """RFC-0142 §6: „Geplanten Neustart verschieben“ from the phone -- the
+    command line's `oaap node care reboot at …` for the plan that stands,
+    one day later (host_care.postpone_plan). The server_admin's, judged
+    from the actor's record. The request names the plan it saw (`at`)
+    and where it moves (`to`): if the plan moved meanwhile, nothing
+    happens. -> (ok, sentence)."""
+    if role != "server_admin":
+        return False, "postponing the node's reboot is the server admin's"
+    if str(req.get("op") or "") != "postpone":
+        return False, f"unknown care-reboot operation '{req.get('op')}'"
+    stored = host_care.load_plan(APPS_DIR)
+    if not stored or stored.get("state") == "rebooting":
+        return False, "no planned reboot to postpone"
+    if str(req.get("at") or "") != str(stored.get("at_local") or ""):
+        return False, "the plan has moved meanwhile -- look again"
+    who = actor or "portal"
+    try:
+        plan = host_care.postpone_plan(stored, who, tz=host_care.local_tz())
+    except ValueError as e:
+        return False, str(e)
+    if str(req.get("to") or "") != plan["at_local"][:16]:
+        return False, "the plan has moved meanwhile -- look again"
+    _care_announce([("reboot.moved", "manual",
+                     f"from {stored.get('at_local')} to {plan['at_local']}: postponed")],
+                   who=who, role="server_admin", plan=plan)
+    host_care.save_plan(plan, APPS_DIR)
+    _care_fresh(who=who, role="server_admin")
+    return True, f"reboot postponed to {plan['at_local']}"
 
 
 # ------------------------------------------- the rebuild (RFC-0071 stage 2)
@@ -43250,6 +43337,16 @@ def cmd_process_deploys(_args):
                              subject=str((req.get("args") or {}).get("cohort") or ""),
                              result="denied", who=actor or "api",
                              role=act_role or "-", detail=msg)
+        elif action == "care-reboot":
+            # RFC-0142 §6: the planned reboot one day later, from the phone
+            ok, msg = care_reboot_job(req, actor, act_role)
+            if not ok:
+                audit_tenant("reboot.refused", ensure_default_tenant(), subject="postpone",
+                             result="denied", who=actor or "portal",
+                             role=act_role or "-", detail=msg[:200])
+        elif action == "matter-seen":
+            # RFC-0142 D7: „Lage gesehen“ -- the judgment is matter_seen_job's
+            ok, msg = matter_seen_job(req, actor)
         elif action == "gate-admin":
             # RFC-0135 stage 2: the page „Tore“. Role and tenant from the
             # ACTOR's record; the request carries a key's hash, never the key.

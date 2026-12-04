@@ -6620,11 +6620,11 @@ def device_confirm():
             "Für Aktionen braucht dieses Konto einen Fingerabdruck — unter Konten "
             "„Fingerabdruck hinterlegen“.")}, 409)
     body = request.get_json(force=True, silent=True) or {}
-    name = mobile_actions.clean_name(body.get("instance"))
     action = str(body.get("action") or "")
     payload, why = mobile_actions.clean(action, body.get("params"))
-    if not name:
-        why = why or "Welche Instanz?"
+    # an action of the node (stage 3, third part) names no instance
+    name, why_name = mobile_actions.instance_of(action, body.get("instance"))
+    why = why or why_name
     if why:
         return _device_json({"ok": False, "error": why}, 400)
     with devices_rw() as store:
