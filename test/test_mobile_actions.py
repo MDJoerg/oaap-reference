@@ -88,8 +88,8 @@ ok("Seiten-Check nur „Jetzt prüfen“ (schalten gehört an einen Bildschirm)"
 ok("Neu starten, Aufwecken: keine Felder", ma.clean("restart", {"x": 1})[0] == {}
    and ma.clean("wake", None)[0] == {})
 NEVER = ("remove", "install", "instance-people", "rename", "config", "backup", "restore",
-         "domains", "secrets", "host-updates", "promote", "rollback", "site-watch", "shortlinks",
-         "standby", "redeploy")
+         "domains", "secrets", "host-updates", "site-watch", "shortlinks", "rebuild",
+         "standby", "redeploy", "reboot", "care", "catalog-put", "bulk")
 ok("D6 und alles, was erst später kommt: unbekannt, also nicht erfragbar",
    all(ma.clean(a, {})[0] is None for a in NEVER), [a for a in NEVER if ma.clean(a, {})[0] is not None])
 ok("Instanzname: nur Zeichen eines Schlüssels", ma.clean_name("verein-web") == "verein-web"
@@ -105,9 +105,35 @@ ok("Titel für Handy und Antwort", ma.title("maintenance", {"on": True}) == "War
    and ma.title("maintenance", {"on": False}) == "Wartung aus"
    and ma.title("ai-fetchers", {"level": "all"}) == "Alle KI-Abrufer sperren")
 import bindings  # noqa: E402
-ok("jede Handy-Aktion ist eine, die ein Betreuer darf (der Knoten urteilt wie immer)",
+FIRST = ("maintenance", "login-required", "restart", "wake", "ai-fetchers", "site-check")
+ok("die Schalter des ersten Teils darf ein Betreuer (der Knoten urteilt wie immer)",
    all(bindings.action(a, ma.clean(a, {"on": True, "op": "run", "level": ""})[0])
-       in bindings.ACTIONS["caretaker"] for a in ma.ACTIONS))
+       in bindings.ACTIONS["caretaker"] for a in FIRST))
+ok("Test → Produktion und Zurück: ein Verantwortlicher, kein Betreuer",
+   all(a in bindings.ACTIONS["owner"] and a not in bindings.ACTIONS["caretaker"]
+       for a in ("promote", "rollback")))
+ok("... das vorige Abbild (Neubau) in keiner Bindung: nur Verwalter",
+   all("rebuild" not in v for v in bindings.ACTIONS.values()))
+
+print("=== mobile_actions: Versionen mit von → nach ===")
+PR = {"from": "web-test", "version": "1.3", "now": "1.2"}
+p, why = ma.clean("promote", dict(PR, target="other", confirmed=True))
+ok("Test → Produktion: Quelle und beide Versionen, sonst nichts (kein Ziel, kein Häkchen)",
+   p == PR and not why, (p, why))
+ok("... ohne Quelle keine Frage", ma.clean("promote", {"version": "1"})[0] is None
+   and ma.clean("promote", {"from": "../x"})[0] is None)
+ok("Zurück: nur ein Paketname", ma.clean("rollback", {"artifact": "1.1-abc.zip"})[0]
+   == {"artifact": "1.1-abc.zip", "version": "", "now": ""}
+   and ma.clean("rollback", {"artifact": "../../etc/x.zip"})[0] is None
+   and ma.clean("rollback", {"artifact": "x.tar"})[0] is None)
+ok("vorige Abbild: keine Felder", ma.clean("rebuild-back", {"op": "start"})[0] == {})
+ok("der Titel zeigt von → nach (auch in der Frage des Passkeys)",
+   ma.title("promote", PR) == "Test → Produktion: 1.3 statt 1.2 (aus web-test)"
+   and ma.title("rollback", {"artifact": "a.zip", "version": "1.1", "now": "1.2"})
+   == "Zurück auf 1.1 statt 1.2" and ma.title("rebuild-back", {}) == "Zurück auf das vorige Abbild")
+ok("das Digest bindet die Versionen: eine andere Version ist eine andere Bestätigung",
+   ma.digest("web", "promote", PR) != ma.digest("web", "promote", dict(PR, version="1.4"))
+   and ma.digest("web", "promote", PR) != ma.digest("web", "promote", dict(PR, now="1.1")))
 
 print("=== devices.py: die Antwort des Passkeys ===")
 PK = ec.generate_private_key(ec.SECP256R1())
@@ -353,6 +379,25 @@ ok("via: mobile ohne Person: abgelehnt wie jeder Auftrag ohne Person",
 ok("... und nirgends ein via: mobile ohne Person", all(e.get("via") != "mobile" or e.get("who") == "joerg"
                                                       for e in log_lines()[n:]), log_lines()[n:])
 
+print("=== Knoten: zurück aufs vorige Abbild vom Handy ===")
+reg = appctl.load_registry()
+reg["instances"]["shop"].pop("maintenance", None)
+reg["instances"]["shop"].update({"rebuild": {"state": "done"}, "image": "oaap-inst/shop:1",
+                                 "container": "oaap-shop"})
+appctl.save_registry(reg)
+appctl.images.inspect_image = lambda ref: {"Id": "sha256:x"}
+appctl._docker_ok = lambda cmd, timeout=900: (True, "")
+appctl._rebuild_recreate_and_wait = lambda name: True
+appctl._care_images = lambda *a, **kw: None
+appctl._care_fresh = lambda *a, **kw: {}
+spool("r4", {"action": "rebuild", "op": "back", "by": "joerg", "via": "mobile"})
+appctl.cmd_process_deploys(None)
+res = json.load(open(os.path.join(appctl.SPOOL_DIR, "results", "r4.json"), encoding="utf-8"))
+rb = [e for e in log_lines() if e["action"] == "instance.rebuild"]
+ok("voriges Abbild vom Handy: ausgeführt, die Audit-Zeile sagt via: mobile",
+   res.get("ok") and rb and rb[-1].get("via") == "mobile" and rb[-1]["who"] == "joerg"
+   and "previous image" in rb[-1]["detail"], (res, rb))
+
 # ------------------------------------------------------------------ portal
 print("=== Portal: /m/api/aktion ===")
 sys.path.insert(0, os.path.join(SERVICES, "portal"))
@@ -433,7 +478,8 @@ if portal is not None:
     sw = portal._mobile_switches({"instances": {"shop": {}, "club-web": {}, "gone": {}}})
     ok("Schalter jetzt (aus dem Register, nicht aus der fünf Minuten alten Lage)",
        sw["shop"]["maintenance"] is True and sw["club-web"]["maintenance"] is False
-       and sw["gone"] == {"maintenance": False, "login": False, "ai": "", "asleep": False}, sw)
+       and sw["gone"] == {"maintenance": False, "login": False, "ai": "", "asleep": False,
+                          "promote": None, "back": None, "image_back": False}, sw)
     ok("die Antwort von /m/api/lage trägt sie", mv.api_answer({}, "node", "u", "r",
                                                              switches=sw)["switches"] == sw)
 
@@ -448,6 +494,106 @@ if portal is not None:
        and "if(!p.passkey)return say(" in page)
     ok("App: Wartung an fragt nach dem Satz für Besucher", "Satz für Besucher" in page)
     ok("App: während einer Bestätigung lädt die Minute nichts neu", "||!!pend" in page)
+    ok("App: Test → Produktion, Zurück und voriges Abbild nur, wo es einen Weg gibt",
+       "if(pr)btn(" in page and "go('promote'" in page and "if(bk)btn(" in page
+       and "go('rollback'" in page and "if(s.image_back)btn(" in page)
+
+    print("=== Portal: Versionen vom Handy (zweiter Teil) ===")
+    portal._deploy_now = lambda name: False
+    portal.load_tenants = lambda: {"t-default": {}, "t-club": {}}
+    ART = os.path.join(NODE_DATA, "artifacts.json")
+    with open(ART, "w", encoding="utf-8") as f:
+        json.dump({"instances": {"pkg": [{"file": "1.2-bbbbbbbbbbbb.zip"},
+                                         {"file": "1.1-aaaaaaaaaaaa.zip"},
+                                         {"file": "1.0-999999999999.zip"}]}}, f)
+    portal.ARTIFACT_INDEX = ART
+    INSTS.clear()
+    INSTS.update({
+        "web-test": {"tenant": "t-default", "channel": "test", "version": "1.3",
+                     "source": {"kind": "artifact"}},
+        "web": {"tenant": "t-default", "channel": "production", "version": "1.2", "name": "web",
+                "source": {"kind": "artifact", "promoted_from": "web-test"}},
+        "same": {"tenant": "t-default", "channel": "production", "version": "1.3",
+                 "source": {"kind": "artifact", "promoted_from": "web-test"}},
+        "club-web": {"tenant": "t-club", "channel": "production", "version": "1.0",
+                     "source": {"kind": "artifact", "promoted_from": "web-test"}},
+        "ghost": {"tenant": "t-gone", "channel": "production", "version": "1.0",
+                  "source": {"kind": "artifact", "promoted_from": "ghost-test"}},
+        "ghost-test": {"tenant": "t-gone2", "channel": "test", "version": "2.0",
+                       "source": {"kind": "artifact"}},
+        "pkg": {"tenant": "t-default", "channel": "production", "version": "1.2",
+                "source": {"kind": "artifact", "stored": "1.2-bbbbbbbbbbbb.zip"}},
+        "gitty": {"tenant": "t-default", "channel": "production", "version": "3.0",
+                  "source": {"kind": "git"}, "rebuild": {"state": "done"}},
+    })
+    sw = portal._mobile_switches({"instances": {k: {} for k in INSTS}})
+    ok("Test → Produktion angeboten: aus der Test-Instanz, aus der die Produktion stammt",
+       sw["web"]["promote"] == {"from": "web-test", "from_name": "web-test", "version": "1.3",
+                                "now": "1.2"}, sw["web"]["promote"])
+    ok("... nicht, wenn beide dieselbe Version laufen", sw["same"]["promote"] is None)
+    ok("... nicht über die Mandantengrenze", sw["club-web"]["promote"] is None)
+    ok("... nicht bei unbekannten Mandanten (None ist nicht „derselbe“)",
+       sw["ghost"]["promote"] is None)
+    ok("... nicht auf der Test-Instanz selbst (das Ziel ist die Produktion)",
+       sw["web-test"]["promote"] is None)
+    ok("Zurück: das neueste behaltene Paket, das nicht läuft, mit von → nach",
+       sw["pkg"]["back"] == {"artifact": "1.1-aaaaaaaaaaaa.zip", "version": "1.1", "now": "1.2"},
+       sw["pkg"]["back"])
+    ok("... kein Zurück ohne behaltenes Paket (F1: Git, Store)",
+       sw["gitty"]["back"] is None and sw["web"]["back"] is None)
+    ok("voriges Abbild nur gleich nach einem Neubau", sw["gitty"]["image_back"] is True
+       and sw["pkg"]["image_back"] is False)
+
+    def go(inst, action, params, h=None, confirm=None):
+        payload, _w = ma.clean(action, params)
+        return post({"instance": inst, "action": action, "params": params},
+                    confirm or ma.digest(inst, action, payload), h)
+    ANSWER["res"] = {"ok": True, "message": "promoted 1.3 from 'web-test'"}
+    del SENT[:]
+    r = go("web", "promote", PR)
+    ok("Test → Produktion bestätigt: der Auftrag des Portals, Ziel mit Namen, ohne Häkchen, via",
+       r.status_code == 200 and SENT == [("web", {"action": "promote", "from": "web-test",
+                                                  "confirmed": False, "via": "mobile"})]
+       and "1.3 statt 1.2" in r.get_json()["message"], (r.get_json(), SENT))
+    INSTS["web-test"]["version"] = "1.4"
+    r = go("web", "promote", PR)
+    ok("Test-Instanz inzwischen weiter: 409, nichts gesendet (niemand sah 1.4)",
+       r.status_code == 409 and len(SENT) == 1 and "geändert" in r.get_json()["error"])
+    INSTS["web-test"]["version"] = "1.3"
+    r = go("web", "promote", {**PR, "from": "same"})
+    ok("eine andere Quelle als die, aus der die Produktion stammt: 409", r.status_code == 409
+       and len(SENT) == 1)
+    r = go("club-web", "promote", {"from": "web-test", "version": "1.3", "now": "1.0"})
+    ok("über die Mandantengrenze: 409, nichts gesendet", r.status_code == 409 and len(SENT) == 1)
+    r = go("web", "promote", PR, VH)
+    ok("tenant_admin eines anderen Mandanten: abgewiesen, ohne Versionen zu verraten",
+       r.status_code in (403, 404) and len(SENT) == 1 and "1.3" not in r.get_data(as_text=True))
+    ANSWER["res"] = {"ok": False, "message": "this promotion would widen what the production "
+                     "instance may reach (egress) — read it and confirm it explicitly"}
+    r = go("web", "promote", PR)
+    ok("Erweiterung der Hülle: am Handy nie bestätigt, der Satz schickt ins Portal",
+       r.status_code == 409 and "im Portal" in r.get_json()["error"])
+    ANSWER["res"] = {"ok": True, "message": "rolled back"}
+    del SENT[:]
+    BK = {"artifact": "1.1-aaaaaaaaaaaa.zip", "version": "1.1", "now": "1.2"}
+    r = go("pkg", "rollback", BK)
+    ok("Zurück bestätigt: der Auftrag des Portals mit dem Paket, via",
+       r.status_code == 200 and SENT == [("pkg", {"action": "rollback",
+                                                  "artifact": "1.1-aaaaaaaaaaaa.zip",
+                                                  "via": "mobile"})], SENT)
+    r = go("pkg", "rollback", {"artifact": "1.0-999999999999.zip", "version": "1.0", "now": "1.2"})
+    ok("ein älteres Paket als das vorige: 409 (das wählt man am Bildschirm)",
+       r.status_code == 409 and len(SENT) == 1)
+    r = go("web", "rollback", BK)
+    ok("Zurück ohne behaltenes Paket: 409", r.status_code == 409 and len(SENT) == 1)
+    r = go("gitty", "rebuild-back", {})
+    ok("voriges Abbild bestätigt: der Auftrag der Karte „Abbild“, via",
+       r.status_code == 200 and SENT[-1] == ("gitty", {"action": "rebuild", "op": "back",
+                                                       "via": "mobile"}), SENT)
+    r = go("pkg", "rebuild-back", {})
+    ok("... ohne Neubau davor: 409", r.status_code == 409 and len(SENT) == 2)
+    r = go("pkg", "rollback", BK, confirm=ma.digest("pkg", "rollback", dict(BK, version="1.0")))
+    ok("Zurück mit dem Digest einer anderen Version: 403", r.status_code == 403 and len(SENT) == 2)
 
 for svc in ("identity", "portal"):
     df = open(os.path.join(SERVICES, svc, "Dockerfile"), encoding="utf-8").read()

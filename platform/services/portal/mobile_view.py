@@ -631,7 +631,15 @@ function actCard(main,k){
   btn(s.login?'Anmeldung freigeben':'Anmeldung erzwingen',go('login-required',{on:!s.login}),true);
   if(s.ai!=='all')btn('Alle KI-Abrufer sperren',go('ai-fetchers',{level:'all'}),true);
   if(s.ai)btn('KI-Abrufer zulassen',go('ai-fetchers',{level:''}),true);
-  btn('Seiten-Check jetzt prüfen',go('site-check',{op:'run'}),true);}
+  btn('Seiten-Check jetzt prüfen',go('site-check',{op:'run'}),true);
+  // stage 3, second part: versions, each with from -> to on the button and
+  // again in the question; only where a way exists (F1)
+  const pr=s.promote,bk=s.back;
+  if(pr)btn('Test → Produktion ('+pr.now+' → '+pr.version+')',
+    go('promote',{from:pr.from,version:pr.version,now:pr.now}));
+  if(bk)btn('Zurück auf '+bk.version+' (läuft: '+bk.now+')',
+    go('rollback',{artifact:bk.artifact,version:bk.version,now:bk.now}),true);
+  if(s.image_back)btn('Zurück auf das vorige Abbild',go('rebuild-back',{}),true);}
 function renderIds(main){
   // RFC-0142 §4a: the identities of this phone, „Alle“, and a new pairing
   main.appendChild(el('h2','','Konten auf diesem Handy'));

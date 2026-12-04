@@ -7,6 +7,11 @@ same function here, so the two hashes cannot drift (one rule, one place).
 
 Stage 3, first part: the switches that cannot wait and can be undone --
 each is a spool action the node already judges (`bindings.ACTIONS`).
+Second part: the two version actions, each with "from -> to" -- test into
+the production instance it was promoted into, and back to the previous
+retained package or the image a rebuild kept. The versions the phone
+showed are fields of the action: the portal sends it only while they are
+still true, so a confirmation never ships a version nobody saw.
 Never on the phone (D6): removing an instance or data, users and roles,
 tenants, domains, keys and secrets, the server's package updates,
 backups and restores. They are not listed here, so they cannot be asked
@@ -16,10 +21,13 @@ Pure: no Flask, no files.
 """
 import hashlib
 import json
+import re
 
 # action -> fields. A field is "bool" (required, true/false), a number
-# (optional text of at most that many characters), or a tuple of the
-# allowed words (required; "" may be one of them).
+# (optional text of at most that many characters), a tuple of the
+# allowed words (required; "" may be one of them), "key" (a required
+# instance key) or "zip" (a required retained package's file name).
+VERSION_MAX = 64
 ACTIONS = {
     "maintenance": {"on": "bool", "message": 500},
     "login-required": {"on": "bool", "reason": 300},
@@ -28,15 +36,21 @@ ACTIONS = {
     "ai-fetchers": {"level": ("", "training", "all"), "reason": 300},
     # "Jetzt prüfen" only -- switching the check is an owner's, at a screen
     "site-check": {"op": ("run",)},
+    # second part: versions. `version` is what will run, `now` what runs.
+    "promote": {"from": "key", "version": VERSION_MAX, "now": VERSION_MAX},
+    "rollback": {"artifact": "zip", "version": VERSION_MAX, "now": VERSION_MAX},
+    "rebuild-back": {},
 }
 NAME_MAX = 120
+_ZIP = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.zip")
 
 TITLES = {"maintenance": ("Wartung an", "Wartung aus"),
           "login-required": ("Anmeldung erzwingen", "Anmeldung freigeben"),
           "restart": "Neu starten", "wake": "Aufwecken",
           "ai-fetchers": {"": "KI-Abrufer zulassen", "training": "KI-Training sperren",
                           "all": "Alle KI-Abrufer sperren"},
-          "site-check": "Seiten-Check jetzt prüfen"}
+          "site-check": "Seiten-Check jetzt prüfen",
+          "rebuild-back": "Zurück auf das vorige Abbild"}
 
 
 def clean(action, params):
@@ -53,6 +67,14 @@ def clean(action, params):
             if not isinstance(v, bool):
                 return None, f"„{k}“ muss wahr oder falsch sein."
             out[k] = v
+        elif kind == "key":
+            out[k] = clean_name(v) if isinstance(v, str) else ""
+            if not out[k]:
+                return None, f"„{k}“ fehlt."
+        elif kind == "zip":
+            out[k] = v.strip() if isinstance(v, str) and _ZIP.fullmatch(v.strip()) else ""
+            if not out[k]:
+                return None, "Unbekanntes Paket."
         elif isinstance(kind, tuple):
             v = "" if v is None else v
             if not isinstance(v, str) or v not in kind:
@@ -84,7 +106,15 @@ def digest(instance, action, payload):
 
 
 def title(action, payload):
-    """The sentence the phone and the audit show, e.g. „Wartung an“."""
+    """The sentence the phone and the audit show, e.g. „Wartung an“ --
+    for a version action with from -> to, „Test → Produktion: 1.3 statt
+    1.2 (aus shop-test)“."""
+    p = payload or {}
+    if action == "promote":
+        return (f"Test → Produktion: {p.get('version') or '?'} statt "
+                f"{p.get('now') or '?'} (aus {p.get('from') or '?'})")
+    if action == "rollback":
+        return f"Zurück auf {p.get('version') or '?'} statt {p.get('now') or '?'}"
     t = TITLES.get(action, action)
     if isinstance(t, tuple):
         return t[0] if (payload or {}).get("on") else t[1]

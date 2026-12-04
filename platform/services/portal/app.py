@@ -20597,7 +20597,9 @@ MOBILE_ACT_WAIT = 30        # the phone waits this long, then hears „läuft no
 
 def _mobile_switches(view):
     """The switches' state now, from the registry -- the picture is up to
-    five minutes old, and a button must show what it would change."""
+    five minutes old, and a button must show what it would change. With
+    the ways a version can go (stage 3, second part): only where one
+    exists (F1), each with from -> to."""
     insts = load_instances()
     out = {}
     for k in ((view or {}).get("instances") or {}):
@@ -20605,8 +20607,82 @@ def _mobile_switches(view):
         out[k] = {"maintenance": bool(inst.get("maintenance")),
                   "login": bool(inst.get("login_required")),
                   "ai": str((inst.get("ai_fetchers") or {}).get("block") or ""),
-                  "asleep": (inst.get("state") or "") in ("standby", "waking")}
+                  "asleep": (inst.get("state") or "") in ("standby", "waking"),
+                  "promote": _mobile_promote(k, inst, insts),
+                  "back": _mobile_back(k, inst),
+                  "image_back": _mobile_image_back(inst)}
     return out
+
+
+def _mobile_promote(key, inst, insts):
+    """{from, version, now} when the test instance this production instance
+    was promoted from runs other tested bytes, else None. The phone never
+    makes a production instance or chooses another target (B19): that is
+    the portal's form, at a screen."""
+    if inst.get("channel") != "production" or inst.get("rehearsal"):
+        return None
+    tkey = str((inst.get("source") or {}).get("promoted_from") or "")
+    tinst = insts.get(tkey) or {}
+    mine = resolve_tenant(inst.get("tenant"))
+    # an unknown tenant is None on both sides -- never "the same tenant"
+    if (not tinst or tinst.get("rehearsal") or mine is None
+            or resolve_tenant(tinst.get("tenant")) != mine
+            or _promotable_commit(tinst) is None
+            or str(tinst.get("version") or "") == str(inst.get("version") or "")):
+        return None
+    return {"from": tkey, "from_name": local_name(tkey, tinst),
+            "version": str(tinst.get("version") or ""), "now": str(inst.get("version") or "")}
+
+
+def _mobile_back(key, inst):
+    """{artifact, version, now}: the newest retained package that does not
+    run -- the command line's `oaap app artifact rollback` without a name
+    -- or None. Only an instance that came as a package keeps any (F1)."""
+    later = [a["file"] for a in _artifacts(key, inst) if not a["running"]]
+    if not later:
+        return None
+    fn = later[0]
+    stem = fn[:-4]
+    version = stem.rsplit("-", 1)[0] if "-" in stem else stem
+    return {"artifact": fn, "version": version, "now": str(inst.get("version") or "")}
+
+
+def _mobile_image_back(inst):
+    """True right after a rebuild that kept the image it replaced
+    (RFC-0071): back to it is the way out when the rebuild broke it."""
+    return str((inst.get("rebuild") or {}).get("state") or "") == "done"
+
+
+def _mobile_spool(name, action, payload):
+    """(queue name, spool request, permission, '') for an action of the
+    phone, or (None, None, None, why) when what the phone showed is no
+    longer true -- a version moved, the way back is gone. The node judges
+    everything again."""
+    insts = load_instances()
+    inst = insts.get(name) or {}
+    if action == "promote":
+        offer = _mobile_promote(name, inst, insts)
+        if (not offer or offer["from"] != payload["from"]
+                or offer["version"] != payload["version"] or offer["now"] != payload["now"]):
+            return None, None, None, ("Inzwischen hat sich etwas geändert — die Lage neu laden "
+                                      "und noch einmal fragen.")
+        # the target named the way its tenant reads it (RFC-0025 8.1), as
+        # the portal's form does; never the envelope's tick (only at a screen)
+        return (local_name(name, inst), {"action": "promote", "from": payload["from"],
+                                         "confirmed": False}, "promote", "")
+    if action == "rollback":
+        back = _mobile_back(name, inst)
+        if (not back or back["artifact"] != payload["artifact"]
+                or back["version"] != payload["version"] or back["now"] != payload["now"]):
+            return None, None, None, ("Inzwischen hat sich etwas geändert — die Lage neu laden "
+                                      "und noch einmal fragen.")
+        return name, {"action": "rollback", "artifact": payload["artifact"]}, "rollback", ""
+    if action == "rebuild-back":
+        if not _mobile_image_back(inst):
+            return None, None, None, "Es gibt kein voriges Abbild mehr, auf das es zurückginge."
+        return name, {"action": "rebuild", "op": "back"}, "rebuild", ""
+    return name, {"action": action, **payload}, bindings.action(action, payload,
+                                                                caller_name()), ""
 
 
 @app.post("/m/api/aktion")
@@ -20627,23 +20703,34 @@ def mobile_action():
     if not got or not hmac.compare_digest(got, mobile_actions.digest(name, action, payload)):
         return _mobile_json({"ok": False, "error": (
             "Die Aktion ist nicht mit dem Fingerabdruck bestätigt.")}, 403)
-    denied = require_instance_may(name, bindings.action(action, payload, caller_name()))
+    if not load_instances().get(name):
+        denied = require_instance_admin(name)
+        if denied:
+            text, status = denied if isinstance(denied, tuple) else ("Zugriff verweigert.", 403)
+            return _mobile_json({"ok": False, "error": str(text)}, status)
+        return _mobile_json({"ok": False, "error": "Instanz nicht gefunden."}, 404)
+    target, req, act, why = _mobile_spool(name, action, payload)
+    denied = require_instance_may(name, act or bindings.action(action, payload, caller_name()))
     if denied:
         text, status = denied if isinstance(denied, tuple) else ("Zugriff verweigert.", 403)
         return _mobile_json({"ok": False, "error": str(text)}, status)
-    if not load_instances().get(name):
-        return _mobile_json({"ok": False, "error": "Instanz nicht gefunden."}, 404)
+    if why:
+        return _mobile_json({"ok": False, "error": why}, 409)
     if _deploy_now(name):
         return _mobile_json({"ok": False, "error": (
             "Für diese Instanz läuft gerade ein Deployment — warte, bis es fertig ist.")}, 409)
     title = mobile_actions.title(action, payload)
-    res = _queue_and_wait(name, {"action": action, **payload, "via": "mobile"}, MOBILE_ACT_WAIT)
+    res = _queue_and_wait(target, {**req, "via": "mobile"}, MOBILE_ACT_WAIT)
     if res is None:
         return _mobile_json({"ok": True, "pending": True,
                              "message": f"{title}: läuft noch — die Lage zeigt es gleich."}, 202)
     if not res.get("ok"):
-        return _mobile_json({"ok": False, "error": f"{title}: "
-                             + str(res.get("message") or "abgelehnt")}, 409)
+        text = str(res.get("message") or "abgelehnt")
+        if action == "promote" and "confirm it explicitly" in text:
+            # a widening of what production may reach is read at a screen
+            text = ("die neue Version darf mehr erreichen oder von mehr Leuten erreicht "
+                    "werden — das liest und bestätigt man im Portal, nicht am Handy.")
+        return _mobile_json({"ok": False, "error": f"{title}: {text}"}, 409)
     return _mobile_json({"ok": True, "message": f"{title}: erledigt."})
 
 
@@ -20716,7 +20803,7 @@ DEVICES_BODY = """
 <li>„Zum Startbildschirm hinzufügen“ bzw. „Installieren“.</li>
 <li>Die App vom Startbildschirm öffnen, „Koppeln“ tippen und den Code eingeben
     (war der QR-Code der Weg, steht er schon drin).</li>
-<li>In der App „Fingerabdruck hinterlegen“ — den brauchen die Aktionen: Wartung, Neustart, Anmeldung erzwingen, Aufwecken, KI-Abrufer, Seiten-Check. Jede fragt ihn vor dem Senden noch einmal; das Protokoll vermerkt <code>via: mobile</code>.</li>
+<li>In der App „Fingerabdruck hinterlegen“ — den brauchen die Aktionen: Wartung, Neustart, Anmeldung erzwingen, Aufwecken, KI-Abrufer, Seiten-Check, Test → Produktion und Zurück auf die vorige Version. Jede fragt ihn vor dem Senden noch einmal; das Protokoll vermerkt <code>via: mobile</code>.</li>
 <li>Wer Meldungen aufs Handy will: in der App „Push einschalten“ und die Meldungsarten wählen.
     Die E-Mail bleibt; aufs Handy kommt nur die Betreffzeile.</li>
 </ol>
