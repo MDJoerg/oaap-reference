@@ -470,9 +470,23 @@ LAYOUT = STYLE + """
       <div class="rolesline">{{ user }}<br>{{ roles }}</div>
       <a href="/auth/profile" title="Anzeigenamen ändern">Profil</a>
       <a href="/auth/password" title="Passwort ändern">Passwort</a>
+      <div id="signins"></div>
       <form method="post" action="/auth/logout"><button>Abmelden</button></form>
     </div>
   </details>
+  {# RFC-0137 §2.5: die anderen Anmeldungen dieses Browsers -- gelesen beim Öffnen #}
+  <script>
+  (function(){var d=document.querySelector('details.usermenu:not(.tenantmenu)'),done=false;
+    if(!d)return;d.addEventListener('toggle',function(){if(!d.open||done)return;done=true;
+      fetch('/auth/signins',{credentials:'same-origin'}).then(function(r){return r.ok?r.json():null})
+      .then(function(s){if(!s)return;var box=document.getElementById('signins'),rows=s.signins||[];
+        var o=rows.filter(function(r){return !r.current});
+        if(o.length){var h=document.createElement('div');h.className='rolesline';h.textContent='Auch angemeldet';box.appendChild(h);}
+        o.forEach(function(r){var a=document.createElement(r.url?'a':'div');if(r.url)a.href=r.url;
+          a.textContent=(r.display_name||r.user)+(r.place?' · '+r.place:'');box.appendChild(a);});
+        var add=document.createElement('a');add.href=s.add||'/auth/login';add.textContent='Weiteres Konto anmelden';box.appendChild(add);
+        if(rows.length>1){var f=document.createElement('form');f.method='post';f.action='/auth/logout';var i=document.createElement('input');i.type='hidden';i.name='all';i.value='1';f.appendChild(i);var b=document.createElement('button');b.textContent='Überall abmelden';f.appendChild(b);box.parentNode.appendChild(f);}}).catch(function(){});});})();
+  </script>
 </header>
 <div class="shell">
   {% if show_side %}

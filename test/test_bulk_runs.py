@@ -110,6 +110,25 @@ ok("3 rebuild: only where a rebuild helps (test first); a Git install without a 
    "commit is a sentence",
    [s["name"] for s in steps] == ["alpha-test"] and any(n.startswith("beta:") for n in notes),
    (steps, notes))
+# CS 992: production needs a rebuild, its test instance does not (yet) --
+# the plan takes the test instance along, first; one that cannot be
+# rebuilt keeps the production out with a sentence.
+reg = m.load_registry()
+reg["instances"]["alpha"]["services"] = [{"image": "oaap-app/alpha:1"}]
+reg["instances"]["alpha"]["source"] = dict(reg["instances"]["alpha-test"]["source"])
+m.save_registry(reg)
+facts2 = {"images": {"instances": {
+    "alpha": {"services": [{"open": 1, "behind": False, "upgrades": True}]}}}}
+steps, notes = m.bulk_plan("rebuild", "server_admin", None, facts=facts2)
+ok("3 rebuild of production takes its test instance along, test first (CS 992)",
+   [s["name"] for s in steps] == ["alpha-test", "alpha"], (steps, notes))
+reg["instances"]["alpha-test"]["source"] = {"kind": "git", "url": "u"}
+m.save_registry(reg)
+steps, notes = m.bulk_plan("rebuild", "server_admin", None, facts=facts2)
+ok("3 a test instance that cannot be rebuilt keeps production out, with a sentence",
+   steps == [] and any("erst die Test-Instanz alpha-test" in n for n in notes), (steps, notes))
+reg["instances"]["alpha-test"]["source"] = dict(reg["instances"]["alpha"]["source"])
+m.save_registry(reg)
 
 # 4. start / one at a time / stop
 m._bulk_store_lists = lambda: [({"id": "oaap.platform", "trust": "platform"}, 0,

@@ -242,6 +242,49 @@ r = verify(c, "t-unbekannt")
 ok("für ein Skript der Satz wie bisher",
    r.get_data(as_text=True) == "Forbidden: this app belongs to another tenant", r.get_data(as_text=True)[:200])
 
+print("\nStufe 2: die Liste im Benutzermenü (/auth/signins)")
+reset_users()
+c = m.app.test_client()
+ok("ohne Anmeldung 401", c.get("/auth/signins").status_code == 401)
+login(c, "anna")
+r = c.get("/auth/whoami", headers={"X-Forwarded-Host": f"pxx.{NODE}"})
+ok("whoami nennt den Verweis", ((r.get_json() or {}).get("links") or {}).get("signins") == "/auth/signins",
+   r.get_data(as_text=True)[:300])
+ok("whoami bleibt ohne Mandant", "tenant" not in (r.get_json() or {}))
+login(c, "bert")
+r = c.get("/auth/signins", headers={"X-Forwarded-Host": f"pxx.{NODE}"})
+d = r.get_json() or {}
+rows = d.get("signins") or []
+ok("zwei Einträge, die benutzte zuerst (pxx: anna)",
+   [x["user"] for x in rows] == ["anna", "bert"] and rows[0]["current"] and not rows[1]["current"], rows)
+ok("die andere mit ihrem Ort als Verweis",
+   rows[1:] and rows[1]["url"].endswith(f"csa.{NODE}/"), rows)
+ok("„Weiteres Konto“ und „Überall abmelden“",
+   d.get("add") == "/auth/login" and (d.get("logout_all") or {}).get("field") == "all", d)
+ok("kein Passwort, kein Schlüssel im Ergebnis",
+   "password" not in r.get_data(as_text=True) and "epoch" not in r.get_data(as_text=True))
+r = c.get("/auth/signins", headers={"X-Forwarded-Host": f"csa.{NODE}"})
+ok("am Ort von csa ist bert zuerst", [x["user"] for x in (r.get_json() or {}).get("signins", [])][:1] == ["bert"])
+
+print("\nCS 552: ein fremder Client mit falschem Schlüssel sperrt den richtigen nicht aus")
+import secrets as _sec  # noqa: E402
+kid, sec_ok = _sec.token_hex(4), _sec.token_urlsafe(24)
+with open(m.KEYS_FILE, "w", encoding="utf-8") as f:
+    json.dump([{"id": kid, "hash": generate_password_hash(sec_ok), "revoked": False,
+                "principal": "anna", "tenant": "t-a", "roles": ["user"], "expires": "2099-01-01T00:00:00Z", "label": "status", "created": "2026-12-05T00:00:00Z"},
+               {"id": "0bad0bad", "hash": generate_password_hash("x"), "revoked": True,
+                "principal": "anna", "label": "alt", "created": "2026-12-05T00:00:00Z"}], f)
+good = f"oaapk_{kid}_{sec_ok}"
+bad = f"oaapk_0bad0bad_{'f' * 24}"
+with m.app.test_request_context("/verify", environ_base={"REMOTE_ADDR": "172.18.0.1"}):
+    for _ in range(8):
+        m._by_key(bad, "")
+    _u, _meth, ref_bad = m._by_key(bad, "")
+    u_ok, _meth, ref_ok = m._by_key(good, "")
+ok("der widerrufene Schlüssel wird gebremst (429)",
+   ref_bad is not None and ref_bad[1] == 429, ref_bad)
+ok("der gültige von derselben Adresse kommt durch", ref_ok is None and u_ok, (ref_ok, good[:12]))
+
 print("\nDas Gateway sagt identity, wessen Instanz es ist")
 import appctl as g  # noqa: E402
 body = "\n".join(g.site_body([{"path": "/", "roles": ["user"]}], "c", 80, tenant="t-a"))

@@ -24110,7 +24110,9 @@ CASES_MARKER = "# platform-feedback "
 #     `/` and `/feed` (oaap.events.bus 0.2).
 # 13: every site strips the gate headers (RFC-0135 §6) -- the `vorgaenge`
 #     target believes them on /platform/cases/gate.
-CASES_BLOCK_FORMAT = 13
+# 14: the desk door /platform/cases/desk(/*) beside the feedback route
+#     (RFC-0138 §5): the same identity, the same source headers.
+CASES_BLOCK_FORMAT = 14
 
 # RFC-0069 stage 2: the NODE opens a case for its reboot plan in every
 # inbox on it. The credential is a key of the machine principal
@@ -24356,7 +24358,9 @@ def _platform_site_lines(routes, groups, scope, tenant, login_only):
                   tenant or (instance_tenant_ref(me) if me else "-"))
         fb += _proxy(target, "\t\t", extra=[
             f"header_up {h} {v}" for h, v in zip(SOURCE_HEADERS, source)])
-    for matcher in ("/platform/feedback", "/platform/feedback/*"):
+    # RFC-0138 §5: the desk door is reached exactly like the feedback route
+    for matcher in ("/platform/feedback", "/platform/feedback/*",
+                    "/platform/cases/desk", "/platform/cases/desk/*"):
         lines += [f"\thandle {matcher} {{"] + fb + ["\t}"]
     # RFC-0061 §3.2: the app's BACKEND opens a case. The only credential
     # that passes is a key limited to cases_submit_scope(this instance) --
@@ -41630,6 +41634,28 @@ def bulk_plan(kind, act_role, act_tenant, lists=None, facts=None):
             steps.append({"instance": k, "name": instance_name(k, i),
                           "app_id": i["app_id"], "channel": i.get("channel", "production"),
                           "from": i.get("version", ""), "to": i.get("version", "")})
+        # CS 992: `rebuild` holds a production instance until its test
+        # instance was rebuilt (RFC-0050, _rebuild_sibling) -- in the
+        # middle of the run. So the plan takes the test instance along
+        # (test first, by the sort below), or leaves the production out.
+        planned = {st["instance"] for st in steps}
+        for st in [s for s in steps if s["channel"] == "production"]:
+            i = vis.get(st["instance"]) or reg["instances"][st["instance"]]
+            tk, t = _bulk_test_sibling(reg, st["instance"], i)
+            if not tk or tk in planned:
+                continue
+            src = t.get("source") or {}
+            zp = source_package_arg(tk, src) if src.get("kind") == "artifact" else ""
+            how, why = host_care.rebuild_source(t, bool(zp) and os.path.isfile(zp))
+            if how and tk in vis:
+                steps.append({"instance": tk, "name": instance_name(tk, t),
+                              "app_id": t["app_id"], "channel": "test",
+                              "from": t.get("version", ""), "to": t.get("version", "")})
+                planned.add(tk)
+                continue
+            steps.remove(st)
+            notes.append(f"{st['name']}: erst die Test-Instanz {instance_name(tk, t)} "
+                         f"neu bauen und ansehen ({why or 'nicht sichtbar'})")
     # The same name may live in two tenants (vorgaenge, oaap-test 11.11.):
     # the tenant's short name goes with every step outside the default one.
     dflt = default_tenant_id()

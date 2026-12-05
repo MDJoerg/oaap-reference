@@ -867,6 +867,50 @@ def session_username():
     return (entry or {}).get("user")
 
 
+def signins_view():
+    """RFC-0137 §2.5 (stage 2): the sign-ins of THIS browser for its user
+    menu -- the one this request uses first, the others newest first, each
+    with its place as a link. Only what the browser already holds: its own
+    sign-ins, never anyone else's, so naming their places tells nobody
+    anything new. A terminal holds none (D7)."""
+    acc = _accounts()
+    if not acc:
+        return []
+    cur, entry = _pick()
+    tenants = known_tenants()
+    users = load_users()
+    ext, host = _external_host(), _forwarded_host()
+    scheme = _forwarded_scheme()
+    out = []
+    order = ([cur] if entry is not None and cur in acc else []) + \
+        sorted((k for k in acc if not (entry is not None and k == cur)),
+               key=lambda k: acc[k].get("at", ""), reverse=True)
+    for k in order:
+        u = find_user(users, acc[k].get("user", "")) or {}
+        try:
+            ph = place.place_host_of(k, tenants, ext, default_tenant_id(), host)
+        except Exception:        # noqa: BLE001 -- a bad store costs the link, not the menu
+            ph = None
+        t = tenants.get(k) or {}
+        out.append({"user": acc[k].get("user", ""),
+                    "display_name": u.get("display_name") or "",
+                    "place": t.get("title") or t.get("label") or k or "",
+                    "url": f"{scheme}://{ph}/" if ph else "",
+                    "current": entry is not None and k == cur})
+    return out
+
+
+@app.get("/auth/signins")
+def signins():
+    """The list behind „Angemeldet als ...“ in the user menu (RFC-0137 §2.5).
+    401 without a sign-in, like whoami -- the caller is a script."""
+    rows = signins_view()
+    if not rows:
+        return {"error": "not signed in"}, 401
+    return {"signins": rows, "add": "/auth/login", "logout": "/auth/logout",
+            "logout_all": {"action": "/auth/logout", "field": "all", "value": "1"}}
+
+
 def signed_in_names():
     """The persons this browser is signed in as, newest first."""
     acc = _accounts()
@@ -1500,12 +1544,18 @@ def _by_key(token, instance, mqtt=False):
     # enumerating ids never repeats one, so a per-id brake alone would
     # never fire.
     brakes = ["key|" + kid, "keyclient|" + _client_ip()]
-    if any(_login_blocked(b) for b in brakes):
+    rec = next((k for k in load_keys() if k["id"] == kid), None)
+    # CS 552: every call from the host arrives from the bridge address, so
+    # one stale client with a revoked key braked the node's own status
+    # sender too. The client brake now stops what an enumerator sends --
+    # an unknown or revoked id -- before any hashing; a live id is still
+    # checked (its own brake stops guessing its secret), so a correct key
+    # passes a braked address.
+    live = rec is not None and not rec["revoked"]
+    if _login_blocked(brakes[0]) or (_login_blocked(brakes[1]) and not live):
         return None, "key", _key_refusal("invalid_token",
                                          "too many failed attempts", 429)
-    rec = next((k for k in load_keys() if k["id"] == kid), None)
-    if (rec is None or rec["revoked"]
-            or not check_password_hash(rec["hash"], secret)):
+    if not live or not check_password_hash(rec["hash"], secret):
         for b in brakes:
             _login_failed(b)
         return None, "key", _key_refusal("invalid_token",
@@ -3745,6 +3795,8 @@ def whoami():
     links = {"logout": "/auth/logout"}
     if user.get("kind", "human") != "machine":
         links["password"] = "/auth/password"
+    if method == "session" and len(_accounts()) >= 1:
+        links["signins"] = "/auth/signins"     # RFC-0137 §2.5, stage 2
     # RFC-0040: the same three values the headers carry, for the same
     # reason `roles` is here -- a page that can read one truth should
     # not have to guess the other. NOT percent-encoded: this is JSON,

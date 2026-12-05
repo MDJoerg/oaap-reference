@@ -125,10 +125,38 @@
     f.appendChild(b);
     m.appendChild(f);
     d.appendChild(m);
+    // RFC-0137 §2.5: the other sign-ins of this browser, read when opened
+    if (me.links && me.links.signins) {
+      var loaded = false;
+      d.addEventListener("toggle", function () {
+        if (!d.open || loaded) return;
+        loaded = true;
+        getJSON(me.links.signins).then(function (s) { if (s) signinList(m, f, s); });
+      });
+    }
     document.addEventListener("click", function (ev) {
       if (d.open && !d.contains(ev.target)) d.open = false;
     });
     return d;
+  }
+
+  function signinList(m, logoutForm, s) {
+    var rows = s.signins || [];
+    var box = el("div", { "class": "oaap-menu-signins" });
+    var others = rows.filter(function (r) { return !r.current; });
+    if (others.length) box.appendChild(el("div", { "class": "oaap-menu-who" }, "Auch angemeldet"));
+    others.forEach(function (r) {
+      var label = (r.display_name || r.user) + (r.place ? " · " + r.place : "");
+      box.appendChild(r.url ? el("a", { href: r.url }, label) : el("div", null, label));
+    });
+    if (s.add) box.appendChild(el("a", { href: s.add }, "Weiteres Konto anmelden"));
+    m.insertBefore(box, logoutForm);
+    if (rows.length > 1 && s.logout_all) {
+      var f = el("form", { method: "post", action: s.logout_all.action });
+      f.appendChild(el("input", { type: "hidden", name: s.logout_all.field, value: s.logout_all.value }));
+      f.appendChild(el("button", { type: "submit", "class": "oaap-plain" }, "Überall abmelden"));
+      m.appendChild(f);
+    }
   }
 
   function feedback(foot) {
