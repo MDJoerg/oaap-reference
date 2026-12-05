@@ -106,11 +106,12 @@ r = a.socket_routes([{"path": "/", "roles": ["admin", "user"]},
                      {"path": "/pub", "roles": ["public"]}])
 ok("jede Route nur für den server_admin, auch eine 'public' (§5.3)",
    all(x["roles"] == ["server_admin"] for x in r) and len(r) == 2, r)
-i_ref = src.index("why = socket_refusal(m, inst, rehearsal,")
-i_rw = src.index('m["routes"] = socket_routes(m.get("routes"))')
-i_site = src.index('f.write(caddy_site(port, m["routes"], container')
-ok("Installation: erst gefragt, dann Routen umgeschrieben, dann Site und Eintrag",
-   i_ref < i_rw < i_site)
+mm = {**M(), "health": {"path": "/"}}
+with contextlib.redirect_stdout(io.StringIO()):
+    a.validate_manifest(mm)
+ok("die Manifestprüfung (die Tür jedes Wegs hinein) schreibt die Routen um -- "
+   "Hüllenvergleich, Site, Eintrag und Kachel lesen dieselben (gemessen 05.12.)",
+   mm["routes"] == [{"path": "/", "roles": ["server_admin"]}], mm["routes"])
 ok("Neuerstellen: der Socket kommt aus demselben Eintrag wie tun",
    "tun = tun + socket_args(s, rehearsal=" in src)
 

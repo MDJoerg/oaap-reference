@@ -18466,6 +18466,13 @@ def validate_manifest(m):
     errs.extend(validate_authorization_section(m))
     if errs:
         die("manifest invalid:\n  - " + "\n  - ".join(errs))
+    if manifest_wants_socket(m):
+        # runtime 2.46 (RFC-0122 §5.3): a socket-holding app's routes are
+        # the server_admin's -- rewritten HERE, the one door every way in
+        # passes, so the envelope comparison, the site, the record and the
+        # tile all read the same routes (measured 05.12.: the comparison
+        # read the manifest's `admin` against the stored `server_admin`).
+        m["routes"] = socket_routes(m.get("routes"))
 
 
 def validate_destination_needs(m):
@@ -32581,10 +32588,6 @@ def _install_from_dir(pkg, args, source):
                              getattr(args, "confirm_docker_socket", False))
         if why:
             die(why)
-        if manifest_wants_socket(m):
-            # here, before the site file, the record and the tile's roles
-            # are made from it: one place, every reader downstream agrees
-            m["routes"] = socket_routes(m.get("routes"))
     if not is_artefact and not rehearsal:
         why = authz_admin_refusal(
             app["id"], authz_admin, _authz_admin_open(name),
