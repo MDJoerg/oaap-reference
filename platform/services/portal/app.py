@@ -1832,7 +1832,7 @@ HEALTH_BODY = """
   {% else %}
   <p><span class="dot unknown"></span><span class="muted">Kein Zeitplan
      eingerichtet — es läuft nichts von allein. Eingerichtet wird er an der
-     Maschine mit <code>sudo bash ops/install-backup-timer.sh</code>.</span></p>
+     Maschine mit <code>sudo bash /var/lib/oaap/platform-src/ops/install-backup-timer.sh</code>.</span></p>
   {% endif %}
 
   {% if bk.can_edit %}

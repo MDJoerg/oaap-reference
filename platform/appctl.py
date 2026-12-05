@@ -178,6 +178,10 @@ import broker_certs  # noqa: E402
 DATA_DIR = os.environ.get("OAAP_DATA_DIR", "/var/lib/oaap")
 APP_DIR = os.path.join(DATA_DIR, "app")            # platform installation
 APPS_DIR = os.path.join(DATA_DIR, "apps")          # platform files (registry etc.)
+# The nightly backup is set up on the machine with the ops script from the
+# checkout `oaap update` keeps (platform/update.sh) -- named with its full
+# path, because "ops/..." means nothing on a node (measured on raspberrypi).
+BACKUP_TIMER_INSTALLER = os.path.join(DATA_DIR, "platform-src", "ops", "install-backup-timer.sh")
 # Where instance data lives (RFC-0026): tenants/<tenant-id>/instances/
 # /<instance-id>/. Identities, not names -- so renaming a tenant or an
 # instance moves nothing, and everything one tenant owns is one subtree.
@@ -30157,15 +30161,44 @@ def _wg_fence_rules(peer_ip, instance_subnet, gateway_ip):
     ]
 
 
+def _wg_host_rule(peer_ip):
+    """The fourth rule, in INPUT: nothing from this peer reaches the
+    HOST itself. DOCKER-USER sits in FORWARD and only ever sees traffic
+    that crosses the host; a packet for one of the host's OWN addresses
+    -- the bridge's gateway address of this very instance network, the
+    docker0 address, the LAN address -- goes to INPUT instead and was
+    never fenced. Measured 2026-12-05 from a real outside peer
+    (oaap-bernd -> oaap-test): the host's sshd answered on 192.168.16.1:22
+    and 172.17.0.1:22 through the tunnel, while forwarding to another
+    LAN machine was correctly dropped. The peer needs nothing of the
+    host: its app is reached across the bridge (FORWARD), the
+    WireGuard packets themselves arrive with the laptop's own address,
+    never a tunnel address."""
+    return ["-s", f"{peer_ip}/32", "-j", "DROP"]
+
+
 def firewall_fence_add(peer_ip, instance_subnet, gateway_ip):
     # Issued in REVERSE of the intended reading order: each
     # '-I DOCKER-USER 1' prepends, so inserting the catch-all DROP
     # first and the gateway DROP last leaves the chain reading, top to
-    # bottom, exactly as _wg_fence_rules() lists them. run() raises on
-    # any failure here -- the caller (access_open) must roll back the
-    # peer it just added if a rule does not apply.
-    for rule in reversed(_wg_fence_rules(peer_ip, instance_subnet, gateway_ip)):
-        run(["iptables", "-I", "DOCKER-USER", "1", *rule])
+    # bottom, exactly as _wg_fence_rules() lists them. All or nothing:
+    # a rule that does not apply takes the ones already in with it
+    # before the error goes on -- the caller (access_open) then rolls
+    # back the peer it just added, and no half fence is left behind.
+    # Only what THIS call put in is taken out again: the tunnel range is
+    # reused in every instance's namespace, so an identical rule may
+    # belong to another instance's open peer and must stay.
+    plan = [("INPUT", _wg_host_rule(peer_ip))] + [
+        ("DOCKER-USER", r) for r in reversed(_wg_fence_rules(peer_ip, instance_subnet, gateway_ip))]
+    done = []
+    try:
+        for chain, rule in plan:
+            run(["iptables", "-I", chain, "1", *rule])
+            done.append((chain, rule))
+    except subprocess.CalledProcessError:
+        for chain, rule in done:
+            subprocess.run(["iptables", "-D", chain, *rule], capture_output=True, text=True)
+        raise
 
 
 def firewall_fence_remove(peer_ip, instance_subnet, gateway_ip):
@@ -30175,6 +30208,8 @@ def firewall_fence_remove(peer_ip, instance_subnet, gateway_ip):
     for rule in _wg_fence_rules(peer_ip, instance_subnet, gateway_ip):
         subprocess.run(["iptables", "-D", "DOCKER-USER", *rule],
                        capture_output=True, text=True)
+    subprocess.run(["iptables", "-D", "INPUT", *_wg_host_rule(peer_ip)],
+                   capture_output=True, text=True)
 
 
 def wg_conf_render(private_key, tunnel_ip, server_pubkey, endpoint,
@@ -30602,10 +30637,10 @@ def cmd_access(args):
             print("lost it? Close this access and open a new one.")
             print("")
             print(rec["conf"])
-            print("REMINDER: this apparatus has not yet been measured end to")
-            print("end through THIS code from a real outside peer (spec")
-            print("§5.1a). Do not hand this .conf to anyone but the person")
-            print("taking that measurement.")
+            print("REMINDER: measured from a real second machine on the LAN")
+            print("(spec §5.1e, 0.1.439), not yet from the internet through")
+            print("a router. Hand this .conf only to the person it was opened")
+            print("for -- it grants exactly this instance's network.")
         return
     # close
     if not args.name:
@@ -37781,7 +37816,7 @@ def _fleet_cmd_backup_run(_args, cmd, now):
     import metrics_sender as ms
     if not backup_timer_installed():
         raise RuntimeError("auf diesem Knoten ist keine nächtliche Sicherung eingerichtet "
-                           "(ops/install-backup-timer.sh)")
+                           f"(sudo bash {BACKUP_TIMER_INSTALLER})")
     last = last_backup_run() or {}
     if last.get("state") == "running":
         return ms.Later(f"eine Sicherung läuft schon seit {str(last.get('started'))[:16]}; "
@@ -45782,7 +45817,7 @@ def backup_schedule_set(at="", keep=None, enabled=None):
     if not backup_timer_installed():
         raise ValueError(
             "this node has no nightly backup yet. Setting one up is done on "
-            "the machine (sudo bash ops/install-backup-timer.sh) — it decides "
+            f"the machine (sudo bash {BACKUP_TIMER_INSTALLER}) — it decides "
             "WHERE the archives go, and that is deliberately not a portal "
             "setting")
     if at:
@@ -47383,7 +47418,8 @@ def cmd_backup_schedule(args):
         rec = backup_schedule_write()
         if rec is None:
             print("No nightly backup on this node — nothing runs on its own.")
-            print("Set one up on the machine: sudo bash ops/install-backup-timer.sh")
+            print(f"Set one up on the machine: sudo bash {BACKUP_TIMER_INSTALLER}")
+            print("  (then run it once with: sudo systemctl start oaap-backup)")
             return
         print(f"nightly backup: {'on' if rec['enabled'] else 'OFF'}")
         print(f"  at:     {rec['at'] or '?'}")

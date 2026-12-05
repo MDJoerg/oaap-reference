@@ -113,8 +113,11 @@ echo "The app containers are STOPPED for the COPY and started again before"
 echo "the archive is compressed (RFC-0029 D3). Connections through them"
 echo "break at $AT for that copy -- measured 32s for 8.0 GB on oaapx01,"
 echo "14s for 899 MB on oaap-test. After the first run, this node's own"
-echo "figure is in $TO/../oaap/backup-last.json; use that one, not these."
+echo "figure is in ${OAAP_DATA_DIR:-/var/lib/oaap}/apps/backup-last.json; use that one, not these."
 echo ""
 systemctl list-timers oaap-backup.timer --no-pager || true
 echo ""
-echo "Run it once now with:  sudo /usr/local/bin/oaap-backup-nightly"
+# Through the unit, not the script: only the unit carries --to and --keep
+# (Environment= above). The bare script falls back to its defaults and
+# pruned to 2 archives where 3 were asked (measured on raspberrypi).
+echo "Run it once now with:  sudo systemctl start oaap-backup"

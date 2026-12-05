@@ -82,7 +82,7 @@ def r0(stdout=""):
 # --- ein nachgebautes wg/ip/iptables --------------------------------------
 STATE = {"keys": 0, "netns": set(), "netns_add_calls": 0, "wg0": set(),
         "peers": {}, "dnat": [], "forward": [], "routes": [],
-        "iptables": [], "fail_fence": False, "fail_apparatus": False}
+        "iptables": [], "input": [], "fail_fence": False, "fail_apparatus": False}
 GW_IP = "172.30.0.1"
 INSTANCE_SUBNET = m.ipaddress.ip_network("172.30.0.0/24")
 GW_IP_2 = "172.31.0.1"
@@ -147,6 +147,9 @@ def fake_run(cmd, **kw):
     if cmd[0] == "iptables" and cmd[1] == "-I" and cmd[2] == "FORWARD":
         STATE["forward"].append(tuple(cmd[4:]))
         return r0()
+    if cmd[0] == "iptables" and cmd[1] == "-I" and cmd[2] == "INPUT":
+        STATE["input"].append(tuple(cmd[4:]))        # skip -I INPUT 1
+        return r0()
     if cmd[0] == "iptables" and cmd[1] == "-I" and cmd[2] == "DOCKER-USER":
         if STATE["fail_fence"]:
             raise subprocess.CalledProcessError(1, cmd, stderr="no such chain")
@@ -185,6 +188,11 @@ def fake_subprocess_run(cmd, **kw):
     if cmd[0] == "iptables" and cmd[1] == "-D" and cmd[2] == "FORWARD":
         rule = tuple(cmd[3:])
         STATE["forward"] = [c for c in STATE["forward"] if c != rule]
+        return r0()
+    if cmd[0] == "iptables" and cmd[1] == "-D" and cmd[2] == "INPUT":
+        rule = tuple(cmd[3:])
+        if rule in STATE["input"]:
+            STATE["input"].remove(rule)               # -D removes ONE match
         return r0()
     if cmd[0] == "iptables" and cmd[1] == "-D" and cmd[2] == "DOCKER-USER":
         # "iptables -D DOCKER-USER -s ... -j DROP" -- NO extra "1"
@@ -331,6 +339,10 @@ ok("... aber .conf UND der private Schluessel des PEERS stehen NIRGENDS in "
    "conf" not in saved and "PrivateKey" not in json.dumps(saved), saved)
 ok("... im Mandantenprotokoll steht access.opened, mit karin als Inhaberin",
    any(e["detail"].startswith("wireguard for karin") for e in log(KUNDE, "access.opened")))
+ok("... und eine vierte Regel in INPUT: nichts von diesem Peer erreicht den WIRT "
+   "selbst (2026-12-05 von einem echten Peer gemessen: sshd des Wirts antwortete "
+   "ueber die Gateway-Adresse der Bridge, DOCKER-USER sieht nur FORWARD)",
+   STATE["input"] == [("-s", "10.200.0.2/32", "-j", "DROP")], STATE["input"])
 ok("... und 'br_netfilter' wurde dabei sichergestellt (auf oaap-test 2026-09-27 "
    "gemessen: ohne das sieht DOCKER-USER gebrücktem Verkehr gar nicht zu)",
    STATE.get("br_netfilter_calls", 0) >= 1)
@@ -383,6 +395,7 @@ m.access_close(rec2["id"], who="root", role="server_admin")
 ok("jetzt (kein Peer dieser Instanz mehr offen) geht auch IHRE Apparatur ab",
    NS not in STATE["netns"] and m.wg_instance_state(K_DB) is None)
 ok("... beide FORWARD-Regeln sind mit ihr weg", STATE["forward"] == [], STATE["forward"])
+ok("... und die INPUT-Regeln beider Peers ebenso", STATE["input"] == [], STATE["input"])
 
 print("")
 print("=== kann 'bridge-nf-call-iptables' nicht gesetzt werden, wird "
@@ -413,6 +426,8 @@ ok("... die eben erst angelegte Apparatur ist wieder weg (kein Peer war schon of
    m.wg_netns(K_DB) not in STATE["netns"] and m.wg_instance_state(K_DB) is None)
 ok("... und remote-access.json hat KEINEN neuen Eintrag",
    len(m.load_access()) == 0, m.load_access())
+ok("... und keine halbe Fessel bleibt stehen: die schon gesetzte INPUT-Regel "
+   "ist wieder entfernt", STATE["input"] == [], STATE["input"])
 STATE["fail_fence"] = False
 
 print("")
