@@ -26762,7 +26762,7 @@ class StackCopy:
 
     def __init__(self, stage, tids):
         self.tar_args, self.notes, self.entries = [], [], {}
-        self.order, self.stopped, self.bytes = {}, {}, 0
+        self.order, self.stopped, self.bytes, self.seconds = {}, {}, 0, 0.0
         if not has_profile("stacks"):
             return
         st = {k: r for k, r in load_stacks().items() if r.get("tenant") in set(tids)}
@@ -26865,6 +26865,25 @@ class StackCopy:
                                 f"started again after {secs:.0f}s"
                                 + (f"; NOT BACK: {', '.join(dead)}" if dead else ""))
         self.stopped = {}
+
+    def copy_into(self, tar_path):
+        """The stacks' own tar, written BEFORE the platform's, which is
+        appended to it (tar -r): a stack in mode stop stands still for its
+        own copy, not for the whole node's (measured 05.12. on oaap-test:
+        97 s inside the node archive's window, 1 s on its own). True when
+        it wrote the file."""
+        if not self.tar_args:
+            return False
+        t0 = time.monotonic()
+        self.stop()
+        try:
+            run(["tar", "--numeric-owner", "--warning=no-file-ignored", "-cpf", tar_path,
+                 *self.tar_args])
+        finally:
+            self.start()
+            # not the apps' downtime: they had not stopped yet
+            self.seconds = time.monotonic() - t0
+        return True
 
     def report(self):
         for k, e in sorted(self.entries.items()):
@@ -47867,22 +47886,21 @@ def _tenant_archive(tid, label, out_dir, out_file):
     try:
         d0 = time.monotonic()
         try:
+            appended = scopy.copy_into(tmp_tar)
             if stop:
                 run(["docker", "stop", *stop])
-            scopy.stop()
             args_tar = ["tar", "--numeric-owner", "--warning=no-file-ignored",
-                        "-cpf", tmp_tar,
+                        "-rpf" if appended else "-cpf", tmp_tar,
                         "-C", stage, *parts]
             if subtrees:
                 args_tar += ["-C", DATA_DIR, *subtrees]
-            run(args_tar + scopy.tar_args)
+            run(args_tar)
             os.chmod(tmp_tar, 0o600)
         finally:
             if stop:
                 subprocess.run(["docker", "start", *stop],
                                capture_output=True, text=True)
-            scopy.start()
-            downtime = time.monotonic() - d0
+            downtime = time.monotonic() - d0 - scopy.seconds
         comp = "pigz" if shutil.which("pigz") else "gzip"
         run([comp, "-f", tmp_tar])
         os.replace(tmp_tar + ".gz", tmp_out)
@@ -48450,9 +48468,9 @@ def _node_archive(out_dir, out_file, out_path):
     def copy_phase():
         """The only part the apps have to stand still for."""
         try:
+            appended = scopy.copy_into(tmp_tar)
             if running:
                 run(["docker", "stop", *running])
-            scopy.stop()
             with open(os.path.join(stage, "backup-manifest.json"), "w",
                       encoding="utf-8") as f:
                 json.dump(manifest, f, indent=2)
@@ -48463,7 +48481,7 @@ def _node_archive(out_dir, out_file, out_path):
             # No -z. Compression is CPU-bound and does not need the data
             # to hold still, so it happens after the apps are back.
             run(["tar", "--numeric-owner", "--warning=no-file-ignored",
-                 "-cpf", tmp_tar,
+                 "-rpf" if appended else "-cpf", tmp_tar,
                  "--exclude=data/identity/login-throttle.json",
                  # node profiles stay with the machine (RFC-0011
                  # decision 4): a 'dev' backup restored onto a
@@ -48473,7 +48491,7 @@ def _node_archive(out_dir, out_file, out_path):
                  "--exclude=apps/node.json",
                  *test_excludes,
                  "-C", stage, *stage_files,
-                 "-C", DATA_DIR, *paths, *scopy.tar_args])
+                 "-C", DATA_DIR, *paths])
             os.chmod(tmp_tar, 0o600)
         finally:
             # The apps come back HERE -- before compression, and also
@@ -48482,7 +48500,6 @@ def _node_archive(out_dir, out_file, out_path):
             if running:
                 subprocess.run(["docker", "start", *running],
                                capture_output=True, text=True)
-            scopy.start()
             shutil.rmtree(stage, ignore_errors=True)
 
     written = False
@@ -48493,7 +48510,7 @@ def _node_archive(out_dir, out_file, out_path):
                        instances=len(manifest["instances"]))
     try:
         copy_phase()
-        downtime = time.monotonic() - t0
+        downtime = time.monotonic() - t0 - scopy.seconds
         print(f"Apps are running again after {downtime:.0f}s. Compressing ...")
         # pigz is gzip that uses every core, and writes an ordinary .gz.
         # It shortens the total run, never the downtime -- that is over.

@@ -229,12 +229,38 @@ last = TA[-1]
 ok("wer nicht wiederkommt, steht im Protokoll des Mandanten, mit Zeiten (§10.6)",
    last[0][:2] == ("stack.backup", "t-k") and last[1]["result"] == "failed"
    and "NOT BACK: gast-web-1" in last[1]["detail"] and "stopped 2" in last[1]["detail"], last)
+print("--- eigenes tar zuerst, die Plattform hängt sich an")
+RUNS = []
+
+
+def fail_run(cmd, *x, **k):
+    RUNS.append(list(cmd))
+    raise a.subprocess.CalledProcessError(2, cmd)
+
+
+CALLS.clear()
+_arun = a.run
+a.run = fail_run
+a.subprocess.run = fake_run
+try:
+    sc.copy_into("/tmp/x.part.tar")
+    got = "kein Fehler"
+except a.subprocess.CalledProcessError:
+    got = "Fehler"
+finally:
+    a.run, a.subprocess.run = _arun, _run
+ok("gescheiterte Kopie: der Fehler geht weiter, die angehaltenen Container laufen wieder (§12.8)",
+   got == "Fehler" and [c[-1] for c in CALLS if c[:2] == ["docker", "start"]]
+   == ["gast-db-1", "gast-web-1"] and RUNS and RUNS[0][4] == "/tmp/x.part.tar", (got, CALLS))
 for fn in ("def _tenant_archive", "def _node_archive"):
     body = src[src.index(fn):]
     body = body[:body.index("\ndef ", 10)]
-    i_fin = body.index("finally:", body.index("scopy.stop()"))
-    ok(f"{fn[4:]}: angehaltene Stacks starten im finally -- auch nach gescheiterter Kopie (§12.8)",
-       "scopy.start()" in body[i_fin:i_fin + 400] and "scopy.tar_args" in body, fn)
+    i_copy = body.index("appended = scopy.copy_into(tmp_tar)")
+    i_stop = body.index('"docker", "stop"', i_copy)
+    ok(f"{fn[4:]}: Stacks in eigenem tar VOR dem Anhalten der Apps, die Plattform mit -r "
+       "angehängt -- ein Stack steht nur für seine eigene Kopie still",
+       i_copy < i_stop and '"-rpf" if appended else "-cpf"' in body
+       and "scopy.tar_args" not in body and "scopy.stop()" not in body, fn)
 
 print("--- live, fehlend, weg")
 a.save_stacks({**a.load_stacks(), "gast": {**a.load_stacks()["gast"],
