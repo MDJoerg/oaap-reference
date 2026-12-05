@@ -566,3 +566,283 @@ def stack_assets(project, rec, found_stack, image_info=None, troubles=None):
     for v in sorted(vols):
         out.append({"kind": "volume", "name": v, "backup": v in ticked})
     return {"v": 1, "assets": out}
+
+
+
+# ------------------------------------- what is already there (stage 4)
+#
+# RFC-0122 §8, stage 4: Nginx Proxy Manager. OAAP reads its proxy hosts
+# from its own data (the SQLite database, or the nginx files it writes),
+# never through its login; it proposes an exposure for every host whose
+# target is a container of a stack on this node, and says plainly which
+# hosts it cannot take (another machine, an ambiguous name). Taking over
+# ports 80 and 443 is one planned step of the admin's with a way back;
+# the rules for it are here, the doing is in appctl.
+
+NPM_IMAGE = "nginx-proxy-manager"
+NPM_DATA = "/data"
+TAKE_PORTS = (80, 443)
+# Hosts that mean "this machine" in a proxy target: a published port
+LOCAL_TARGETS = ("127.0.0.1", "localhost", "::1", "host.docker.internal",
+                 "host-gateway", "172.17.0.1")
+HOST_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+"
+                     r"[a-z][a-z0-9-]{0,61}[a-z0-9]$")
+
+
+def is_npm(c):
+    img = ((c.get("Config") or {}).get("Image") or "").lower()
+    return NPM_IMAGE in img
+
+
+def npm_data_source(c):
+    """(kind, host path) of the container's /data mount: ('volume', name)
+    or ('bind', path); ('', '') when it has none."""
+    for m in c.get("Mounts") or []:
+        if (m.get("Destination") or "").rstrip("/") == NPM_DATA:
+            if m.get("Type") == "volume" and m.get("Name"):
+                return "volume", m["Name"]
+            if m.get("Type") == "bind" and (m.get("Source") or "").startswith("/"):
+                return "bind", m["Source"]
+    return "", ""
+
+
+def _as_list(v):
+    if isinstance(v, list):
+        return v
+    try:
+        import json
+        x = json.loads(v or "[]")
+    except (TypeError, ValueError):
+        return []
+    return x if isinstance(x, list) else []
+
+
+def npm_hosts_from_rows(rows):
+    """Rows of NPM's table `proxy_host` (dicts) -> hosts. Deleted rows are
+    dropped; a disabled host is kept and says so."""
+    out = []
+    for r in rows or []:
+        if int(r.get("is_deleted") or 0):
+            continue
+        domains = [str(d).lower().strip().rstrip(".") for d in _as_list(r.get("domain_names"))
+                   if str(d).strip()]
+        if not domains:
+            continue
+        try:
+            port = int(r.get("forward_port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        out.append({"id": int(r.get("id") or 0), "domains": domains,
+                    "scheme": str(r.get("forward_scheme") or "http").lower(),
+                    "host": str(r.get("forward_host") or "").strip(),
+                    "port": port,
+                    "enabled": bool(int(r.get("enabled") if r.get("enabled") is not None
+                                        else 1)),
+                    "access_list": bool(int(r.get("access_list_id") or 0)),
+                    "certificate": bool(int(r.get("certificate_id") or 0)),
+                    "websockets": bool(int(r.get("allow_websocket_upgrade") or 0)),
+                    "advanced": bool(str(r.get("advanced_config") or "").strip())})
+    return sorted(out, key=lambda h: h["id"])
+
+
+_CONF_SET = re.compile(r"^\s*set\s+\$(forward_scheme|server|port)\s+\"?([^\";\s]+)\"?\s*;",
+                       re.M)
+_CONF_NAME = re.compile(r"^\s*server_name\s+([^;]+);", re.M)
+
+
+def npm_hosts_from_conf(files):
+    """{file name: text} of NPM's nginx/proxy_host/<id>.conf -> hosts; for an
+    installation whose database is not SQLite. A file NPM disabled is
+    not served by it and not read here."""
+    out = []
+    for fname, text in sorted((files or {}).items()):
+        m = re.match(r"^(\d+)\.conf$", fname)
+        if not m:
+            continue
+        sets = dict(_CONF_SET.findall(text or ""))
+        names = _CONF_NAME.search(text or "")
+        domains = [d.lower().rstrip(".") for d in (names.group(1).split() if names else [])]
+        try:
+            port = int(sets.get("port") or 0)
+        except ValueError:
+            port = 0
+        if not domains or not sets.get("server"):
+            continue
+        out.append({"id": int(m.group(1)), "domains": domains,
+                    "scheme": sets.get("forward_scheme", "http").lower(),
+                    "host": sets["server"], "port": port, "enabled": True,
+                    "access_list": "auth_basic" in (text or "")
+                                   or "allow " in (text or ""),
+                    "certificate": "ssl_certificate" in (text or ""),
+                    "websockets": "$http_upgrade" in (text or ""),
+                    "advanced": False})
+    return sorted(out, key=lambda h: h["id"])
+
+
+def _nets(c):
+    return ((c.get("NetworkSettings") or {}).get("Networks") or {})
+
+
+def npm_target(host, containers, own_containers=(), npm_networks=(), host_addrs=()):
+    """Where an NPM proxy host leads, in Docker's words.
+
+    Returns {"kind": "stack", "project", "service", "container", "port",
+    "via"} or {"kind": "none", "why"}. `via` says how it was matched:
+    container name, ip, service name (only when exactly one container of
+    that name shares a network with NPM -- §1.5 M6: a bare service name is
+    ambiguous), or a published port of this machine."""
+    target = (host.get("host") or "").strip().lower()
+    port = host.get("port") or 0
+    own = set(own_containers or ())
+    foreign = [c for c in containers or [] if not is_own(c, own) and not is_npm(c)]
+
+    def hit(c, p, via):
+        lab = _labels(c)
+        proj = lab.get(PROJECT_LABEL)
+        if not proj:
+            return {"kind": "none",
+                    "why": f"Container {_name(c)} gehört zu keinem Compose-Projekt "
+                           "(einzelner Container, nicht übernehmbar)"}
+        return {"kind": "stack", "project": proj,
+                "service": lab.get(SERVICE_LABEL) or _name(c), "container": _name(c),
+                "port": p, "via": via}
+
+    if not target:
+        return {"kind": "none", "why": "kein Ziel eingetragen"}
+    for c in foreign:
+        if _name(c).lower() == target:
+            return hit(c, port, "Containername")
+    for c in foreign:
+        if any((n or {}).get("IPAddress") == target for n in _nets(c).values()):
+            return hit(c, port, "Adresse im Docker-Netz")
+    if target in LOCAL_TARGETS or target in {a.lower() for a in host_addrs or ()}:
+        for c in foreign:
+            for cport, binds in ((c.get("HostConfig") or {}).get("PortBindings") or {}).items():
+                for b in binds or []:
+                    if str((b or {}).get("HostPort") or "") == str(port):
+                        try:
+                            inner = int(cport.split("/", 1)[0])
+                        except ValueError:
+                            continue
+                        return hit(c, inner, f"offener Port {port} dieses Rechners")
+        own_hit = any(str((b or {}).get("HostPort") or "") == str(port)
+                      for c in containers or [] if is_own(c, own)
+                      for bs in ((c.get("HostConfig") or {}).get("PortBindings") or {}).values()
+                      for b in bs or [])
+        return {"kind": "none",
+                "why": (f"Port {port} dieses Rechners gehört OAAP selbst" if own_hit
+                        else f"kein Container dieses Rechners veröffentlicht Port {port}")}
+    shared = set(npm_networks or ())
+    same = [c for c in foreign
+            if (_labels(c).get(SERVICE_LABEL) or "").lower() == target
+            and shared & set(_nets(c).keys())]
+    if len(same) == 1:
+        return hit(same[0], port, "Dienstname")
+    if len(same) > 1:
+        return {"kind": "none",
+                "why": f"Dienstname '{target}' ist mehrdeutig ("
+                       + ", ".join(sorted(_name(c) for c in same)) + ")"}
+    return {"kind": "none", "why": f"'{target}' ist kein Container dieses Rechners "
+                                   "(ein anderer Rechner oder ein Name im Netz)"}
+
+
+def npm_proposals(hosts, targets, adopted):
+    """One proposal per NPM host: {"id", "domains", "target", "state",
+    "notes", "command"}. `targets` {id: npm_target(...)}, `adopted`
+    {project: record}. state: "taken" (every domain is an own address of
+    an exposure of that stack), "ready" (adopted, exposure to make),
+    "adopt" (the stack is not adopted yet), "foreign" (OAAP cannot take
+    it), "off" (disabled in NPM)."""
+    out = []
+    for h in hosts or []:
+        t = targets.get(h["id"]) or {"kind": "none", "why": "?"}
+        notes = []
+        if h.get("access_list"):
+            notes.append("NPM-Zugriffsliste wird nicht übernommen: OAAP setzt die "
+                         "Anmeldung des Mandanten davor (Zugang tenant)")
+        if h.get("advanced"):
+            notes.append("eigene nginx-Zeilen in NPM werden nicht übernommen")
+        if h.get("scheme") == "https":
+            notes.append("Ziel spricht https -- das Gateway spricht http zum Container")
+        p = {"id": h["id"], "domains": h["domains"], "target": t, "notes": notes,
+             "command": ""}
+        if not h.get("enabled", True):
+            p["state"] = "off"
+        elif t["kind"] != "stack":
+            p["state"] = "foreign"
+        else:
+            rec = (adopted or {}).get(t["project"])
+            if rec is None:
+                p["state"] = "adopt"
+                p["command"] = (f"sudo oaap stacks adopt {t['project']} --tenant <mandant>")
+            else:
+                have = {a for e in rec.get("exposures") or []
+                        for a in e.get("addresses") or []}
+                missing = [d for d in h["domains"] if d not in have]
+                if not missing:
+                    p["state"] = "taken"
+                else:
+                    p["state"] = "ready"
+                    label = re.sub(r"[^a-z0-9-]", "-", h["domains"][0].split(".")[0])[:40]
+                    label = label.strip("-") or f"npm{h['id']}"
+                    p["command"] = (
+                        f"sudo oaap stacks expose {t['project']} --name {label} "
+                        f"--service {t['service']} --port {t['port']} "
+                        + " ".join(f"--address {d}" for d in missing))
+        out.append(p)
+    return out
+
+
+def check_address(host):
+    """An own address of an exposure: a full host name (RFC-0009 shape)."""
+    h = (host or "").lower().strip().rstrip(".")
+    if not HOST_RE.match(h):
+        raise StackRefused(f"'{host}' ist kein vollständiger Name (z. B. wiki.example.org)")
+    return h
+
+
+def port_holders(containers, ports=TAKE_PORTS):
+    """{port: [container names]} of the containers publishing `ports` on
+    the host, on any address."""
+    out = {p: [] for p in ports}
+    for c in containers or []:
+        for _cport, binds in ((c.get("HostConfig") or {}).get("PortBindings") or {}).items():
+            for b in binds or []:
+                try:
+                    hp = int((b or {}).get("HostPort") or 0)
+                except ValueError:
+                    continue
+                if hp in out and _name(c) not in out[hp]:
+                    out[hp].append(_name(c))
+    return out
+
+
+def switch_refusal(npm_names, holders, other_listeners, gateway_ports, proposals, leave=()):
+    """Why the switch of ports 80/443 to the gateway may not start, or ''.
+
+    The switch stops exactly NPM; it refuses when anything else holds a
+    port (another container, a process outside Docker), when the gateway
+    already holds them, and while a proposal that OAAP could take is
+    neither taken nor deliberately left (`leave`: NPM ids)."""
+    if not npm_names:
+        return "kein Nginx Proxy Manager auf diesem Rechner gefunden"
+    if set(TAKE_PORTS) <= {int(p) for p in gateway_ports if str(p).isdigit()}:
+        return "das Gateway hält 80 und 443 schon"
+    for p in TAKE_PORTS:
+        alien = [n for n in holders.get(p) or [] if n not in npm_names]
+        if alien:
+            return f"Port {p} hält auch {', '.join(alien)} -- nicht Nginx Proxy Manager"
+    if other_listeners:
+        return ("Ports 80/443 hält ein Prozess außerhalb von Docker: "
+                + ", ".join(sorted(other_listeners)))
+    left = {int(x) for x in leave or ()}
+    open_ = [p for p in proposals or []
+             if p["state"] in ("ready", "adopt", "foreign") and p["id"] not in left]
+    if open_:
+        # a host OAAP cannot take answers nowhere once NPM is stopped: that
+        # is said and decided, never found out afterwards
+        return ("noch nicht übernommen: "
+                + "; ".join(f"#{p['id']} {p['domains'][0]}" for p in open_)
+                + " -- übernehmen oder bewusst zurücklassen (--leave <nr>); "
+                  "was zurückbleibt, antwortet nach dem Wechsel nicht mehr")
+    return ""

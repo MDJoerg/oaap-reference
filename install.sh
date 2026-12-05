@@ -13,6 +13,8 @@
 #
 # Configuration via environment (all optional):
 #   OAAP_HTTP_PORT    HTTP port of the gateway         (default: 80)
+#   OAAP_HTTPS_PORT   HTTPS port of the gateway        (default: 443) -- another
+#                     one while Nginx Proxy Manager still holds 443 (RFC-0122 §8)
 #   OAAP_DATA_DIR     platform state & app directory   (default: /var/lib/oaap)
 #   OAAP_HOST         hostname/IP used in the setup URL (default: first local IP)
 #   OAAP_SERVER_MODE  1 = apply keep-awake without asking, 0 = skip
@@ -35,6 +37,7 @@ MODE="${1:-bootstrap}"
 RESTORE_FILE="${2:-}"
 OAAP_HTTP_PORT_EXPLICIT="${OAAP_HTTP_PORT:-}"
 OAAP_HTTP_PORT="${OAAP_HTTP_PORT:-80}"
+OAAP_HTTPS_PORT="${OAAP_HTTPS_PORT:-443}"
 OAAP_DATA_DIR="${OAAP_DATA_DIR:-/var/lib/oaap}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VERSION="$(cat "$SCRIPT_DIR/VERSION")"
@@ -500,6 +503,9 @@ if command -v ss >/dev/null 2>&1; then
   if ss -ltn "( sport = :$OAAP_HTTP_PORT )" 2>/dev/null | grep -q LISTEN; then
     errors+=("Port $OAAP_HTTP_PORT is already in use (set OAAP_HTTP_PORT to change it).")
   fi
+  if [ "$MODE" != "restore" ] && ss -ltn "( sport = :$OAAP_HTTPS_PORT )" 2>/dev/null | grep -q LISTEN; then
+    errors+=("Port $OAAP_HTTPS_PORT is already in use (set OAAP_HTTPS_PORT to change it; with Nginx Proxy Manager see 'oaap stacks npm').")
+  fi
 fi
 
 if [ "$MODE" = "restore" ]; then
@@ -667,6 +673,10 @@ INTERNAL_API_KEY=$INTERNAL_API_KEY
 STORE_SUPERUSER_PASSWORD=$STORE_SUPERUSER_PASSWORD
 BROKER_RELAY_KEY=$BROKER_RELAY_KEY
 EOF
+# RFC-0122 §8: beside Nginx Proxy Manager until `oaap stacks npm switch`
+if [ "$OAAP_HTTPS_PORT" != "443" ]; then
+  echo "OAAP_HTTPS_PORT=$OAAP_HTTPS_PORT" >> "$APP_DIR/.env"
+fi
 # I-68 (1): a kernel without MPTCP has no net.mptcp.enabled, and Docker
 # will not start a container that asks for it -- the gateway would never
 # come up. Nothing to switch off there; see docker-compose.yml.

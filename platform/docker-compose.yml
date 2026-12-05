@@ -34,7 +34,10 @@ services:
       # TLS for registered external hostnames (RFC-0005 level 3).
       # Always published; nothing answers for a name until
       # 'oaap external set' registers it. (No host firewall exists.)
-      - "443:443"
+      # OAAP_HTTPS_PORT (RFC-0122 stage 4): another host port while an
+      # existing reverse proxy (Nginx Proxy Manager) still holds 443;
+      # unset on every node that never moved -- 443 as always.
+      - "${OAAP_HTTPS_PORT:-443}:443"
       # RFC-0005 level 1: one gateway listener port per app instance.
       # OAAP_APP_PORT_BIND is unset on a plain node (all interfaces, as
       # always) and 127.0.0.1 on a node with the 'gateway-only' profile:

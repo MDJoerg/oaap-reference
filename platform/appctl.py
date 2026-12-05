@@ -26251,8 +26251,43 @@ def _gateway_leave(net, st):
                    capture_output=True, text=True)
 
 
+def stack_address_owner():
+    """{own address: (project, exposure name)} of every exposure."""
+    return {a: (k, e.get("name")) for k, rec in load_stacks().items()
+            for e in rec.get("exposures") or [] for a in e.get("addresses") or []}
+
+
+def check_stack_address(host, tid, reg=None):
+    """An own name for an exposure (stage 4: the names Nginx Proxy Manager
+    served) -- refused exactly where an instance's own name is: the
+    node's names, another tenant's domain, an edge route, a name another
+    instance or exposure holds."""
+    host = stacks.check_address(host)
+    ext = load_external()
+    if ext and (host == ext or host.endswith(f".{ext}")):
+        raise stacks.StackRefused(f"Namen unter {ext} vergibt OAAP selbst -- dafür "
+                                  "reicht --name")
+    tenants = load_tenants()
+    dtid, dom = place.domain_claim(host, tenants)
+    if dtid is not None and dtid != resolve_tenant(tid):
+        raise stacks.StackRefused(f"{host} liegt unter {dom}, der Domain eines anderen "
+                                  "Mandanten")
+    for r in load_edge():
+        if host == r["host"] or host.endswith(f".{r['host']}"):
+            raise stacks.StackRefused(f"{host} liegt unter der Edge-Route {r['host']}")
+    reg = load_registry() if reg is None else reg
+    for n, i in reg["instances"].items():
+        if host in instance_names(i):
+            raise stacks.StackRefused(f"{host} gehört schon der Instanz '{n}'")
+    if host in stack_address_owner():
+        k, e = stack_address_owner()[host]
+        raise stacks.StackRefused(f"{host} gehört schon der Freigabe '{e}' von '{k}'")
+    return host
+
+
 def stack_expose(project, name, service, port, access="tenant", roles=(),
-                 identity=False, confirm_public=False, who="root", role="root"):
+                 identity=False, confirm_public=False, who="root", role="root",
+                 addresses=()):
     _stacks_need(role)
     st = load_stacks()
     rec = st.get(project)
@@ -26262,6 +26297,11 @@ def stack_expose(project, name, service, port, access="tenant", roles=(),
     tid = rec["tenant"]
     if instance_name_taken(None, tid, name) or stack_name_taken(tid, name):
         raise stacks.StackRefused(name_taken_msg(name))
+    own = []
+    for a in addresses or ():
+        h = check_stack_address(a, tid)
+        if h not in own:
+            own.append(h)
     found, _ = found_stacks()
     service, port, access, roles = stacks.check_exposure(
         found.get(project), service, port, access, roles, confirm_public)
@@ -26271,6 +26311,8 @@ def stack_expose(project, name, service, port, access="tenant", roles=(),
     exp = {"name": name, "service": service, "container": fs["services"][service]["container"],
            "port": port, "network": net, "access": access, "roles": roles,
            "identity": bool(identity), "made": _iso_now(), "by": who}
+    if own:
+        exp["addresses"] = own
     rec.setdefault("exposures", []).append(exp)
     save_stacks(st)
     write_stacks_caddy()
@@ -26279,6 +26321,7 @@ def stack_expose(project, name, service, port, access="tenant", roles=(),
     audit_tenant("stack.exposed", tid, subject=project, who=who, role=role,
                  detail=f"{name} -> {service}:{port}, access {access}"
                         + (f" ({','.join(roles)})" if roles else "")
+                        + (f"; own names {', '.join(own)}" if own else "")
                         + (" -- WITHOUT LOGIN" if access == "public" else ""))
     return exp
 
@@ -26387,6 +26430,7 @@ def write_stacks_caddy():
     for key, rec, e in rows:
         tid = rec.get("tenant")
         hosts = instance_auto_hosts(e["name"], {"tenant": tid, "name": e["name"]}, ext)
+        hosts += [a for a in e.get("addresses") or [] if a not in hosts]
         route = [{"path": "/", "roles": stacks.route_roles(e)}]
         body = site_body(route, e["container"], e["port"], edge=edge, tenant=tid)
         if not e.get("identity"):
@@ -26436,6 +26480,7 @@ def stacks_view():
                         "open": (fs or {}).get("open", []),
                         "hosts": {e["name"]: instance_auto_hosts(
                             e["name"], {"tenant": rec.get("tenant"), "name": e["name"]})[:1]
+                            + list(e.get("addresses") or [])
                             for e in rec.get("exposures") or []}})
     others = [{"project": k, "state": stacks.stack_state(v), **v}
               for k, v in sorted(found.items()) if k not in st]
@@ -26444,7 +26489,7 @@ def stacks_view():
         if row["project"] in pv:
             row["portainer"] = pv[row["project"]]
     return {"adopted": adopted, "found": others, "singles": singles, "mark": stacks.MARK,
-            "portainer": pstate}
+            "portainer": pstate, "npm": npm_view(st)}
 
 
 # ------------------------------------------------- the eye (stage 3)
@@ -26673,6 +26718,53 @@ def _portainer_base(key, inst=None):
     return f"http://{ip}:{PORTAINER_PORT}" if ip else ""
 
 
+# base -> sha256 of the certificate an existing Portainer showed when it was
+# registered (stage 4): its own self-signed one, kept in its data volume.
+_PORTAINER_PINS = {}
+
+
+class PortainerPinError(OSError):
+    pass
+
+
+def _portainer_conf_base(conf):
+    """The address of the connected Portainer: the package's container, or
+    the URL of one that was already there (stage 4)."""
+    if conf.get("url"):
+        base = conf["url"].rstrip("/")
+        if conf.get("pin"):
+            _PORTAINER_PINS[base] = conf["pin"]
+        return base
+    return _portainer_base(conf.get("instance", ""))
+
+
+def _https_pinned(base, path, method, data, hdr, pin, timeout):
+    """One request to a self-signed https address whose certificate must be
+    the one pinned at registration -- no CA, but no stranger either."""
+    import hashlib
+    import http.client
+    import ssl
+    u = urllib.parse.urlsplit(base)
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    c = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=timeout, context=ctx)
+    try:
+        c.connect()
+        fp = hashlib.sha256(c.sock.getpeercert(binary_form=True)).hexdigest()
+        if fp != pin:
+            raise PortainerPinError("Portainer zeigt ein anderes Zertifikat als bei der "
+                                    "Anmeldung -- neu anmelden, wenn das gewollt ist")
+        c.request(method, (u.path.rstrip("/") + path) or "/", body=data, headers=hdr)
+        r = c.getresponse()
+        raw = r.read()
+        if r.status >= 400:
+            raise urllib.error.HTTPError(base + path, r.status, r.reason, r.headers, None)
+    finally:
+        c.close()
+    return raw
+
+
 def _portainer_call(base, path, method="GET", body=None, token="", jwt="", timeout=5):
     hdr = {"Accept": "application/json"}
     data = None
@@ -26683,9 +26775,13 @@ def _portainer_call(base, path, method="GET", body=None, token="", jwt="", timeo
         hdr["X-API-Key"] = token
     if jwt:
         hdr["Authorization"] = f"Bearer {jwt}"
-    req = urllib.request.Request(base + path, data=data, headers=hdr, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        raw = r.read()
+    pin = _PORTAINER_PINS.get(base) if base.startswith("https://") else ""
+    if pin:
+        raw = _https_pinned(base, path, method, data, hdr, pin, timeout)
+    else:
+        req = urllib.request.Request(base + path, data=data, headers=hdr, method=method)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
     return json.loads(raw) if raw else {}
 
 
@@ -26780,6 +26876,101 @@ def portainer_connect(ref, who="root"):
     return out
 
 
+def _local_docker_id():
+    r = subprocess.run(["docker", "info", "-f", "{{.ID}}"], capture_output=True, text=True)
+    return (r.stdout or "").strip() if r.returncode == 0 else ""
+
+
+def portainer_register(url, token, endpoint=None, who="root"):
+    """Stage 4 (RFC-0122 §8 "already there"): OAAP becomes a reader of a
+    Portainer it did not bring -- its address and an access token the
+    admin made in it. OAAP never asks for a Portainer password. The token
+    is checked, the environment that is THIS node's Docker is found by the
+    daemon's own id, and the token is kept in a file only root reads.
+    Plain http only to this machine itself; https with a self-signed
+    certificate is pinned to the certificate seen now. Returns lines."""
+    import hashlib
+    import ssl
+    if not has_profile("stacks"):
+        raise stacks.StackRefused("Dieser Knoten trägt das Profil 'stacks' nicht")
+    u = urllib.parse.urlsplit((url or "").strip())
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise stacks.StackRefused("Adresse: http(s)://<rechner>:<port>, z. B. "
+                                  "https://127.0.0.1:9443")
+    if u.scheme == "http" and u.hostname not in ("127.0.0.1", "localhost", "::1"):
+        raise stacks.StackRefused("http nur zu diesem Rechner selbst (127.0.0.1) -- "
+                                  "sonst ginge das Token offen durchs Netz; https nehmen")
+    token = (token or "").strip()
+    if not token:
+        raise stacks.StackRefused("kein Zugangs-Token (in Portainer: Mein Konto -> "
+                                  "Zugangs-Tokens -> Token hinzufügen)")
+    base = f"{u.scheme}://{u.netloc}{u.path.rstrip('/')}"
+    out, pin = [], ""
+    _PORTAINER_PINS.pop(base, None)
+    try:
+        status = _portainer_call(base, "/api/system/status")
+    except urllib.error.URLError as e:
+        if not isinstance(getattr(e, "reason", None), ssl.SSLError):
+            raise stacks.StackRefused(f"Portainer unter {base} antwortet nicht "
+                                      f"({type(e.reason).__name__})") from None
+        # its own self-signed certificate: pin what is seen now
+        try:
+            pem = ssl.get_server_certificate((u.hostname, u.port or 443), timeout=5)
+        except OSError as e2:
+            raise stacks.StackRefused(f"Zertifikat nicht lesbar ({type(e2).__name__})") from None
+        pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+        _PORTAINER_PINS[base] = pin
+        status = _portainer_call(base, "/api/system/status")
+        out.append("Portainer zeigt ein eigenes, selbst ausgestelltes Zertifikat; es ist "
+                   f"jetzt festgehalten (SHA-256 {pin[:16]}…{pin[-8:]}). Ein anderes "
+                   "Zertifikat wird abgelehnt.")
+    except (OSError, ValueError) as e:
+        raise stacks.StackRefused(f"Portainer unter {base} antwortet nicht "
+                                  f"({type(e).__name__})") from None
+    if not status.get("Version"):
+        raise stacks.StackRefused(f"{base} ist kein Portainer (keine Version in "
+                                  "/api/system/status)")
+    try:
+        eps = _portainer_call(base, "/api/endpoints", token=token) or []
+    except urllib.error.HTTPError as e:
+        _PORTAINER_PINS.pop(base, None)
+        raise stacks.StackRefused(f"Das Token wurde abgelehnt ({e.code})") from None
+    mine = _local_docker_id()
+    ep = None
+    if endpoint is not None:
+        ep = next((e for e in eps if str(e.get("Id")) == str(endpoint)), None)
+        if ep is None:
+            raise stacks.StackRefused(f"Portainer kennt keine Umgebung {endpoint}")
+    else:
+        for e in eps:
+            try:
+                info = _portainer_call(base, f"/api/endpoints/{e.get('Id')}/docker/info",
+                                       token=token, timeout=6)
+            except (OSError, ValueError):
+                continue
+            if mine and info.get("ID") == mine:
+                ep = e
+                break
+    if ep is None:
+        names = ", ".join(f"{e.get('Id')} {e.get('Name', '?')}" for e in eps) or "keine"
+        raise stacks.StackRefused("Keine Umgebung dieses Portainers ist die Docker-Instanz "
+                                  f"dieses Knotens (Umgebungen: {names}). Mit "
+                                  "--endpoint <nr> wählen, wenn das Token sie nicht "
+                                  "lesen darf.")
+    save_portainer({"url": base, "pin": pin, "endpoint": ep.get("Id"),
+                    "version": status.get("Version", ""), "token": token,
+                    "connected": _iso_now(), "by": who, "source": "existing"})
+    write_stacks_view()
+    audit_tenant("stack.adapter", ensure_default_tenant(), subject="portainer", who=who,
+                 role="server_admin",
+                 detail=f"existing Portainer {status.get('Version', '?')} at {base} "
+                        f"registered for reading (environment {ep.get('Id')})")
+    out.append(f"Portainer {status.get('Version', '?')} unter {base} angemeldet (Umgebung "
+               f"{ep.get('Name', '?')}, nur lesend). Das Token liegt in {PORTAINER_FILE} "
+               "(nur root). OAAP schreibt nichts in Portainer.")
+    return out
+
+
 _PORTAINER_CACHE = {}
 
 
@@ -26791,7 +26982,9 @@ def portainer_stacks():
         return {}, {}
     state = {"connected": True, "instance": conf.get("instance", ""),
              "version": conf.get("version", "")}
-    base = _portainer_base(conf.get("instance", ""))
+    if conf.get("url"):
+        state["url"] = conf["url"]
+    base = _portainer_conf_base(conf)
     if not base:
         return {}, {**state, "error": "Portainer läuft nicht"}
     try:
@@ -26815,9 +27008,272 @@ def portainer_definition(project):
     hit = pv.get(project)
     if not hit:
         raise stacks.StackRefused(f"Portainer kennt keinen Stack '{project}'")
-    base = _portainer_base(conf.get("instance", ""))
+    base = _portainer_conf_base(conf)
     f = _portainer_call(base, f"/api/stacks/{hit['id']}/file", token=conf["token"])
     return hit, str(f.get("StackFileContent") or "")
+
+
+# ------------------------------------- Nginx Proxy Manager (stage 4)
+#
+# RFC-0122 §8: an existing reverse proxy holds 80 and 443. OAAP reads its
+# proxy hosts from NPM's own data -- the SQLite database in its /data
+# mount, or the nginx files it writes -- never through its login, and
+# proposes an exposure for each host whose target is a container of a
+# stack here. Switching the ports over is the admin's one planned step
+# (`oaap stacks npm switch`): NPM stopped and kept from coming back by
+# itself, the gateway on 80/443, checked, and back by itself when the
+# check fails. `oaap stacks npm back` is the way back afterwards. These
+# two are the only changes OAAP makes to a foreign container besides the
+# backup's stop and start (§10.6), each in the audit log with its times.
+NPM_SWITCH_FILE = os.path.join(APPS_DIR, "stacks-npm-switch.json")
+
+
+def _npm_dir(c):
+    kind, src = stacks.npm_data_source(c)
+    if kind == "volume":
+        return _volume_mountpoint(src)
+    return src if kind == "bind" and os.path.isdir(src) else ""
+
+
+def npm_read(containers=None):
+    """{"containers": [...], "hosts": [...], "source": "sqlite|conf|",
+    "error"?} -- read-only: the database is copied before it is opened."""
+    import sqlite3
+    allc = docker_inspect_all() if containers is None else containers
+    npms = [c for c in allc if stacks.is_npm(c)]
+    out = {"containers": [stacks._name(c) for c in npms], "hosts": [], "source": ""}
+    if not npms:
+        return out
+    d = ""
+    for c in npms:
+        d = _npm_dir(c)
+        if d:
+            break
+    if not d:
+        out["error"] = "das Datenverzeichnis (/data) von NPM ist nicht lesbar"
+        return out
+    db = os.path.join(d, "database.sqlite")
+    if os.path.isfile(db):
+        tmp = tempfile.mkdtemp(prefix="oaap-npm-")
+        try:
+            for ext in ("", "-wal", "-shm"):
+                if os.path.isfile(db + ext):
+                    shutil.copy2(db + ext, os.path.join(tmp, "db.sqlite" + ext))
+            con = sqlite3.connect(f"file:{os.path.join(tmp, 'db.sqlite')}?mode=ro", uri=True)
+            con.row_factory = sqlite3.Row
+            try:
+                rows = [dict(r) for r in con.execute("SELECT * FROM proxy_host")]
+            finally:
+                con.close()
+            out["hosts"], out["source"] = stacks.npm_hosts_from_rows(rows), "sqlite"
+            return out
+        except (OSError, sqlite3.Error) as e:
+            out["error"] = f"Datenbank von NPM nicht lesbar ({type(e).__name__})"
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    confdir = os.path.join(d, "nginx", "proxy_host")
+    files = {}
+    try:
+        for fn in os.listdir(confdir):
+            with open(os.path.join(confdir, fn), encoding="utf-8", errors="replace") as f:
+                files[fn] = f.read()
+    except OSError:
+        pass
+    if files:
+        out["hosts"], out["source"] = stacks.npm_hosts_from_conf(files), "conf"
+        out.pop("error", None)
+    elif "error" not in out:
+        out["error"] = "weder Datenbank noch nginx-Dateien von NPM gefunden"
+    return out
+
+
+def npm_view(st=None, containers=None):
+    """What the CLI and the page show about NPM; {} without one."""
+    if not has_profile("stacks"):
+        return {}
+    allc = docker_inspect_all() if containers is None else containers
+    r = npm_read(allc)
+    if not r["containers"]:
+        return {}
+    npm_nets = sorted({n for c in allc if stacks.is_npm(c) for n in stacks._nets(c)})
+    addrs = [a for a in (lan_address(),) if a]
+    own = _own_container_names()
+    targets = {h["id"]: stacks.npm_target(h, allc, own, npm_nets, addrs) for h in r["hosts"]}
+    st = load_stacks() if st is None else st
+    sw = _read_json_file(NPM_SWITCH_FILE) or {}
+    return {**r, "proposals": stacks.npm_proposals(r["hosts"], targets, st),
+            "gateway_ports": list(gateway_ports()),
+            "switched": sw if sw.get("state") == "switched" else {}}
+
+
+def gateway_ports():
+    return (_read_platform_env("OAAP_HTTP_PORT") or "80",
+            _read_platform_env("OAAP_HTTPS_PORT") or "443")
+
+
+def set_gateway_ports(http, https):
+    """Publish the gateway on other host ports: .env, then ONLY the gateway
+    is recreated (open streams drop once). 443 is the default and is
+    written as no line, so a node that never moved stays as it was."""
+    _set_platform_env("OAAP_HTTP_PORT", str(http))
+    _set_platform_env("OAAP_HTTPS_PORT", None if str(https) == "443" else str(https))
+    _compose("up", "-d", "--no-deps", "gateway")
+
+
+def _other_listeners(ports=stacks.TAKE_PORTS):
+    """Processes outside Docker listening on `ports` (ss -ltnp)."""
+    flt = " or ".join(f"sport = :{p}" for p in ports)
+    r = subprocess.run(["ss", "-ltnpH", f"( {flt} )"], capture_output=True, text=True)
+    out = set()
+    for ln in (r.stdout or "").splitlines():
+        m = re.search(r'users:\(\("([^"]+)"', ln)
+        name = m.group(1) if m else "?"
+        if name != "docker-proxy":
+            out.add(name)
+    return out
+
+
+def _gateway_answers(port, host="", tries=20):
+    """True when the GATEWAY (Caddy) answers on 127.0.0.1:<port> -- not
+    whoever else still sits there."""
+    for _ in range(tries):
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/",
+                                         headers={"Host": host or "oaap-check.invalid"})
+            try:
+                with urllib.request.urlopen(req, timeout=3) as r:
+                    srv = r.headers.get("Server", "")
+            except urllib.error.HTTPError as e:
+                srv = e.headers.get("Server", "") if e.headers else ""
+            if "caddy" in srv.lower():
+                return True
+        except (OSError, ValueError):
+            pass
+        time.sleep(1)
+    return False
+
+
+def _npm_answers(port=80, tries=20):
+    for _ in range(tries):
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/",
+                                         headers={"Host": "oaap-check.invalid"})
+            try:
+                with urllib.request.urlopen(req, timeout=3) as r:
+                    srv = r.headers.get("Server", "")
+            except urllib.error.HTTPError as e:
+                srv = e.headers.get("Server", "") if e.headers else ""
+            if srv and "caddy" not in srv.lower():
+                return True
+        except (OSError, ValueError):
+            pass
+        time.sleep(1)
+    return False
+
+
+def _docker_restart_policy(name):
+    r = subprocess.run(["docker", "inspect", "-f", "{{.HostConfig.RestartPolicy.Name}}", name],
+                       capture_output=True, text=True)
+    return (r.stdout or "").strip() if r.returncode == 0 else ""
+
+
+def npm_switch(leave=(), who="root", role="root"):
+    """Ports 80/443 from NPM to the gateway, with the way back recorded
+    first and taken by itself when the gateway does not answer. Lines."""
+    _stacks_need(role)
+    allc = docker_inspect_all(strict=True)
+    if allc is None:
+        raise stacks.StackRefused("Docker antwortet nicht")
+    v = npm_view(containers=allc)
+    npm_names = v.get("containers") or []
+    gw = gateway_ports()
+    holders = stacks.port_holders(allc)
+    why = stacks.switch_refusal(npm_names, holders, _other_listeners(), gw,
+                                v.get("proposals") or [], leave)
+    if why:
+        raise stacks.StackRefused(why)
+    ports = {n: [p for p in stacks.TAKE_PORTS if n in holders.get(p, [])] for n in npm_names}
+    back = {"state": "switched", "at": _iso_now(), "by": who,
+            "gateway": {"http": gw[0], "https": gw[1]},
+            "npm": [{"name": n, "policy": _docker_restart_policy(n),
+                     "running": _container_running(n), "ports": ports[n]}
+                    for n in npm_names],
+            "left": sorted(int(x) for x in leave or ())}
+    _write_json_private(NPM_SWITCH_FILE, back)
+    out = []
+    for n in npm_names:
+        # `always` would bring NPM back on the next start of Docker, onto
+        # the ports the gateway now holds
+        subprocess.run(["docker", "update", "--restart=no", n], capture_output=True)
+        subprocess.run(["docker", "stop", n], capture_output=True)
+        out.append(f"NPM-Container {n} angehalten (Neustart-Regel war "
+                   f"'{next(x['policy'] for x in back['npm'] if x['name'] == n) or 'no'}', "
+                   "jetzt 'no').")
+    t0 = time.time()
+    taken = [d for p in v.get("proposals") or [] if p["state"] == "taken"
+             for d in p["domains"]]
+    ok = False
+    try:
+        set_gateway_ports(80, 443)
+        ok = _gateway_answers(80, taken[0] if taken else "")
+    except (subprocess.CalledProcessError, OSError) as e:
+        out.append(f"Gateway nicht neu gestartet ({type(e).__name__}).")
+    if not ok:
+        out.append("Das Gateway antwortet auf Port 80 nicht -- der Weg zurück läuft "
+                   "von selbst.")
+        out += npm_back(who=who, role=role, why="automatic: gateway did not answer")
+        audit_tenant("stack.npm-switch", ensure_default_tenant(), subject="npm", who=who,
+                     role=role, detail="switch to the gateway FAILED, taken back")
+        raise stacks.StackRefused("\n".join(out))
+    back["done"] = _iso_now()
+    back["seconds"] = round(time.time() - t0, 1)
+    _write_json_private(NPM_SWITCH_FILE, back)
+    write_stacks_view()
+    audit_tenant("stack.npm-switch", ensure_default_tenant(), subject="npm", who=who,
+                 role=role,
+                 detail=f"ports 80/443 from NPM ({', '.join(npm_names)}) to the gateway "
+                        f"(was {gw[0]}/{gw[1]}); left behind: "
+                        f"{', '.join('#' + str(x) for x in back['left']) or 'none'}")
+    out.append(f"Das Gateway hält jetzt 80 und 443 (vorher {gw[0]}/{gw[1]}); "
+               f"{back['seconds']} s ohne Antwort auf Port 80.")
+    out.append("Zurück: sudo oaap stacks npm back")
+    return out
+
+
+def npm_back(who="root", role="root", why="by hand"):
+    """The way back: the gateway on its recorded ports, NPM's restart policy
+    and running state as they were. Lines."""
+    _stacks_need(role)
+    sw = _read_json_file(NPM_SWITCH_FILE) or {}
+    if sw.get("state") != "switched":
+        raise stacks.StackRefused("kein Wechsel aufgezeichnet -- nichts zurückzunehmen")
+    out = []
+    g = sw.get("gateway") or {}
+    try:
+        set_gateway_ports(g.get("http") or "80", g.get("https") or "443")
+        out.append(f"Gateway wieder auf {g.get('http')}/{g.get('https')}.")
+    except (subprocess.CalledProcessError, OSError) as e:
+        out.append(f"WARNUNG: Gateway nicht umgestellt ({type(e).__name__}).")
+    for n in sw.get("npm") or []:
+        if n.get("policy"):
+            subprocess.run(["docker", "update", f"--restart={n['policy']}", n["name"]],
+                           capture_output=True)
+        if n.get("running"):
+            r = subprocess.run(["docker", "start", n["name"]], capture_output=True, text=True)
+            out.append(f"NPM-Container {n['name']} "
+                       + ("gestartet." if r.returncode == 0 else
+                          f"NICHT gestartet: {(r.stderr or '').strip()[:200]}"))
+    answers = _npm_answers(80) if any(n.get("running") and 80 in (n.get("ports") or [])
+                                      for n in sw.get("npm") or []) else None
+    if answers is not None:
+        out.append("NPM antwortet wieder auf Port 80." if answers
+                   else "WARNUNG: auf Port 80 antwortet kein NPM.")
+    sw.update({"state": "back", "back_at": _iso_now(), "back_by": who, "back_why": why})
+    _write_json_private(NPM_SWITCH_FILE, sw)
+    write_stacks_view()
+    audit_tenant("stack.npm-switch", ensure_default_tenant(), subject="npm", who=who,
+                 role=role, detail=f"way back to NPM ({why})")
+    return out
 
 
 def write_stacks_view():
@@ -26923,7 +27379,7 @@ def _stack_definition(project, conts, ddir):
     os.chmod(ddir, 0o700)
     conf = load_portainer()
     if conf.get("token"):
-        base = _portainer_base(conf.get("instance", ""))
+        base = _portainer_conf_base(conf)
         try:
             api = _portainer_call(base, "/api/stacks", token=conf["token"],
                                   timeout=6) if base else []
@@ -27285,7 +27741,9 @@ def cmd_stacks(args):
                 if not ps:
                     print("Kein Portainer verbunden.")
                 else:
-                    print(f"Portainer {ps.get('version')} (Instanz {ps.get('instance')}): "
+                    where = (f"unter {ps['url']}" if ps.get("url")
+                             else f"Instanz {ps.get('instance')}")
+                    print(f"Portainer {ps.get('version')} ({where}): "
                           + (ps.get("error") or f"{len(_pv)} Stack(s) bekannt"))
             elif sub_ == "password":
                 # at the machine, to root, on purpose: the local admin's
@@ -27303,6 +27761,16 @@ def cmd_stacks(args):
                              or ensure_default_tenant(), subject=key,
                              who=os.environ.get("SUDO_USER") or "root", role="server_admin",
                              detail="local admin password shown at the machine")
+            elif sub_ == "register":
+                tok = ""
+                if sys.stdin.isatty():
+                    tok = getpass.getpass("Zugangs-Token aus Portainer (wird nicht angezeigt): ")
+                else:
+                    tok = sys.stdin.readline()
+                for ln in portainer_register(args.instance, tok,
+                                             args.endpoint if args.endpoint else None,
+                                             who=os.environ.get("SUDO_USER") or "root"):
+                    print(ln)
             elif sub_ == "disconnect":
                 if os.path.exists(PORTAINER_FILE):
                     os.remove(PORTAINER_FILE)
@@ -27310,7 +27778,46 @@ def cmd_stacks(args):
                 print("Portainer-Adapter getrennt; das Token in Portainer bleibt, bis "
                       "Sie es dort löschen.")
             else:
-                raise stacks.StackRefused("portainer connect|status|password|disconnect")
+                raise stacks.StackRefused(
+                    "portainer connect|register|status|password|disconnect")
+            return
+        if args.action == "npm":
+            if os.geteuid() != 0:
+                raise stacks.StackRefused("nur als root (sudo)")
+            who = os.environ.get("SUDO_USER") or "root"
+            sub_ = args.project or "show"
+            if sub_ == "show":
+                v = npm_view()
+                if not v:
+                    print("Kein Nginx Proxy Manager auf diesem Rechner.")
+                    return
+                print(f"Nginx Proxy Manager: {', '.join(v['containers'])}; gelesen aus "
+                      f"{v.get('source') or '-'}"
+                      + (f" -- {v['error']}" if v.get("error") else ""))
+                print(f"Gateway auf {v['gateway_ports'][0]}/{v['gateway_ports'][1]}"
+                      + (f"; Ports gewechselt am {v['switched'].get('done', '?')}"
+                         if v.get("switched") else ""))
+                word = {"taken": "übernommen", "ready": "bereit", "adopt": "erst übernehmen",
+                        "foreign": "nicht übernehmbar", "off": "in NPM aus"}
+                for p in v.get("proposals") or []:
+                    t = p["target"]
+                    tgt = (f"{t['project']}/{t['service']}:{t['port']} ({t['via']})"
+                           if t["kind"] == "stack" else t.get("why", "?"))
+                    print(f"  #{p['id']} {', '.join(p['domains'])} -> {tgt}  "
+                          f"[{word.get(p['state'], p['state'])}]")
+                    for n in p["notes"]:
+                        print(f"      Hinweis: {n}")
+                    if p["command"]:
+                        print(f"      {p['command']}")
+            elif sub_ == "switch":
+                leave = [x for x in (args.leave or "").split(",") if x.strip()]
+                for ln in npm_switch(leave, who=who):
+                    print(ln)
+            elif sub_ == "back":
+                for ln in npm_back(who=who):
+                    print(ln)
+            else:
+                raise stacks.StackRefused("npm show|switch|back")
             return
         if args.action == "backup":
             who = os.environ.get("SUDO_USER") or "root"
@@ -27443,9 +27950,11 @@ def cmd_stacks(args):
         elif args.action == "expose":
             roles = [r.strip() for r in (args.roles or "").split(",") if r.strip()]
             e = stack_expose(args.project, args.expose_name, args.service, args.port,
-                             args.access, roles, args.identity, args.confirm_public, who=who)
+                             args.access, roles, args.identity, args.confirm_public, who=who,
+                             addresses=args.address or ())
             rec = load_stacks()[args.project]
             hosts = instance_auto_hosts(e["name"], {"tenant": rec["tenant"], "name": e["name"]})
+            hosts += e.get("addresses") or []
             print(f"Exposure '{e['name']}' -> {e['service']}:{e['port']} ({e['access']}), "
                   f"gateway joined {e['network']}.")
             print("  " + (hosts[0] if hosts else "no external name on this node"))
@@ -32493,6 +33002,9 @@ def check_instance_address(reg, name, inst, hostname):
     if host in owner:
         raise ValueError(f"{host} is already registered for instance "
                          f"'{owner[host]}'")
+    if host in stack_address_owner():
+        k, e = stack_address_owner()[host]
+        raise ValueError(f"{host} is the own name of exposure '{e}' of guest stack '{k}'")
     if not inst.get("routes") or not inst.get("svc_port"):
         raise ValueError(f"'{name}' predates route capture — reinstall it "
                          "once, then set its address")
@@ -51414,12 +51926,23 @@ def build_parser():
                               "tenant, names at the gateway (RFC-0122; profile 'stacks')")
     pgs.add_argument("action", choices=["list", "show", "adopt", "expose", "unexpose",
                                         "retire", "sweep", "definition", "portainer",
-                                        "backup", "restore"])
+                                        "backup", "restore", "npm"])
     pgs.add_argument("project", nargs="?", default="",
                      help="the Compose project name, as 'oaap stacks list' shows it; "
-                          "for 'portainer': connect | status | password | disconnect")
+                          "for 'portainer': connect | register | status | password | "
+                          "disconnect; for 'npm': show | switch | back")
     pgs.add_argument("instance", nargs="?", default="",
-                     help="for 'portainer connect|password': the Portainer instance")
+                     help="for 'portainer connect|password': the Portainer instance; "
+                          "for 'portainer register': its address, e.g. "
+                          "https://127.0.0.1:9443 (the token is read from stdin)")
+    pgs.add_argument("--endpoint", default="",
+                     help="for 'portainer register': the environment, when the token "
+                          "may not read Docker's id")
+    pgs.add_argument("--address", action="append", default=None,
+                     help="for 'expose': an own full name, e.g. wiki.example.org "
+                          "(repeat) -- the names Nginx Proxy Manager served")
+    pgs.add_argument("--leave", default="",
+                     help="for 'npm switch': NPM hosts left behind on purpose, e.g. 3,7")
     pgs.add_argument("--tenant", default="", help="for 'adopt': the one tenant (label)")
     pgs.add_argument("--title", default="", help="for 'adopt': a title for people")
     pgs.add_argument("--description", default="", help="for 'adopt': one sentence")

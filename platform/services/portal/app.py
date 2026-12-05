@@ -11496,11 +11496,35 @@ STACKS_BODY = """
 {% else %}
 <p class="muted">Stand {{ view.at or "noch nie" }} (jede Minute neu).</p>
 {% set ps = view.portainer or {} %}
-{% if ps %}<p>Portainer {{ ps.version }} (Instanz <code>{{ ps.instance }}</code>):
+{% if ps %}<p>Portainer {{ ps.version }} ({% if ps.url %}vorhanden, unter <code>{{ ps.url }}</code>{% else %}Instanz <code>{{ ps.instance }}</code>{% endif %}):
   {% if ps.error %}<span class="badge err">{{ ps.error }}</span>{% else %}verbunden, nur lesend{% endif %}</p>
 {% else %}<p class="muted">Kein Portainer verbunden — Paket <code>portainer</code> an der
   Maschine installieren (<code>--confirm-docker-socket</code>), dann
-  <code>sudo oaap stacks portainer connect &lt;instanz&gt;</code>.</p>{% endif %}
+  <code>sudo oaap stacks portainer connect &lt;instanz&gt;</code>; ein vorhandenes Portainer
+  mit einem Zugangs-Token: <code>sudo oaap stacks portainer register https://127.0.0.1:9443</code>.</p>{% endif %}
+{% set npm = view.npm or {} %}
+{% if npm %}
+<h2>Nginx Proxy Manager</h2>
+<p>{{ npm.containers|join(", ") }} — gelesen aus {{ {"sqlite": "seiner Datenbank", "conf": "seinen nginx-Dateien"}.get(npm.source, "nichts") }}
+  {% if npm.error %}<span class="badge err">{{ npm.error }}</span>{% endif %}.
+  Gateway auf {{ npm.gateway_ports[0] }}/{{ npm.gateway_ports[1] }}{% if npm.switched %}; Ports gewechselt am {{ npm.switched.done }}{% endif %}.</p>
+{% if npm.proposals %}
+<table class="grid">
+  <tr><th>#</th><th>Namen</th><th>Ziel</th><th>Stand</th></tr>
+  {% for p in npm.proposals %}
+  <tr><td>{{ p.id }}</td><td>{{ p.domains|join(", ") }}</td>
+    <td>{% if p.target.kind == "stack" %}{{ p.target.project }} / {{ p.target.service }}:{{ p.target.port }}
+        <br><span class="muted">über {{ p.target.via }}</span>{% else %}<span class="muted">{{ p.target.why }}</span>{% endif %}</td>
+    <td>{{ {"taken": "übernommen", "ready": "bereit", "adopt": "Stack erst übernehmen",
+            "foreign": "nicht übernehmbar", "off": "in NPM aus"}.get(p.state, p.state) }}
+      {% for n in p.notes %}<br><span class="muted">{{ n }}</span>{% endfor %}
+      {% if p.command %}<br><code>{{ p.command }}</code>{% endif %}</td></tr>
+  {% endfor %}
+</table>
+{% endif %}
+<p class="muted">Die Ports 80 und 443 wechseln in einem Schritt an der Maschine:
+  <code>sudo oaap stacks npm switch</code> — mit Weg zurück (<code>sudo oaap stacks npm back</code>).</p>
+{% endif %}
 <h2>Übernommen</h2>
 {% if view.adopted %}
 <table class="grid">
