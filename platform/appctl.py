@@ -6766,7 +6766,7 @@ def _read_file(path):
 # node already in the field, or every extension to the format becomes a
 # flag day for the whole fleet.
 MANIFEST_MAJOR = 0
-MANIFEST_MINOR = 25     # 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
+MANIFEST_MINOR = 26     # 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
                         # 0.3 adds data_model/contributes/consumes
                         # (RFC-0031 Schritt 2, oaap.data.model 0.1);
                         # 0.4 adds launchpad.group/embeddable
@@ -6860,7 +6860,10 @@ def instance_class(inst):
 # manifest naming anything not listed here is refused with a clear message
 # rather than installed half-understood. Empty on purpose: the names
 # reserved in RFC-0012 §8.3 land here as they are actually implemented.
-MANIFEST_FEATURES = set()
+# `docker_socket` (manifest 0.26, RFC-0122 §8): a node before it would
+# install the package without the socket and with the manifest's routes --
+# the package `portainer` names it, so such a node refuses instead.
+MANIFEST_FEATURES = {"docker_socket"}
 
 # --------------------------------------------- oaap.data.model (RFC-0031 §4/§5)
 #
@@ -17396,6 +17399,12 @@ def cmd_node(args):
                 die(f"cannot remove profile 'remote-access' — "
                     f"{len(open_wg)} wireguard access(es) still open. Close "
                     "them first: 'oaap app access close <id>'.")
+        if profile == "stacks":
+            held = [k for k, i in (load_registry().get("instances") or {}).items()
+                    if holds_socket(i)]
+            if held:
+                die(f"cannot remove profile 'stacks' — {', '.join(held)} holds the "
+                    "Docker socket. Remove it first: 'oaap app remove <name>'.")
         if profile == "stacks" and load_stacks():
             die(f"cannot remove profile 'stacks' — {len(load_stacks())} guest "
                 "stack(s) still adopted. Retire them first: 'oaap stacks retire "
@@ -18236,6 +18245,10 @@ def validate_manifest(m):
             # typo, and a typo must not decide whether a door opens.
             if "tun" in svc and not isinstance(svc["tun"], bool):
                 errs.append(f"services.{sname}.tun: true or false")
+            # Manifest 0.26 (runtime spec 2.46, RFC-0122 §8): the Docker
+            # socket for this one container -- the same rule as `tun`.
+            if "docker_socket" in svc and not isinstance(svc["docker_socket"], bool):
+                errs.append(f"services.{sname}.docker_socket: true or false")
         # Manifest 0.9 (RFC-0061 §3.2): same rule as `tun` -- a key is
         # minted for a literal true and nothing else.
         if "cases" in m:
@@ -26170,7 +26183,8 @@ def stack_adopt(project, tenant, title="", description="", who="root", role="roo
     if not tid or tid not in load_tenants():
         raise stacks.StackRefused("Unbekannter Mandant -- ein Stack gehört genau "
                                   "einem Mandanten (D4)")
-    st[project] = {"project": project, "adapter": "docker",
+    pv, _ps = portainer_stacks()
+    st[project] = {"project": project, "adapter": "portainer" if project in pv else "docker",
                    "title": (title or project)[:80], "description": description[:300],
                    "tenant": tid, "adopted": _iso_now(), "by": who, "exposures": []}
     save_stacks(st)
@@ -26375,7 +26389,200 @@ def stacks_view():
                             for e in rec.get("exposures") or []}})
     others = [{"project": k, "state": stacks.stack_state(v), **v}
               for k, v in sorted(found.items()) if k not in st]
-    return {"adopted": adopted, "found": others, "singles": singles, "mark": stacks.MARK}
+    pv, pstate = portainer_stacks() if found or st else ({}, {})
+    for row in adopted + others:
+        if row["project"] in pv:
+            row["portainer"] = pv[row["project"]]
+    return {"adopted": adopted, "found": others, "singles": singles, "mark": stacks.MARK,
+            "portainer": pstate}
+
+
+# ------------------------------------- the adapter `portainer` (reading)
+#
+# RFC-0122 §8, stage 1: Portainer brought along as the package `portainer`
+# (it holds the Docker socket, runtime 2.46). `oaap stacks portainer
+# connect <instance>` makes OAAP a reader of it: the local admin's
+# password comes from the instance's own secret, an access token is made
+# once and kept in a file only root reads (§10.7: never shown, never in a
+# log). From then on the view names, per stack, what Portainer knows:
+# its id, Git and commit, the NAMES of its variables. Never a value, and
+# nothing is ever written into Portainer except its own telemetry switch.
+STACKS_SECRETS_DIR = os.path.join(DATA_DIR, "data", "stacks")
+PORTAINER_FILE = os.path.join(STACKS_SECRETS_DIR, "portainer.json")
+PORTAINER_PW_KEY = "PORTAINER_ADMIN_PASSWORD"
+PORTAINER_PORT = 9000
+
+
+def load_portainer():
+    try:
+        with open(PORTAINER_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def save_portainer(d):
+    os.makedirs(STACKS_SECRETS_DIR, exist_ok=True)
+    os.chmod(STACKS_SECRETS_DIR, 0o700)
+    tmp = PORTAINER_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(d, f, indent=2)
+    os.replace(tmp, PORTAINER_FILE)
+
+
+def _portainer_base(key, inst=None):
+    """http://<address on the instance network>:9000 -- the host reaches
+    the container directly; Portainer publishes no port."""
+    inst = inst or load_registry()["instances"].get(key) or {}
+    cont = inst.get("container") or ""
+    ip = container_ip(cont, app_network(key)) if cont else ""
+    return f"http://{ip}:{PORTAINER_PORT}" if ip else ""
+
+
+def _portainer_call(base, path, method="GET", body=None, token="", jwt="", timeout=5):
+    hdr = {"Accept": "application/json"}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        hdr["Content-Type"] = "application/json"
+    if token:
+        hdr["X-API-Key"] = token
+    if jwt:
+        hdr["Authorization"] = f"Bearer {jwt}"
+    req = urllib.request.Request(base + path, data=data, headers=hdr, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+    return json.loads(raw) if raw else {}
+
+
+def _portainer_password(key, inst):
+    return (load_env(key, inst) or {}).get(PORTAINER_PW_KEY, "")
+
+
+def portainer_connect(ref, who="root"):
+    """Make OAAP a reader of the Portainer instance `ref`. Returns lines."""
+    if not has_profile("stacks"):
+        raise stacks.StackRefused("Dieser Knoten trägt das Profil 'stacks' nicht")
+    reg = load_registry()
+    key = resolve_instance_ref(reg, ref)[0] if ref else ""
+    inst = reg["instances"].get(key) or {}
+    if not inst or not holds_socket(inst):
+        raise stacks.StackRefused(f"'{ref}' ist keine Portainer-Instanz mit Docker-Socket "
+                                  "(sudo oaap app install portainer --confirm-docker-socket)")
+    out = []
+    pw = _portainer_password(key, inst)
+    if not pw:
+        entry = next((e for e in config_entries(key, inst) if e["key"] == PORTAINER_PW_KEY),
+                     None)
+        kind = gen_values.kind_of((entry or {}).get("generate"))
+        if not kind:
+            raise stacks.StackRefused(f"{PORTAINER_PW_KEY} ist leer und nicht erzeugbar")
+        apply_config(key, inst, {PORTAINER_PW_KEY: gen_values.generate(kind)})
+        out.append(f"{PORTAINER_PW_KEY} erzeugt; Portainer neu gestartet.")
+        inst = load_registry()["instances"][key]
+        pw = _portainer_password(key, inst)
+    base, status = "", None
+    for _ in range(30):
+        base = _portainer_base(key, inst)
+        if base:
+            try:
+                status = _portainer_call(base, "/api/system/status")
+                break
+            except (OSError, ValueError):
+                pass
+        time.sleep(2)
+    if status is None:
+        raise stacks.StackRefused("Portainer antwortet nicht (60 s) -- "
+                                  f"sudo docker logs {inst.get('container')}")
+    try:
+        jwt = _portainer_call(base, "/api/auth", "POST",
+                              {"username": "admin", "password": pw}).get("jwt", "")
+    except urllib.error.HTTPError as e:
+        raise stacks.StackRefused(
+            f"Anmeldung als 'admin' abgelehnt ({e.code}). Das Kennwort in "
+            "Portainer ist nicht mehr das der Instanz -- dann ein Zugangs-Token "
+            "in Portainer anlegen (Stufe 4: vorhandenes Portainer).") from None
+    me = _portainer_call(base, "/api/users/me", jwt=jwt)
+    # telemetry off: nothing about this node leaves it (RFC-0122 §7)
+    try:
+        cur = _portainer_call(base, "/api/settings", jwt=jwt)
+        if cur.get("EnableTelemetry"):
+            _portainer_call(base, "/api/settings", "PUT", {"EnableTelemetry": False}, jwt=jwt)
+            out.append("Telemetrie in Portainer ausgeschaltet.")
+    except (OSError, ValueError):
+        out.append("WARNUNG: Telemetrie-Schalter nicht lesbar.")
+    eps = _portainer_call(base, "/api/endpoints", jwt=jwt) or []
+    ep = next((e for e in eps if str(e.get("URL", "")).startswith("unix://")), None)
+    if ep is None:
+        raise stacks.StackRefused("Portainer kennt die Docker-Umgebung dieses Knotens "
+                                  "nicht (kein Endpoint unix://)")
+    old = load_portainer()
+    tok = _portainer_call(base, f"/api/users/{me.get('Id')}/tokens", "POST",
+                          {"password": pw, "description": "oaap stacks (reading)"}, jwt=jwt)
+    raw = tok.get("rawAPIKey", "")
+    if not raw:
+        raise stacks.StackRefused("Portainer hat kein Zugangs-Token ausgegeben")
+    save_portainer({"instance": key, "endpoint": ep.get("Id"),
+                    "version": status.get("Version", ""), "token": raw,
+                    "token_id": (tok.get("apiKey") or {}).get("id"),
+                    "connected": _iso_now(), "by": who})
+    if old.get("token_id") and old.get("instance") == key:
+        try:
+            _portainer_call(base, f"/api/users/{me.get('Id')}/tokens/{old['token_id']}",
+                            "DELETE", jwt=jwt)
+        except (OSError, ValueError):
+            pass
+    write_stacks_view()
+    owner = resolve_tenant(inst.get("tenant")) or ensure_default_tenant()
+    audit_tenant("stack.adapter", owner, subject=key, who=who, role="server_admin",
+                 detail=f"Portainer {status.get('Version', '?')} connected for reading "
+                        f"(environment {ep.get('Id')})")
+    out.append(f"Portainer {status.get('Version', '?')} verbunden (Umgebung "
+               f"{ep.get('Name', '?')}, nur lesend). Das Zugangs-Token liegt in "
+               f"{PORTAINER_FILE} (nur root).")
+    return out
+
+
+_PORTAINER_CACHE = {}
+
+
+def portainer_stacks():
+    """({project: summary}, state) -- state is {} when no adapter is
+    connected, else {connected, instance, version, error?}."""
+    conf = load_portainer()
+    if not conf.get("token") or not has_profile("stacks"):
+        return {}, {}
+    state = {"connected": True, "instance": conf.get("instance", ""),
+             "version": conf.get("version", "")}
+    base = _portainer_base(conf.get("instance", ""))
+    if not base:
+        return {}, {**state, "error": "Portainer läuft nicht"}
+    try:
+        api = _portainer_call(base, "/api/stacks", token=conf["token"], timeout=4)
+    except urllib.error.HTTPError as e:
+        return {}, {**state, "error": f"Portainer antwortet {e.code}"}
+    except (OSError, ValueError) as e:
+        return {}, {**state, "error": f"Portainer nicht erreichbar ({type(e).__name__})"}
+    return stacks.portainer_summary(api, conf.get("endpoint")), state
+
+
+def portainer_definition(project):
+    """The Compose file Portainer keeps for this stack, or raises."""
+    conf = load_portainer()
+    pv, state = portainer_stacks()
+    if not state:
+        raise stacks.StackRefused("Kein Portainer verbunden (sudo oaap stacks portainer "
+                                  "connect <instanz>)")
+    if state.get("error"):
+        raise stacks.StackRefused(state["error"])
+    hit = pv.get(project)
+    if not hit:
+        raise stacks.StackRefused(f"Portainer kennt keinen Stack '{project}'")
+    base = _portainer_base(conf.get("instance", ""))
+    f = _portainer_call(base, f"/api/stacks/{hit['id']}/file", token=conf["token"])
+    return hit, str(f.get("StackFileContent") or "")
 
 
 def write_stacks_view():
@@ -26388,9 +26595,97 @@ def write_stacks_view():
     _write_json_private(STACKS_VIEW_FILE, {"at": _iso_now(), **stacks_view()}, mode=0o644)
 
 
-def cmd_stacks(args):
-    """`oaap stacks list|show|adopt|expose|unexpose|retire|sweep` (RFC-0122)."""
+def stacks_job(req, actor, role):
+    """The portal's page `/stacks` (RFC-0122 stage 1) -> (ok, sentence).
+    The role comes from the ACTOR's own record, never from the request;
+    the same functions as `oaap stacks`, with every check they make."""
+    if role != "server_admin":
+        return False, "Gast-Stacks verwaltet der server_admin (RFC-0122 §10.2)."
+    op = str(req.get("op") or "")
+    a = req.get("args") if isinstance(req.get("args"), dict) else {}
+
+    def txt(k, mx=80):
+        return str(a.get(k) or "").strip()[:mx]
+
+    who = actor or "portal"
     try:
+        if op == "adopt":
+            rec = stack_adopt(txt("project"), txt("tenant", 40), txt("title"),
+                              txt("description", 300), who=who, role=role)
+            return True, (f"'{rec['project']}' übernommen für "
+                          f"{load_tenants()[rec['tenant']].get('label')}.")
+        if op == "expose":
+            roles = [r.strip() for r in txt("roles", 120).split(",") if r.strip()]
+            e = stack_expose(txt("project"), txt("name", 40), txt("service"),
+                             txt("port", 6), txt("access", 10) or "tenant", roles,
+                             bool(a.get("identity")), bool(a.get("confirm_public")),
+                             who=who, role=role)
+            return True, f"Freigabe '{e['name']}' → {e['service']}:{e['port']} ({e['access']})."
+        if op == "unexpose":
+            stack_unexpose(txt("project"), txt("name", 40), who=who, role=role)
+            return True, f"Freigabe '{txt('name', 40)}' entfernt."
+        if op == "retire":
+            stack_retire(txt("project"), who=who, role=role)
+            return True, f"'{txt('project')}' nicht mehr übernommen; der Stack läuft weiter."
+    except stacks.StackRefused as e:
+        return False, str(e)
+    return False, "Unbekannte Aktion."
+
+
+def cmd_stacks(args):
+    """`oaap stacks list|show|adopt|expose|unexpose|retire|sweep|definition|portainer`
+    (RFC-0122)."""
+    try:
+        if args.action == "portainer":
+            if os.geteuid() != 0:
+                raise stacks.StackRefused("nur als root (sudo)")
+            sub_ = args.project or "status"
+            if sub_ == "connect":
+                for ln in portainer_connect(args.instance or "",
+                                            who=os.environ.get("SUDO_USER") or "root"):
+                    print(ln)
+            elif sub_ == "status":
+                _pv, ps = portainer_stacks()
+                if not ps:
+                    print("Kein Portainer verbunden.")
+                else:
+                    print(f"Portainer {ps.get('version')} (Instanz {ps.get('instance')}): "
+                          + (ps.get("error") or f"{len(_pv)} Stack(s) bekannt"))
+            elif sub_ == "password":
+                # at the machine, to root, on purpose: the local admin's
+                # password lies in the instance's secrets (§5.3)
+                conf = load_portainer()
+                ref = args.instance or conf.get("instance", "")
+                reg = load_registry()
+                key = resolve_instance_ref(reg, ref)[0] if ref else ""
+                inst = reg["instances"].get(key) or {}
+                if not holds_socket(inst):
+                    raise stacks.StackRefused("Welche Portainer-Instanz? --instance <name>")
+                pw = _portainer_password(key, inst)
+                print(pw or "(leer)")
+                audit_tenant("stack.adapter", resolve_tenant(inst.get("tenant"))
+                             or ensure_default_tenant(), subject=key,
+                             who=os.environ.get("SUDO_USER") or "root", role="server_admin",
+                             detail="local admin password shown at the machine")
+            elif sub_ == "disconnect":
+                if os.path.exists(PORTAINER_FILE):
+                    os.remove(PORTAINER_FILE)
+                write_stacks_view()
+                print("Portainer-Adapter getrennt; das Token in Portainer bleibt, bis "
+                      "Sie es dort löschen.")
+            else:
+                raise stacks.StackRefused("portainer connect|status|password|disconnect")
+            return
+        if args.action == "definition":
+            hit, text = portainer_definition(args.project)
+            print(f"# Stack '{hit['name']}' (Portainer #{hit['id']}, {hit['status']})"
+                  + (f", Git {hit['git']['url']} {hit['git']['ref']} "
+                     f"{hit['git']['path']} @ {hit['git']['commit'][:12]}"
+                     if hit.get("git") else ""))
+            if hit.get("env"):
+                print("# Variablen (nur Namen): " + ", ".join(hit["env"]))
+            print(text)
+            return
         if args.action == "sweep":
             for k, n, net in stacks_heal():
                 print(f"{k}/{n}: gateway joined {net}")
@@ -26409,6 +26704,10 @@ def cmd_stacks(args):
                     raise stacks.StackRefused(f"Kein Stack '{args.project}'")
                 print(json.dumps(hit[0], indent=2, ensure_ascii=False))
                 return
+            ps = v.get("portainer") or {}
+            if ps:
+                print(f"Portainer {ps.get('version')} (Instanz {ps.get('instance')}): "
+                      + (ps.get("error") or "verbunden, nur lesend"))
             print(f"Adopted guest stacks ({stacks.MARK}):")
             for a in v["adopted"] or []:
                 print(f"  {a['project']:<20} {a['state']:<8} tenant {a['tenant_label']}"
@@ -27019,6 +27318,72 @@ def tun_refusal(m, inst, rehearsal, confirmed):
 TUN_MARK = "[needs: confirm-tun]"
 
 
+# Runtime spec 2.46 (RFC-0122 §8, §10.1): the Docker socket for one
+# container -- the package `portainer`. Whoever holds it is root on this
+# node, so: only with the profile `stacks`, only the command line can say
+# yes, never a rehearsal, and every route of such an instance is the
+# server_admin's (§5.3, §10.3), whatever the manifest says.
+DOCKER_SOCKET = "/var/run/docker.sock"
+SOCKET_ARGS = ["-v", f"{DOCKER_SOCKET}:{DOCKER_SOCKET}"]
+SOCKET_ROUTE_ROLES = ["server_admin"]
+
+
+def manifest_wants_socket(m):
+    return [sname for sname, svc in (m.get("services") or {}).items()
+            if isinstance(svc, dict) and svc.get("docker_socket") is True]
+
+
+def holds_socket(inst):
+    # the recorded service list only: the grant is never synthesised for
+    # an old flat record (and such a record may lack `image`)
+    return any(isinstance(s, dict) and s.get("docker_socket") is True
+               for s in ((inst or {}).get("services") or []))
+
+
+def socket_args(service, rehearsal=False):
+    """`docker run` flags for a recorded service's `docker_socket`: only
+    the literal True, never a rehearsal, never without the profile."""
+    if rehearsal or not isinstance(service, dict) \
+            or service.get("docker_socket") is not True:
+        return []
+    if not has_profile("stacks"):
+        return []
+    return list(SOCKET_ARGS)
+
+
+def socket_refusal(m, inst, rehearsal, confirmed):
+    """Why an install must stop before it builds anything, or ''."""
+    wanted = manifest_wants_socket(m)
+    if not wanted or rehearsal:
+        return ""
+    if not has_profile("stacks"):
+        return (f"'{m['app']['id']}' asks for the Docker socket (services."
+                f"{', services.'.join(wanted)}: docker_socket: true). That is "
+                "only possible on a node with the profile 'stacks' (sudo oaap "
+                "node add-profile stacks) -- without it no package may ask for "
+                "the socket (RFC-0122 §10.1). Nothing was built.")
+    if confirmed:
+        return ""
+    multi = len(m.get("services") or {}) > 1
+    held = {s.get("service", "") for s in instance_services(inst)
+            if s.get("docker_socket") is True} if inst else set()
+    if not [n for n in wanted if (n if multi else "") not in held]:
+        return ""
+    return (f"'{m['app']['id']}' asks for the Docker socket (services."
+            f"{', services.'.join(wanted)}: docker_socket: true). Whoever "
+            "controls that container controls every container on this node "
+            "and is root on it. Its door is the server_admin's only. Nothing "
+            "was built. Only the node's operator can accept this, from the "
+            "command line: install again with --confirm-docker-socket "
+            "(oaap.apps.runtime 2.46, RFC-0122 §8).")
+
+
+def socket_routes(routes):
+    """Every route of a socket-holding app, for the server_admin only --
+    never public, whatever the manifest says (§5.3)."""
+    return [{**r, "roles": list(SOCKET_ROUTE_ROLES)} for r in routes or []]
+
+
 def disk_grants_of(stored, inst=None):
     """(grants, instance id) of an instance, from the registry record first
     (the same reason as `resources`: the door must not decide). A
@@ -27220,6 +27585,8 @@ def recreate_instance_containers(name, services, storage, endpoints=None,
         # registry and of what the caller handed in, because a new
         # rehearsal has no registry record yet at its first creation.
         tun = tun_args(s, rehearsal=is_rehearsal(stored) or is_rehearsal(inst))
+        # runtime 2.46 (RFC-0122 §8): the socket grant, the same rule
+        tun = tun + socket_args(s, rehearsal=is_rehearsal(stored) or is_rehearsal(inst))
         # RFC-0059: a sleeping instance is re-made but NOT started -- this is
         # the one place every door passes, so a configuration save, a
         # redeploy or an update cannot wake it by accident.
@@ -32004,6 +32371,7 @@ def cmd_install(args):
                                else ""),
                 store_source=getattr(args, "store_source", "") or "",
                 confirms={"confirm_tun": getattr(args, "confirm_tun", False),
+                          "confirm_docker_socket": getattr(args, "confirm_docker_socket", False),
                           "confirm_administer": getattr(args, "confirm_administer", False)})
         except ArtifactRejected as e:
             die(str(e))
@@ -32209,6 +32577,14 @@ def _install_from_dir(pkg, args, source):
                           getattr(args, "confirm_tun", False))
         if why:
             die(why)
+        why = socket_refusal(m, inst, rehearsal,
+                             getattr(args, "confirm_docker_socket", False))
+        if why:
+            die(why)
+        if manifest_wants_socket(m):
+            # here, before the site file, the record and the tile's roles
+            # are made from it: one place, every reader downstream agrees
+            m["routes"] = socket_routes(m.get("routes"))
     if not is_artefact and not rehearsal:
         why = authz_admin_refusal(
             app["id"], authz_admin, _authz_admin_open(name),
@@ -32339,6 +32715,8 @@ def _install_from_dir(pkg, args, source):
                       "gets no tunnel (RFC-0060 D6) -- created without it.")
             else:
                 rec["tun"] = True
+        if svc.get("docker_socket") is True and not rehearsal:
+            rec["docker_socket"] = True
         services.append(rec)
 
     primary = services[0]
@@ -40984,6 +41362,8 @@ def install_artifact(name, zip_path, grant, channel="test", path="", origin="",
                                 # before 0.1.276: a ZIP package from a store
                                 # catalogue could never be confirmed.
                                 confirm_tun=bool((confirms or {}).get("confirm_tun")),
+                                confirm_docker_socket=bool(
+                                    (confirms or {}).get("confirm_docker_socket")),
                                 confirm_administer=bool((confirms or {}).get("confirm_administer")))
         try:
             _install_from_dir(pkg, ns, source)
@@ -45471,6 +45851,9 @@ def cmd_process_deploys(_args):
         elif action == "matter-seen":
             # RFC-0142 D7: „Lage gesehen“ -- the judgment is matter_seen_job's
             ok, msg = matter_seen_job(req, actor)
+        elif action == "stacks":
+            # RFC-0122 stage 1: the page `/stacks` -- the server_admin's only
+            ok, msg = stacks_job(req, actor, act_role)
         elif action == "gate-admin":
             # RFC-0135 stage 2: the page „Tore“. Role and tenant from the
             # ACTOR's record; the request carries a key's hash, never the key.
@@ -49091,6 +49474,12 @@ def build_parser():
                          "can create roles, collections, assignments and "
                          "mappings for that tenant (oaap.core.authorization "
                          "2.10)")
+    pi.add_argument("--confirm-docker-socket", dest="confirm_docker_socket",
+                    action="store_true",
+                    help="accept an app whose service declares docker_socket: "
+                         "true (the package portainer) -- that container controls "
+                         "Docker on this node; only with the profile 'stacks' "
+                         "(oaap.apps.runtime 2.46, RFC-0122 §8)")
     pi.add_argument("--confirm-tun", dest="confirm_tun", action="store_true",
                     help="accept an app whose service declares tun: true -- "
                          "that container gets /dev/net/tun and NET_ADMIN "
@@ -50292,9 +50681,12 @@ def build_parser():
                          help="guest stacks: foreign Compose projects adopted for one "
                               "tenant, names at the gateway (RFC-0122; profile 'stacks')")
     pgs.add_argument("action", choices=["list", "show", "adopt", "expose", "unexpose",
-                                        "retire", "sweep"])
+                                        "retire", "sweep", "definition", "portainer"])
     pgs.add_argument("project", nargs="?", default="",
-                     help="the Compose project name, as 'oaap stacks list' shows it")
+                     help="the Compose project name, as 'oaap stacks list' shows it; "
+                          "for 'portainer': connect | status | password | disconnect")
+    pgs.add_argument("instance", nargs="?", default="",
+                     help="for 'portainer connect|password': the Portainer instance")
     pgs.add_argument("--tenant", default="", help="for 'adopt': the one tenant (label)")
     pgs.add_argument("--title", default="", help="for 'adopt': a title for people")
     pgs.add_argument("--description", default="", help="for 'adopt': one sentence")

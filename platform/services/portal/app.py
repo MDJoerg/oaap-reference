@@ -11480,22 +11480,36 @@ def _require_sideload_admin():
 STACKS_BODY = """
 <h1>Gast-Stacks</h1>
 <p class="muted">{{ mark }}. Der Knoten liest, was Docker über fremde
-  Compose-Projekte meldet (RFC-0122). Übernehmen und Freigeben geschieht in
-  Stufe 1 an der Maschine: <code>sudo oaap stacks adopt &lt;projekt&gt; --tenant
-  &lt;mandant&gt;</code>, <code>sudo oaap stacks expose &lt;projekt&gt; --name
-  &lt;name&gt; --service &lt;dienst&gt; --port &lt;port&gt;</code>.</p>
+  Compose-Projekte meldet (RFC-0122). Ein übernommener Stack gehört genau einem
+  Mandanten; eine Freigabe gibt einem Dienst einen Namen hinter der Anmeldung.
+  In den Stack selbst schreibt OAAP nichts.</p>
+{% if msg %}<p class="ok">{{ msg }}</p>{% endif %}
+{% if err %}<p class="err">{{ err }}</p>{% endif %}
 {% if not on %}
 <p><span class="dot unknown"></span>Dieser Knoten trägt das Profil
   <code>stacks</code> nicht — über fremde Container wird nichts gelesen.</p>
 {% else %}
 <p class="muted">Stand {{ view.at or "noch nie" }} (jede Minute neu).</p>
+{% set ps = view.portainer or {} %}
+{% if ps %}<p>Portainer {{ ps.version }} (Instanz <code>{{ ps.instance }}</code>):
+  {% if ps.error %}<span class="badge err">{{ ps.error }}</span>{% else %}verbunden, nur lesend{% endif %}</p>
+{% else %}<p class="muted">Kein Portainer verbunden — Paket <code>portainer</code> an der
+  Maschine installieren (<code>--confirm-docker-socket</code>), dann
+  <code>sudo oaap stacks portainer connect &lt;instanz&gt;</code>.</p>{% endif %}
 <h2>Übernommen</h2>
 {% if view.adopted %}
 <table class="grid">
   <tr><th>Stack</th><th>Mandant</th><th>Zustand</th><th>Freigaben</th></tr>
   {% for a in view.adopted %}
   <tr><td><strong>{{ a.title }}</strong><br><span class="muted">{{ a.project }}</span>
-        {% if a.description %}<br>{{ a.description }}{% endif %}</td>
+        {% if a.description %}<br>{{ a.description }}{% endif %}
+        {% if a.portainer %}<br><span class="muted">Portainer #{{ a.portainer.id }}{% if a.portainer.git %},
+          Git {{ a.portainer.git.ref }} @ {{ a.portainer.git.commit[:12] }}{% endif %}{% if a.portainer.env %},
+          {{ a.portainer.env|length }} Variable(n){% endif %}</span>{% endif %}
+        <form method="post" action="/stacks/act" style="margin-top:.4em">
+          <input type="hidden" name="op" value="retire"><input type="hidden" name="project" value="{{ a.project }}">
+          <label class="checkline"><input type="checkbox" name="confirm" value="1"> wirklich</label>
+          <button>Nicht mehr übernehmen</button></form></td>
       <td>{{ a.tenant_label }}</td>
       <td>{{ state_de.get(a.state, a.state) }}</td>
       <td>{% for e in a.exposures %}
@@ -11503,8 +11517,29 @@ STACKS_BODY = """
           {% if e.access == 'public' %}<span class="badge err">ohne Anmeldung</span>
           {% elif e.access == 'roles' %}<span class="badge">{{ e.roles|join(', ') }}</span>
           {% else %}<span class="badge">Mandant</span>{% endif %}
-          {% for h in a.hosts.get(e.name, []) %}<br><a href="https://{{ h }}/">{{ h }}</a>{% endfor %}<br>
-        {% else %}<span class="muted">keine</span>{% endfor %}</td></tr>
+          {% for h in a.hosts.get(e.name, []) %}<br><a href="https://{{ h }}/">{{ h }}</a>{% endfor %}
+          <form method="post" action="/stacks/act" style="display:inline">
+            <input type="hidden" name="op" value="unexpose"><input type="hidden" name="project" value="{{ a.project }}">
+            <input type="hidden" name="name" value="{{ e.name }}"><button>entfernen</button></form><br>
+        {% else %}<span class="muted">keine</span>{% endfor %}
+        {% if a.services %}
+        <details><summary>Dienst freigeben</summary>
+        <form method="post" action="/stacks/act">
+          <input type="hidden" name="op" value="expose"><input type="hidden" name="project" value="{{ a.project }}">
+          <label>Name <input name="name" required pattern="[a-z0-9-]{1,40}" placeholder="z. B. wiki"></label>
+          <label>Dienst <select name="service">{% for n in a.services %}<option>{{ n }}</option>{% endfor %}</select></label>
+          <label>Port im Stack <input name="port" required inputmode="numeric" size="6" placeholder="80"></label>
+          <label>Zugang <select name="access">
+            <option value="tenant">alle Angemeldeten des Mandanten</option>
+            <option value="roles">nur Rollen …</option>
+            <option value="public">öffentlich, ohne Anmeldung</option></select></label>
+          <label>Rollen <input name="roles" placeholder="admin,keyuser"></label>
+          <label class="checkline"><input type="checkbox" name="identity" value="1">
+            Identität der Person an den Dienst geben</label>
+          <label class="checkline"><input type="checkbox" name="confirm_public" value="1">
+            Ja, öffentlich — jeder im Internet erreicht den Dienst</label>
+          <button>Freigeben</button></form></details>
+        {% endif %}</td></tr>
   {% endfor %}
 </table>
 {% else %}<p class="muted">Noch kein Stack übernommen.</p>{% endif %}
@@ -11512,14 +11547,20 @@ STACKS_BODY = """
 <p class="muted">Mit ihnen geschieht nichts: kein Name, keine Sicherung.</p>
 {% if view.found %}
 <table class="grid">
-  <tr><th>Projekt</th><th>Zustand</th><th>Dienste</th><th>Volumes</th></tr>
+  <tr><th>Projekt</th><th>Zustand</th><th>Dienste</th><th>Volumes</th><th>Übernehmen</th></tr>
   {% for f in view.found %}
   <tr><td>{{ f.project }}
         {% if f.open %}<br><span class="badge err">offen am Gateway vorbei</span>
         <span class="muted">{{ f.open|join(', ') }}</span>{% endif %}</td>
       <td>{{ state_de.get(f.state, f.state) }}</td>
       <td>{% for n, sv in f.services.items() %}{{ n }} <span class="muted">({{ sv.image }})</span><br>{% endfor %}</td>
-      <td>{{ f.volumes|join(', ') }}</td></tr>
+      <td>{{ f.volumes|join(', ') }}
+        {% if f.portainer %}<br><span class="muted">Portainer #{{ f.portainer.id }}</span>{% endif %}</td>
+      <td><form method="post" action="/stacks/act">
+        <input type="hidden" name="op" value="adopt"><input type="hidden" name="project" value="{{ f.project }}">
+        <select name="tenant">{% for t in tenants %}<option>{{ t }}</option>{% endfor %}</select>
+        <input name="title" placeholder="Titel" size="14">
+        <button>Übernehmen</button></form></td></tr>
   {% endfor %}
 </table>
 {% else %}<p class="muted">Keine fremden Compose-Projekte.</p>{% endif %}
@@ -11536,7 +11577,43 @@ def stacks_page():
     if "server_admin" not in caller_roles():
         return "Zugriff verweigert: Gast-Stacks verwaltet der server_admin (RFC-0122).", 403
     return page(STACKS_BODY, "Gast-Stacks", "store", on="stacks" in node_profiles(),
-                view=_stacks_json(STACKS_VIEW_FILE), mark=stacks.MARK, state_de=STATE_DE)
+                view=_stacks_json(STACKS_VIEW_FILE), mark=stacks.MARK, state_de=STATE_DE,
+                tenants=sorted(t.get("label") for t in load_tenants().values()
+                               if t.get("label")),
+                msg=request.args.get("ok", ""), err=request.args.get("err", ""))
+
+
+STACKS_OPS = ("adopt", "expose", "unexpose", "retire")
+STACKS_WAIT_SECONDS = 60
+
+
+@app.post("/stacks/act")
+def stacks_act():
+    """RFC-0122 stage 1: adopt, expose, remove, retire -- from the page.
+    The host judges the role again from the actor's own record."""
+    if "server_admin" not in caller_roles():
+        return "Zugriff verweigert: Gast-Stacks verwaltet der server_admin (RFC-0122).", 403
+    if not _same_origin():
+        return "Formular von fremder Seite abgewiesen.", 403
+    f = request.form
+    op = f.get("op", "")
+    if op not in STACKS_OPS:
+        return redirect("/stacks?err=" + quote("Unbekannte Aktion."), code=303)
+    if op == "retire" and not f.get("confirm"):
+        return redirect("/stacks?err=" + quote("Bitte „wirklich“ ankreuzen."), code=303)
+    args = {k: str(f.get(k, "")).strip()[:300] for k in
+            ("project", "tenant", "title", "description", "name", "service", "port",
+             "access", "roles")}
+    args["identity"] = bool(f.get("identity"))
+    args["confirm_public"] = bool(f.get("confirm_public"))
+    res = _queue_and_wait("", {"action": "stacks", "op": op, "args": args},
+                          STACKS_WAIT_SECONDS)
+    if res is None:
+        return redirect("/stacks?err=" + quote(
+            "Der Knoten hat noch nicht geantwortet — bitte gleich neu laden."), code=303)
+    if not res.get("ok"):
+        return redirect("/stacks?err=" + quote(res.get("message") or "abgewiesen"), code=303)
+    return redirect("/stacks?ok=" + quote(res.get("message") or "erledigt"), code=303)
 
 
 @app.get("/sideload")

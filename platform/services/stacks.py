@@ -209,3 +209,39 @@ def stack_state(found_stack):
     if any(s == "running" for s in states):
         return "partial"
     return "down"
+
+
+# ------------------------------------------------ the adapter `portainer`
+#
+# Reading only (RFC-0122 §8, stage 1): what Portainer knows that Docker
+# does not -- the stack's id, whether it comes from Git and from which
+# commit, and the NAMES of its variables. A variable's value is a secret
+# (§10.7): it never leaves this function. Portainer names a stack; Compose
+# runs it as the project of the same name in lower case.
+
+def portainer_summary(api_stacks, endpoint_id=None):
+    """{project: {...}} from Portainer's `GET /api/stacks`. Stacks of
+    another environment (another Docker) are left out: they are not on
+    this node."""
+    out = {}
+    for s in api_stacks or []:
+        if not isinstance(s, dict) or not s.get("Name"):
+            continue
+        if endpoint_id is not None and s.get("EndpointId") != endpoint_id:
+            continue
+        git = s.get("GitConfig") or None
+        out[str(s["Name"]).lower()] = {
+            "id": s.get("Id"),
+            "name": str(s["Name"]),
+            # 1 active, 2 inactive (stopped in Portainer)
+            "status": {1: "active", 2: "inactive"}.get(s.get("Status"), "?"),
+            "git": ({"url": str(git.get("URL") or ""),
+                     "ref": str(git.get("ReferenceName") or ""),
+                     "path": str(git.get("ConfigFilePath") or ""),
+                     "commit": str(git.get("ConfigHash") or "")[:40]}
+                    if isinstance(git, dict) and git.get("URL") else None),
+            "env": sorted(str(e.get("name")) for e in (s.get("Env") or [])
+                          if isinstance(e, dict) and e.get("name")),
+            "updated": s.get("UpdateDate") or s.get("CreationDate") or 0,
+        }
+    return out
