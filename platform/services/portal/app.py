@@ -6294,12 +6294,15 @@ STACKS_FILE = "/apps-registry/stacks.json"
 STACKS_VIEW_FILE = "/apps-registry/stacks-view.json"
 
 
-def _read_json(path):
+def _stacks_json(path):
+    """{} when absent or broken -- NOT the module's _read_json (that one
+    answers None, and a missing view must never break the launchpad)."""
     try:
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
+            d = json.load(f)
     except (OSError, ValueError):
         return {}
+    return d if isinstance(d, dict) else {}
 
 
 def guest_stack_tiles(user_roles, host_tenant, user_tenant, is_server_admin, ext):
@@ -6310,10 +6313,10 @@ def guest_stack_tiles(user_roles, host_tenant, user_tenant, is_server_admin, ext
     if "stacks" not in node_profiles() or not ext:
         return []
     states = {a.get("project"): a.get("state")
-              for a in (_read_json(STACKS_VIEW_FILE).get("adopted") or [])}
+              for a in (_stacks_json(STACKS_VIEW_FILE).get("adopted") or [])}
     tenants = load_tenants()
     out = []
-    for key, rec in sorted((_read_json(STACKS_FILE).get("stacks") or {}).items()):
+    for key, rec in sorted((_stacks_json(STACKS_FILE).get("stacks") or {}).items()):
         tid = resolve_tenant(rec.get("tenant")) or ""
         if host_tenant is not None and tid != host_tenant:
             continue
@@ -11533,7 +11536,7 @@ def stacks_page():
     if "server_admin" not in caller_roles():
         return "Zugriff verweigert: Gast-Stacks verwaltet der server_admin (RFC-0122).", 403
     return page(STACKS_BODY, "Gast-Stacks", "store", on="stacks" in node_profiles(),
-                view=_read_json(STACKS_VIEW_FILE), mark=stacks.MARK, state_de=STATE_DE)
+                view=_stacks_json(STACKS_VIEW_FILE), mark=stacks.MARK, state_de=STATE_DE)
 
 
 @app.get("/sideload")

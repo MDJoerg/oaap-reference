@@ -234,6 +234,12 @@ ok("... und nichts am Stack selbst angefasst (kein stop/rm/label)",
    not any(c[:2] in (["docker", "stop"], ["docker", "rm"], ["docker", "label"])
            for c in DOCKER["calls"]), [c for c in DOCKER["calls"] if c[1] not in ("ps", "inspect")])
 ok("Protokoll: ausgemustert", TA[-1][0][:2] == ("stack.retired", "t-k"))
+a.write_stacks_view()
+with contextlib.redirect_stdout(io.StringIO()):
+    a.cmd_node(types.SimpleNamespace(action="remove-profile", profile="stacks"))
+ok("Profil entfernt: auch die Ansicht für das Portal ist weg (auf oaap-test gemessen)",
+   not os.path.exists(a.STACKS_VIEW_FILE))
+a.save_profiles(["stacks"])
 
 print("\n--- Label am App-Container (§1.5 M5)")
 src = open(os.path.join(HERE, "..", "platform", "appctl.py"), encoding="utf-8").read()

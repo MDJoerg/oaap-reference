@@ -12940,7 +12940,10 @@ def _app_server_lights(doc, chosen, read_list):
     MCP gateway now, or ''} for each `server_light` item of an app's
     template -- read from the gateway's setup door (`GET ?kind=server_light`).
     A platform template names its server literally (`twin`, D16 amended
-    2026-11-22); an app's template names it by the app's key."""
+    2026-11-22) or by a need's key (`{vg_key}`, D15: one template over
+    several apps, each source with its own light); an app's template names
+    it by the app's key. An item whose light is a constant (`green`) asks
+    nothing and is left out."""
     app_key = (chosen.get(app_templates.APP_NEED) or {}).get("key", "")
     out = {}
     for st in doc.get("steps") or []:
@@ -12950,9 +12953,17 @@ def _app_server_lights(doc, chosen, read_list):
         for it in st.get("items") or []:
             if not isinstance(it, dict) or it.get("kind") != "server_light":
                 continue
-            pname = str(it.get("light") or "").strip("{}")
+            light = str(it.get("light") or "")
+            if not (light.startswith("{") and light.endswith("}")):
+                continue
+            pname = light.strip("{}")
             sid = str(it.get("id") or "")
-            own = app_key if sid.startswith("{") else sid
+            own = sid
+            if sid.startswith("{"):
+                ref = sid.strip("{}")
+                need = (ref[:-len(tenant_recipe.KEY_SUFFIX)]
+                        if ref.endswith(tenant_recipe.KEY_SUFFIX) else "")
+                own = (chosen.get(need) or {}).get("key", "") if need in chosen else app_key
             cur = ""
             if gw.get("key") and not gw.get("install") and own:
                 got = read_list(gw["key"], "server_light")
@@ -17391,6 +17402,10 @@ def cmd_node(args):
                 "<project>'.")
         save_profiles([p for p in profiles if p != profile])
         print(f"Node profile '{profile}' removed.")
+        if profile == "stacks":
+            # without the profile nothing about foreign containers is
+            # kept either (§10.1) -- measured left behind on oaap-test
+            write_stacks_view()
         if profile == "gateway-only":
             if apply_gateway_only(False):
                 print("The gateway was recreated: ports 8100-8199 answer on "
