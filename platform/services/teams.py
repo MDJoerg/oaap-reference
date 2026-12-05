@@ -67,6 +67,14 @@ def owner_error(owner):
     return ""
 
 
+def owner_login(label, owner):
+    """Der Login im Produkt: Personen aus dem Realm heißen auf der Plattform
+    `<mandant>.<name>`, im Produkt (Forgejo: preferred_username) nur `<name>`
+    -- gemessen 05.12.2026 an ws375. Beide Schreibweisen führen zur Person."""
+    o = str(owner or "").strip()
+    return o[len(label) + 1:] if label and o.startswith(label + ".") else o
+
+
 def area_name(label, slug=""):
     """Der Name im Produkt: der Mandant selbst oder `<mandant>-<kurzname>` (D5)."""
     return f"{label}-{slug}" if slug else label

@@ -55,6 +55,10 @@ ok("kein fremdes Präfix (§7.2)",
    teams.name_error("pxx", "pxx", []) == "" and teams.name_error("pxx", "pxx-a", ["a"]) == ""
    and teams.name_error("pxx", "pxx-b", ["a"]) and teams.name_error("pxx", "pxy", ["a"])
    and teams.name_error("pxx", "abc-a", ["a"]))
+ok("Owner: Realm-Person mit Mandantenpräfix wird zum Login im Produkt",
+   teams.owner_login("ws375", "ws375.anna375") == "anna375"
+   and teams.owner_login("ws375", "anna375") == "anna375"
+   and teams.owner_login("ws375", "ws3751.x") == "ws3751.x")
 ok("Gruppe im Realm /Teams/<kurzname> (D8)", teams.group_path("vertrieb") == "/Teams/vertrieb")
 ok("Owner ist ein Login", teams.owner_error("anna") == "" and teams.owner_error("a b")
    and teams.owner_error(""))

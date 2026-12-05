@@ -20149,7 +20149,7 @@ def tenant_org_apply(tid, op, args, who="root", role="root"):
     if op == "team":
         slug = str(args.get("slug") or "").strip().lower()
         title = str(args.get("title") or "").strip()
-        owner = str(args.get("owner") or "").strip()
+        owner = teams.owner_login(label, args.get("owner"))
         bad = (teams.slug_error(label, slug) or teams.title_error(title)
                or teams.owner_error(owner))
         if not bad and teams.team_of(org, slug):
@@ -20197,7 +20197,7 @@ def tenant_org_apply(tid, op, args, who="root", role="root"):
                 return False, f"Ein Team „{slug}“ gibt es nicht."
             owner, title = team.get("owner") or "", team.get("title") or slug
         else:
-            owner = str(args.get("owner") or "").strip() or org["company"]["owner"]
+            owner = teams.owner_login(label, args.get("owner")) or org["company"]["owner"]
             title = t.get("name") or label
         name = teams.area_name(label, slug)
         bad = (teams.owner_error(owner)
