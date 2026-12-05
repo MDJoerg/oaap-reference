@@ -100,6 +100,8 @@ import site_stats  # noqa: E402
 # RFC-0144 stage 2: a tenant's short-link counts over time.
 import shortlinks_stats  # noqa: E402
 import shortlinks_watch  # noqa: E402
+# RFC-0131: the company and the teams of a tenant -- rules, shared with the portal.
+import teams  # noqa: E402
 # RFC-0141: the site check -- rules and store, shared with the portal.
 import site_check  # noqa: E402
 # RFC-0143: people bound to an instance -- the rule, shared with the portal.
@@ -14105,6 +14107,9 @@ def cmd_tenant(args):
     if args.action == "shortlinks":
         return _tenant_shortlinks_cli(args)
 
+    if args.action == "org":
+        return _tenant_org_cli(args)
+
     if args.action == "templates":
         return _tenant_templates_cli(args)
 
@@ -20059,6 +20064,200 @@ def _tenant_shortlinks_cli(args):
     if not ok:
         die(msg)
     print(msg)
+
+
+# RFC-0131: the company and the teams of a tenant, as areas (organisations)
+# in its store systems. The page "Organisation" in the portal (D2) is the
+# tenant_admin's (D3); the portal sits on no app network, so the node reads
+# the products into a view (org-view.json -- after every change and on "Neu
+# lesen", never on a timer) and acts through the spool (`tenant-org`). A store
+# system takes part when its setup door knows the kind `area` (forgejo
+# 15.0.11+oaap.3). The platform keeps what the page shows and no members (D1).
+ORG_VIEW = os.path.join(APPS_DIR, "org-view.json")
+ORG_OPS = ("team", "area", "refresh")
+
+
+def org_candidates(tid):
+    """The tenant's production instances with a store connector and a setup
+    door -- whether the door knows `area` is asked when the view is read."""
+    reg = load_registry()["instances"]
+    return [(k, i) for k, i in sorted(reg.items())
+            if instance_tenant_ref(i) == tid and setup_door(i) and mcp_store_kind(i)
+            and i.get("channel") == "production" and not is_rehearsal(i)]
+
+
+def org_view_read():
+    try:
+        with open(ORG_VIEW, encoding="utf-8") as f:
+            v = json.load(f)
+        return v if isinstance(v, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _org_read_system(label, key, inst):
+    """One store system as the page shows it, or None when its setup door
+    does not know the kind `area`."""
+    doc, why = setup_call(key, inst, "GET", actor="oaap")
+    if why:
+        return {"name": instance_name(key, inst), "read": _iso_now(), "error": why, "items": []}
+    if "area" not in (doc.get("kinds") or []):
+        return None
+    doc, why = setup_call(key, inst, "GET", query="kind=area", actor="oaap")
+    return {"name": instance_name(key, inst), "read": _iso_now(), "error": why or "",
+            "items": [] if why else teams.own_items(label, doc.get("items"))}
+
+
+def org_view_write(only=None):
+    view = org_view_read()
+    parts = view.get("tenants") if isinstance(view.get("tenants"), dict) else {}
+    for tid, t in load_tenants().items():
+        if only and tid != only:
+            continue
+        label = t.get("label") or ""
+        systems = {}
+        for key, inst in org_candidates(tid):
+            got = _org_read_system(label, key, inst)
+            if got is not None:
+                systems[key] = got
+        parts[tid] = {"read": _iso_now(), "systems": systems}
+    if not only:
+        parts = {k: v for k, v in parts.items() if k in load_tenants()}
+    os.makedirs(APPS_DIR, exist_ok=True)
+    tmp = ORG_VIEW + ".tmp"
+    # 0600: names and owners are the tenant's; the portal reads as root
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"v": 1, "written": _iso_now(), "tenants": parts}, f)
+    os.replace(tmp, ORG_VIEW)
+
+
+def tenant_org_apply(tid, op, args, who="root", role="root"):
+    """The page "Organisation" (RFC-0131 §4) and nothing else writes here.
+    (ok, sentence). `args`: team -- slug, title, owner; area -- instance,
+    team ('' = the company), owner (the company's first owner; a team has
+    its own); refresh -- nothing."""
+    tenants = load_tenants()
+    t = tenants.get(tid)
+    if not t:
+        return False, "no such tenant"
+    label = t.get("label") or ""
+    org = teams.org_of(t)
+    if op == "refresh":
+        org_view_write(only=tid)
+        return True, "Neu gelesen."
+    if op == "team":
+        slug = str(args.get("slug") or "").strip().lower()
+        title = str(args.get("title") or "").strip()
+        owner = str(args.get("owner") or "").strip()
+        bad = (teams.slug_error(label, slug) or teams.title_error(title)
+               or teams.owner_error(owner))
+        if not bad and teams.team_of(org, slug):
+            bad = f"Ein Team „{slug}“ gibt es in diesem Mandanten schon."
+        if not bad and len(org["teams"]) >= teams.MAX_TEAMS:
+            bad = f"Mehr als {teams.MAX_TEAMS} Teams nimmt die Seite nicht."
+        if bad:
+            audit_tenant("tenant.org", tid, f"team {slug or '?'}", "denied", who=who,
+                         role=role, detail=bad)
+            return False, bad
+        # D8: the realm group comes with the team -- created, never filled.
+        path = teams.group_path(slug)
+        lines = []
+        state, msg, got = realm_groups_ensure(t, [path], out=lines.append)
+        if state == "ok":
+            gstate = "present" if path.lstrip("/") in [str(x).lstrip("/") for x in
+                                                      got.get("present") or []] else "made"
+            gnote = ""
+        else:
+            gstate, gnote = state, msg
+        team = {"slug": slug, "title": title, "owner": owner, "created": _iso_now(),
+                "by": who, "group": {"path": path, "state": gstate, "note": gnote[:300]},
+                "areas": {}}
+        tenants = load_tenants()
+        cur = teams.org_of(tenants[tid])
+        cur["teams"].append(team)
+        tenants[tid] = dict(tenants[tid], org=cur)
+        save_tenants(tenants)
+        audit_tenant("tenant.org", tid, f"team {slug}", who=who, role=role,
+                     detail=f"title {title!r}, owner {owner}, group {path}: {gstate}"
+                            + (f" ({gnote[:160]})" if gnote else ""))
+        word = {"made": "angelegt", "present": "war schon da"}.get(gstate)
+        return True, (f"Team „{title}“ ({teams.area_name(label, slug)}) angelegt, Owner {owner}. "
+                      + (f"Gruppe {path} im Realm {word}." if word else
+                         f"Die Gruppe {path} im Realm wurde nicht angelegt: {gnote}"))
+    if op == "area":
+        key = str(args.get("instance") or "").strip()
+        slug = str(args.get("team") or "").strip().lower()
+        cands = dict(org_candidates(tid))
+        if key not in cands:
+            return False, "Dieses Ablagesystem gehört nicht zum Mandanten oder legt keine Bereiche an."
+        if slug:
+            team = teams.team_of(org, slug)
+            if not team:
+                return False, f"Ein Team „{slug}“ gibt es nicht."
+            owner, title = team.get("owner") or "", team.get("title") or slug
+        else:
+            owner = str(args.get("owner") or "").strip() or org["company"]["owner"]
+            title = t.get("name") or label
+        name = teams.area_name(label, slug)
+        bad = (teams.owner_error(owner)
+               or teams.name_error(label, name, [x["slug"] for x in org["teams"]]))
+        if bad:
+            audit_tenant("tenant.org", tid, f"area {name}@{key}", "denied", who=who,
+                         role=role, detail=bad)
+            return False, bad
+        body = {"v": 1, "items": [{"kind": "area", "id": name, "title": title[:120],
+                                   "owner": owner, "visibility": "private"}]}
+        doc, why = setup_call(key, cands[key], "POST", body=body, actor=who)
+        res = ((doc or {}).get("results") or [{}])[0] if not why else {}
+        result, note = res.get("result") or "refused", res.get("note") or why or "?"
+        if result not in ("made", "present"):
+            audit_tenant("tenant.org", tid, f"area {name}@{key}", "failed", who=who,
+                         role=role, detail=note[:300])
+            org_view_write(only=tid)
+            return False, f"{instance_name(key, cands[key])}: {note}"
+        tenants = load_tenants()
+        cur = teams.org_of(tenants[tid])
+        rec = {"at": _iso_now(), "by": who, "result": result}
+        if slug:
+            teams.team_of(cur, slug).setdefault("areas", {})[key] = rec
+        else:
+            cur["company"]["areas"][key] = rec
+            cur["company"]["owner"] = owner
+        tenants[tid] = dict(tenants[tid], org=cur)
+        save_tenants(tenants)
+        audit_tenant("tenant.org", tid, f"area {name}@{key}", who=who, role=role,
+                     detail=f"{result}: {note[:200]}")
+        org_view_write(only=tid)
+        return True, f"{instance_name(key, cands[key])}: {note}"
+    return False, f"unknown op '{op}'"
+
+
+def _tenant_org_cli(args):
+    """`oaap tenant org <label> [show|refresh]` -- what the page shows. The
+    acts themselves are the page's (D2); the CLI only reads and refreshes."""
+    want = (args.target or "show").strip().lower()
+    label = args.name or DEFAULT_TENANT_LABEL
+    tid = resolve_tenant_arg(label)
+    t = load_tenants().get(tid) or {}
+    if want == "refresh":
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            die("run as root (sudo oaap tenant org <tenant> refresh)")
+        org_view_write(only=tid)
+    elif want != "show":
+        die("usage: oaap tenant org <label> show|refresh (teams and areas: portal, Organisation)")
+    part = (org_view_read().get("tenants") or {}).get(tid) or {}
+    systems = [dict(v, key=k) for k, v in sorted((part.get("systems") or {}).items())]
+    print(f"tenant '{label}': " + (f"{len(systems)} store system(s) that make areas, read "
+                                  f"{str(part.get('read') or '')[:16]}" if part else
+                                  "not read yet (sudo oaap tenant org <tenant> refresh)"))
+    for r in teams.rows(t.get("label") or label, teams.org_of(t), systems):
+        g = r.get("group") or {}
+        print(f"  {r['name']:<32} {r['title']:<24} owner {r['owner'] or '-'}"
+              + (f"  group {g.get('path')} [{g.get('state')}]" if g else ""))
+        for c in r["cells"]:
+            print(f"      {c['name']:<20} {c['state']}"
+                  + (f" (owner {', '.join(c['owners'])})" if c["owners"] else ""))
 
 
 # RFC-0144 stage 1, the portal's half: an instance's tab *Kurzlinks* and the
@@ -33135,44 +33334,58 @@ def _authz_setup_groups(t, groups, accept):
     has no way to have them made here (then the sentence says why, and the
     caller decides); a connector that is there and FAILS dies.
     """
+    state, msg, got = realm_groups_ensure(t, groups, accept, out=print)
+    if state == "none":
+        return False, msg
+    if state == "failed":
+        die("the groups could not be made, so NOTHING was written on the OAAP "
+            "side: " + msg)
+    for line in idp_admin.groups_words(got):
+        print("  " + line)
+    return True, msg
+
+
+def realm_groups_ensure(t, groups, accept="", out=print):
+    """(state, sentence, result) -- make realm group paths through the
+    tenant's own connector, never dying. `state` is 'none' (this tenant has
+    no way to have them made here), 'failed' (the connector answered, but
+    not yes) or 'ok' (`result` names created and present). Shared by
+    `oaap authz setup` and the page "Organisation" (RFC-0131 D8)."""
     provider = idp.provider_of(t)
     if not provider:
-        return False, "this tenant has no provider, so no realm to make groups in"
+        return "none", "this tenant has no provider, so no realm to make groups in", {}
     name = provider.get("connector") or ""
     conn = load_idp_connectors().get(name) if name else None
     if not conn:
-        return False, ("the provider of this tenant was not made by a connector "
-                       "of this node, so OAAP cannot make groups in it")
+        return "none", ("the provider of this tenant was not made by a connector "
+                        "of this node, so OAAP cannot make groups in it"), {}
     kind = conn["kind"]
     bad = idp_admin.groups_refusal(kind, groups)
     if bad:
-        return False, bad
+        return "none", bad, {}
     space = (provider.get("space")
              or (idp.policy_of(t)["realm"] or {}).get("space") or "").strip()
     if not space:
-        return False, "the provider names no realm"
+        return "none", "the provider names no realm", {}
     # The record of a connector and a realm is for a human to read; what
     # binds a tenant to a provider is the issuer and nothing else. So the
     # connector is used only when the issuer it would make for that realm
     # IS the tenant's issuer.
     expected = idp_admin.issuer_for(kind, conn["base_url"], space)
     if (expected or "").rstrip("/") != (provider.get("issuer") or "").rstrip("/"):
-        return False, (f"the connector '{name}' is at {conn['base_url']}, and "
-                       "the provider of this tenant is somewhere else "
-                       f"({provider.get('issuer')})")
+        return "none", (f"the connector '{name}' is at {conn['base_url']}, and "
+                        "the provider of this tenant is somewhere else "
+                        f"({provider.get('issuer')})"), {}
     admin = idp_admin.Admin(kind, conn["base_url"], conn["auth"],
                             conn["admin_id"], conn["admin_secret"],
                             auth_realm=conn.get("auth_realm", ""))
     ok, got, msg = admin.ensure_groups(
         space, groups, accept_version=accept or conn.get("accept_version", ""))
     for line in admin.trace:
-        print("  " + line)
+        out("  " + line)
     if not ok:
-        die("the groups could not be made, so NOTHING was written on the OAAP "
-            "side: " + msg)
-    for line in idp_admin.groups_words(got):
-        print("  " + line)
-    return True, msg
+        return "failed", msg, got or {}
+    return "ok", msg, got or {}
 
 
 def _authz_setup(args, label, tid, who, q, show):
@@ -42635,6 +42848,20 @@ def cmd_process_deploys(_args):
                 ok, msg = tenant_shortlinks_apply(
                     tid_s, str(a.get("instance") or "").strip() or "off",
                     who=actor or "portal", role=role_s)
+        elif action == "tenant-org":
+            # RFC-0131 §4: the page "Organisation" -- the tenant_admin of their
+            # own tenant (D3) or the server_admin for any. Role and tenant
+            # from the ACTOR's record; the request chooses only the op and
+            # its words, which tenant_org_apply checks again.
+            a = req.get("args") if isinstance(req.get("args"), dict) else {}
+            tid_o, role_o, err_o = acting_tenant(actor, str(a.get("tenant") or ""))
+            op_o = str(req.get("op") or "")
+            if not tid_o:
+                msg = err_o or "requires server_admin or tenant_admin"
+            elif op_o not in ORG_OPS:
+                msg = f"unknown op '{op_o}'"
+            else:
+                ok, msg = tenant_org_apply(tid_o, op_o, a, who=actor or "portal", role=role_o)
         elif action == "artifact-export":
             # Authorising a DOWNLOAD -- the portal streams the file, but
             # only after this answer (spec oaap.apps.runtime 2.14).
@@ -44323,7 +44550,7 @@ def cmd_process_deploys(_args):
                "login-required": "portal", "ai-fetchers": "portal",
                "site-watch": "portal", "site-check": "portal",
                "instance-people": "portal", "shortlinks": "portal",
-               "tenant-shortlinks": "portal",
+               "tenant-shortlinks": "portal", "tenant-org": "portal",
                "config": "portal", "token": "portal", "resources": "portal",
                "address": "portal", "throttle": "portal", "cohort": "api",
                "remove": "portal", "create": "portal",
@@ -47941,7 +48168,7 @@ def build_parser():
                                "rename", "face", "idp", "policy", "adopt", "remove",
                                "build", "recipe", "egress", "allow", "disallow",
                                "domain", "domains", "templates", "people",
-                               "shortlinks"])
+                               "shortlinks", "org"])
     # RFC-0119 section 4.5: the operator withdraws an app's templates per tenant
     pten.add_argument("--block", dest="block_app", default=None,
                       help="for 'templates': the app id whose assistant templates "
@@ -47957,7 +48184,8 @@ def build_parser():
     pten.add_argument("target", nargs="?", help="the new label, for 'rename'; for 'domain': "
                                                   "a domain to bind (RFC-0115), or check|off|remove; "
                                                   "for 'shortlinks': an instance, or "
-                                                  "show|off|pull|twin|check (RFC-0144)")
+                                                  "show|off|pull|twin|check (RFC-0144); "
+                                                  "for 'org': show|refresh (RFC-0131)")
     pten.add_argument("--name", dest="title", default="",
                       help="the customer's name in plain words, e.g. 'Kunde Meier GmbH'")
     pten.add_argument("--account", default="",

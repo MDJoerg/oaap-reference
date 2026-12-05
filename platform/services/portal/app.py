@@ -58,6 +58,7 @@ import instance_metrics  # noqa: E402  (RFC-0108: the history per instance)
 import site_stats  # noqa: E402  (I-81: page statistics per instance)
 import site_check  # noqa: E402  (RFC-0141: the weekly site check)
 import bindings  # noqa: E402  (RFC-0143: people bound to an instance, shared with the host)
+import teams  # noqa: E402  (RFC-0131: company and teams, shared with the host)
 # The host's care state (oaap.core.updates 2.6): kernel, auto-updates,
 # gateway listeners -- measured on the machine, read here. The module
 # renders the same facts for the CLI, so the two can never disagree.
@@ -2502,7 +2503,8 @@ TENANT_BODY = """
   <p><a class="btn" href="/tenant/face">Das Gesicht aendern</a>
      <a class="btn" href="/tenant/egress">Abfluss: jeder Weg hinaus</a>
      <a class="btn" href="/tenant/backup">Sicherung</a>
-     <a class="btn" href="/tenant/shortlinks">Kurzlinks</a></p>
+     <a class="btn" href="/tenant/shortlinks">Kurzlinks</a>
+     <a class="btn" href="/tenant/org">Organisation</a></p>
 </div>
 {% if me.rights_url %}
 <div class="card">
@@ -2606,6 +2608,7 @@ TENANT_BODY = """
           href="/tenant/face?tenant={{ t.label }}">Gesicht</a>{% endif %}
           <a class="rowaction" href="/tenant/egress?tenant={{ t.label }}">Abfluss</a>
           <a class="rowaction" href="/tenant/shortlinks?tenant={{ t.label }}">Kurzlinks</a>
+          <a class="rowaction" href="/tenant/org?tenant={{ t.label }}">Organisation</a>
           {% if not t.is_default %}<a class="rowaction"
           href="/tenant/backup?tenant={{ t.label }}">Sicherung</a>
           <a class="rowaction" href="/tenant/domain?tenant={{ t.label }}">Domain</a>
@@ -14156,6 +14159,144 @@ def tenant_shortlinks_post():
         args["tenant"] = tid
     res = _queue_with_id(_uuid.uuid4().hex, "", {"action": "tenant-shortlinks", "args": args},
                          SHORTLINKS_WAIT)
+    if res is None:
+        return redirect(back + "err=1&msg=" + quote(
+            "Der Knoten hat noch nicht geantwortet — bitte gleich neu laden."), code=303)
+    return redirect(back + ("" if res.get("ok") else "err=1&") + "msg="
+                    + quote(str(res.get("message") or "")[:600]), code=303)
+
+
+# ---------------------------------------------------------------------------
+# RFC-0131 §4: the page "Organisation" -- the company and its teams as areas
+# (organisations) in the tenant's store systems. The tenant_admin's (D3); the
+# node reads the products into org-view.json and acts through the spool
+# (`tenant-org`), judging every request again from the actor's record.
+ORG_VIEW_FILE = "/apps-registry/org-view.json"
+ORG_WAIT = 90          # a realm group and a setup call, each a few seconds
+
+
+def _org_view_part(tid):
+    try:
+        with open(ORG_VIEW_FILE, encoding="utf-8") as f:
+            v = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return ((v.get("tenants") or {}).get(tid) or {}) if isinstance(v, dict) else {}
+
+
+TENANT_ORG_BODY = """
+<div class="pagehead"><h1>Organisation: {{ label }}</h1></div>
+{% if msg %}<div class="card"><p class="{{ 'ok' if msg_ok else 'err' }}" style="margin:0;white-space:pre-line">{{ msg }}</p></div>{% endif %}
+<div class="card">
+  <h2>Unternehmen und Teams</h2>
+  <p class="muted">Das Unternehmen heißt in den Ablagesystemen wie der Mandant (<code>{{ label }}</code>),
+     jedes Team <code>{{ label }}-&lt;kurzname&gt;</code>. Angelegt wird privat und für einen ersten
+     Owner, der sich dort schon einmal angemeldet hat; danach führt der Owner Mitglieder und
+     Repositories selbst. Die Plattform merkt sich keine Mitglieder.</p>
+  {% if not systems %}
+  <p class="muted">Kein Ablagesystem dieses Mandanten legt im Moment Bereiche an
+     (Forgejo ab 15.0.11+oaap.3, Produktivinstanz){% if not read %} — oder es wurde noch nicht
+     gelesen{% endif %}.</p>
+  {% endif %}
+  <table class="mini">
+    <tr><th>Name</th><th>Titel</th><th>Owner</th><th>Gruppe im Realm</th>
+        {% for s in systems %}<th>{{ s.name }}</th>{% endfor %}</tr>
+    {% for r in rows %}
+    <tr>
+      <td><code>{{ r.name }}</code></td>
+      <td>{{ r.title }}{% if r.created %}<br><span class="muted">seit {{ r.created }}{% if r.by %}, von {{ r.by }}{% endif %}</span>{% endif %}</td>
+      <td>{{ r.owner or '–' }}</td>
+      <td>{% if r.group %}<code>{{ r.group.path }}</code>
+          {% if r.group.state in ('made', 'present') %}<span class="badge">da</span>
+          {% else %}<span class="badge todo" title="{{ r.group.note }}">nicht angelegt</span>{% endif %}
+          {% else %}<span class="muted">– (der Mandant selbst)</span>{% endif %}</td>
+      {% for c in r.cells %}
+      <td>{% if c.state == 'present' %}<span class="dot ok"></span>da
+            {% if c.owners %}<br><span class="muted">Owner: {{ c.owners|join(', ') }}</span>{% endif %}
+          {% elif c.state == 'unknown' %}<span class="dot warn"></span><span class="muted">nicht lesbar</span>
+          {% else %}
+          <form method="post" action="/tenant/org{{ q }}" style="margin:0">
+            <input type="hidden" name="op" value="area">
+            <input type="hidden" name="instance" value="{{ c.key }}">
+            <input type="hidden" name="team" value="{{ r.slug }}">
+            {% if r.kind == 'company' %}<input name="owner" value="{{ r.owner }}" placeholder="Owner (Login)" size="12" required>{% endif %}
+            <button class="btn">In {{ c.name }} anlegen</button>
+          </form>
+          {% endif %}</td>
+      {% endfor %}
+    </tr>
+    {% endfor %}
+  </table>
+  <form method="post" action="/tenant/org{{ q }}" style="margin-top:.6rem">
+    <input type="hidden" name="op" value="refresh">
+    <button class="btn">Neu lesen</button>
+    {% if read %}<span class="muted">zuletzt gelesen {{ read }} UTC</span>{% endif %}
+  </form>
+  {% for s in systems %}{% if s.error %}<p class="err">{{ s.name }}: {{ s.error }}</p>{% endif %}{% endfor %}
+</div>
+<div class="card">
+  <h2>Neues Team</h2>
+  <form method="post" action="/tenant/org{{ q }}">
+    <input type="hidden" name="op" value="team">
+    <p><label>Titel <input name="title" required maxlength="80" placeholder="Vertrieb"></label>
+       <label>Kurzname <input name="slug" required maxlength="39" pattern="[a-z0-9-]+" placeholder="vertrieb"></label>
+       <label>Owner <input name="owner" required maxlength="40" placeholder="Login, z. B. anna"></label></p>
+    <button class="btn">Team anlegen</button>
+  </form>
+  <p class="muted">Mit dem Team entsteht im Realm des Mandanten die Gruppe <code>/Teams/&lt;kurzname&gt;</code>
+     — leer und ohne Plattformrolle; Apps können später Rechte daran hängen. Die Organisation im
+     Ablagesystem legst du danach in der Tabelle an. Umbenennen und Löschen geschieht im Produkt.
+     Jede Anlage steht im Protokoll des Mandanten.</p>
+</div>
+"""
+
+
+def _tenant_org_target():
+    denied = require_user_admin()
+    if denied:
+        return None, None, denied
+    tid, role = _tenant_backup_target()
+    if not tid:
+        return None, role, redirect("/tenant?err=1&msg=" + quote(
+            "Welcher Mandant? Die Organisation gibt es je Mandant (Mandanten → Organisation)."),
+            code=303)
+    return tid, role, None
+
+
+@app.get("/tenant/org")
+def tenant_org_page():
+    tid, role, denied = _tenant_org_target()
+    if denied:
+        return denied
+    t = load_tenants().get(tid) or {}
+    label = t.get("label", "?")
+    part = _org_view_part(tid)
+    systems = [dict(v, key=k) for k, v in sorted((part.get("systems") or {}).items())]
+    rows = teams.rows(label, teams.org_of(t), systems)
+    q = f"?tenant={quote(label)}" if role == "server_admin" else ""
+    return page(TENANT_ORG_BODY, "Organisation", "tenant", label=label, rows=rows,
+                systems=systems, q=q, read=str(part.get("read") or "")[:16].replace("T", " "),
+                msg=request.args.get("msg"), msg_ok=request.args.get("err") is None)
+
+
+@app.post("/tenant/org")
+def tenant_org_post():
+    tid, role, denied = _tenant_org_target()
+    if denied:
+        return denied
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    label = (load_tenants().get(tid) or {}).get("label", "")
+    back = "/tenant/org" + (f"?tenant={quote(label)}&" if role == "server_admin" else "?")
+    op = (request.form.get("op") or "").strip()
+    if op not in ("team", "area", "refresh"):
+        return redirect(back + "err=1&msg=" + quote("Unbekannte Aktion."), code=303)
+    args = {k: (request.form.get(k) or "").strip()[:120]
+            for k in ("slug", "title", "owner", "instance", "team")}
+    if role == "server_admin":
+        args["tenant"] = tid
+    res = _queue_with_id(_uuid.uuid4().hex, "", {"action": "tenant-org", "op": op, "args": args},
+                         ORG_WAIT)
     if res is None:
         return redirect(back + "err=1&msg=" + quote(
             "Der Knoten hat noch nicht geantwortet — bitte gleich neu laden."), code=303)
