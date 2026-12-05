@@ -181,11 +181,15 @@ p0 = host_care.upgrade_plan(rows)
 ok("ohne Haken: kein Docker-Paket im Plan (D4)",
    p0 == ["libssl3t64", "raspi-firmware"], p0)
 ok("mit Haken: alle acht", len(host_care.upgrade_plan(rows, True)) == 8)
-argv = host_care.upgrade_argv(p0)
-ok("nur Upgrades, nie Entfernen, alte Konfiguration bleibt",
-   argv[:3] == ["apt-get", "install", "--only-upgrade"] and "--no-remove" in argv
-   and "Dpkg::Options::=--force-confold" in argv and "remove" not in argv[1:2]
-   and "autoremove" not in argv and "purge" not in argv, argv)
+argv = host_care.upgrade_argv()
+ok("apt-get upgrade: nie Entfernen, neue Pakete (Kernel) ja, alte Konfiguration bleibt",
+   argv[:3] == ["apt-get", "upgrade", "--with-new-pkgs"]
+   and "Dpkg::Options::=--force-confold" in argv
+   and not {"remove", "autoremove", "purge", "dist-upgrade", "full-upgrade"} & set(argv), argv)
+ok("mit Pin-Ordner nur fuer diesen Lauf",
+   host_care.upgrade_argv("/tmp/x")[-1] == "Dir::Etc::PreferencesParts=/tmp/x")
+ok("Pins nur fuer Docker", host_care.docker_pins(rows).count("Pin-Priority: -1") == 6
+   and "libssl3t64" not in host_care.docker_pins(rows))
 ok("ohne Rückfrage", host_care.upgrade_env()["DEBIAN_FRONTEND"] == "noninteractive")
 ok("fehlende Container", host_care.missing_containers(["a", "b", "c"], ["a", "c", "d"]) == ["b"])
 
@@ -208,18 +212,27 @@ waiting = {"text": APT}
 host_care.apt_upgradable = lambda run=None: waiting["text"]
 
 
+pins = []
+
+
 def fake_apt(argv, timeout):
     apts.append(argv)
-    if argv[:2] == ["apt-get", "install"]:
+    if argv[:2] == ["apt-get", "upgrade"]:
+        parts = [x.split("=", 1)[1] for x in argv if x.startswith("Dir::Etc::PreferencesParts=")]
+        if parts:
+            with open(os.path.join(parts[0], "zz-oaap-docker.pref"), encoding="utf-8") as f:
+                pins.append(f.read())
         waiting["text"] = "\n".join(l for l in APT.splitlines()
-                                    if l.startswith(("Listing", "containerd", "docker")))
-    return R(0, "6 upgraded, 0 newly installed, 0 to remove")
+                                    if l.startswith(("Listing", "containerd", "docker"))) \
+            if parts else "Listing...\n"
+        return R(0, f"{2 if parts else 8} upgraded, 0 newly installed, 0 to remove")
+    return R(0, "")
 
 
 res = m.upgrade_run(False, who="joerg", backup=lambda: R(1, "", "disk full"), apt=fake_apt,
                     containers=lambda: ["a"], settle=0, sleep=lambda s: None)
 ok("Sicherung schlägt fehl -> nichts eingespielt (D5)",
-   res["result"] == "backup-failed" and not any(x[:2] == ["apt-get", "install"] for x in apts),
+   res["result"] == "backup-failed" and not any(x[:2] == ["apt-get", "upgrade"] for x in apts),
    (res, apts))
 ok("... und gesagt", "nichts eingespielt" in res["text"] and "disk full" in res["text"], res)
 ok("... mit Audit und Meldung", audits and audits[-1][0][0] == "host.upgraded"
@@ -231,10 +244,13 @@ seq = iter([["a", "b", "c"], None, ["a"], ["a", "b", "c"]])
 naps = []
 res = m.upgrade_run(False, who="joerg", backup=lambda: R(0), apt=fake_apt,
                     containers=lambda: next(seq), settle=60, sleep=naps.append)
-inst = [x for x in apts if x[:2] == ["apt-get", "install"]]
-ok("zuerst apt-get update, dann genau ein install", apts[0][:2] == ["apt-get", "update"]
+inst = [x for x in apts if x[:2] == ["apt-get", "upgrade"]]
+ok("zuerst apt-get update, dann genau ein upgrade", apts[0][:2] == ["apt-get", "update"]
    and len(inst) == 1, apts)
-ok("install ohne Docker-Pakete", not any(host_care.is_docker_package(x) for x in inst[0][9:]), inst)
+ok("ohne Haken: Docker fuer diesen Lauf festgehalten (Pin -1 je Docker-Paket)",
+   any(x.startswith("Dir::Etc::PreferencesParts=") for x in inst[0])
+   and pins and pins[-1].count("Pin-Priority: -1") == 6 and "Package: docker-ce\n" in pins[-1]
+   and "libssl3t64" not in pins[-1], (inst, pins))
 ok("wartet, bis alle Container wieder laufen (Docker antwortet zwischendurch nicht)",
    res["result"] == "ok" and res["missing"] == [] and len(naps) == 2, (res, naps))
 ok("Text: Zahl, alle Container, Docker wartet weiter, Neustart",
@@ -251,8 +267,8 @@ apts.clear(); notes.clear()
 waiting["text"] = APT
 res = m.upgrade_run(True, backup=lambda: R(0), apt=fake_apt, containers=lambda: ["a", "b"],
                     settle=10, sleep=lambda s: None)
-inst = [x for x in apts if x[:2] == ["apt-get", "install"]][0]
-ok("mit Haken: Docker im install", "docker-ce" in inst and "containerd.io" in inst, inst)
+up = [x for x in apts if x[:2] == ["apt-get", "upgrade"]][0]
+ok("mit Haken: kein Pin, Docker geht mit", not any("PreferencesParts" in x for x in up), up)
 ok("Docker gezählt", res["docker"] == 6 and res["packages"] == 8, res)
 
 waiting["text"] = APT
@@ -268,6 +284,38 @@ res = m.upgrade_run(False, backup=lambda: R(0), apt=lambda a, t: (apts.append(a)
                     containers=lambda: ["a"], settle=0, sleep=lambda s: None)
 ok("apt schlägt fehl -> gesagt, Code und Zeile", res["result"] == "apt-failed"
    and "dpkg was interrupted" in res["text"], res)
+
+# §11 (raspberrypi, 2026-12-05): was apt-get upgrade zurueckhaelt, wird genannt
+KEPT = ("Reading package lists...\nThe following packages have been kept back:\n"
+        "  libssl3t64 openssl\n1 upgraded, 0 newly installed, 0 to remove and 2 not upgraded.\n")
+
+
+def apt_kept(argv, timeout):
+    apts.append(argv)
+    if argv[:2] == ["apt-get", "upgrade"]:
+        return R(0, KEPT)
+    if argv[:3] == ["apt-get", "-s", "-q"] and "install" in argv:
+        return R(0, "Remv libssl3 [3.0]\nInst libssl3t64 [3.0] (3.1 Debian:stable)\n")
+    return R(0, "")
+
+
+apts.clear()
+waiting["text"] = APT
+res = m.upgrade_run(False, backup=lambda: R(0), apt=apt_kept, containers=lambda: ["a"],
+                    settle=0, sleep=lambda s: None)
+ok("zurueckgehalten: genannt mit dem Paket, das weg muesste; der Rest zaehlt",
+   res["result"] == "ok" and res["held"] == ["libssl3t64"] and res["packages"] == 1
+   and "1 Paket(e) zurückgehalten" in res["text"] and "libssl3" in res["text"], res)
+apts.clear()
+waiting["text"] = "\n".join(l for l in APT.splitlines()
+                            if l.startswith(("Listing", "libssl3t64")))
+res = m.upgrade_run(False, backup=lambda: R(0), apt=apt_kept, containers=lambda: ["a"],
+                    settle=0, sleep=lambda s: None)
+ok("alles zurueckgehalten: Ergebnis held",
+   res["result"] == "held" and res["text"].startswith("Nichts eingespielt"), res)
+ok("parser: kept back, Remv, Zahl", host_care.kept_back(KEPT) == ["libssl3t64", "openssl"]
+   and host_care.removals("Remv a [1]\nInst b\nRemv c [2]") == ["a", "c"]
+   and host_care.upgraded_count(KEPT) == 1 and host_care.upgraded_count("x") is None)
 
 waiting["text"] = "Listing...\n"
 notes.clear()

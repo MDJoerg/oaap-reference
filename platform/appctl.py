@@ -16709,11 +16709,39 @@ def upgrade_run(with_docker=False, who="root", role="root", cause="hand",
 
     before = containers() or []
     _upgrade_say(f"{_iso_now()} apt ({len(before)} Container laufen) ...")
+    parts = None
+    if not with_docker and any(r["kind"] == "docker" for r in rows):
+        # D4 without the box: this run's own preferences.d -- the node's
+        # parts (linked) plus one file pinning Docker at its version
+        parts = tempfile.mkdtemp(prefix="oaap-upgrade-prefs-")
+        try:
+            for f in os.listdir("/etc/apt/preferences.d"):
+                os.symlink(os.path.join("/etc/apt/preferences.d", f), os.path.join(parts, f))
+        except OSError:
+            pass
+        with open(os.path.join(parts, "zz-oaap-docker.pref"), "w", encoding="utf-8") as f:
+            f.write(host_care.docker_pins(rows))
     try:
-        a = apt(host_care.upgrade_argv(pkgs), host_care.UPGRADE_APT_TIMEOUT)
+        a = apt(host_care.upgrade_argv(parts), host_care.UPGRADE_APT_TIMEOUT)
         rc, out = a.returncode, (a.stdout or "") + (a.stderr or "")
     except subprocess.TimeoutExpired:
         rc, out = 124, "timeout"
+    finally:
+        if parts:
+            shutil.rmtree(parts, ignore_errors=True)
+    # §11: what apt kept back (it would need a removal), and what it would remove
+    held = [p for p in host_care.kept_back(out) if p in pkgs]
+    removes = []
+    if held and rc == 0:
+        try:
+            removes = host_care.removals(apt(["apt-get", "-s", "-q", "install", "--only-upgrade"]
+                                             + held, 300).stdout)
+        except (subprocess.TimeoutExpired, OSError):
+            removes = []
+        _upgrade_say(f"{_iso_now()} zurückgehalten ({len(held)}, bräuchten ein Entfernen"
+                     + (f": {' '.join(removes)}" if removes else "") + "): " + " ".join(held))
+    done = [p for p in pkgs if p not in held]
+    n = host_care.upgraded_count(out)
     # dpkg's progress ("(Reading database ... 5%") is no news for the log
     lines = [x for x in out.strip().splitlines()
              if not (x.startswith("(Reading database") and "files and directories" not in x)]
@@ -16731,8 +16759,12 @@ def upgrade_run(with_docker=False, who="root", role="root", cause="hand",
         waited += 5
         after = containers()
     rows2 = host_care.upgradable(host_care.apt_upgradable())
-    return finish({"result": "ok", "packages": len(pkgs),
-                   "docker": sum(1 for p in pkgs if kinds.get(p) == "docker"),
+    if not done:
+        return finish({"result": "held", "packages": 0, "held": held, "removes": removes,
+                       "left": len(rows2)})
+    return finish({"result": "ok", "packages": n if n is not None else len(done),
+                   "held": held, "removes": removes,
+                   "docker": sum(1 for p in done if kinds.get(p) == "docker"),
                    "containers": len(before),
                    "missing": host_care.missing_containers(before, after or []),
                    "left": len(rows2),

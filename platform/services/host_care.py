@@ -482,13 +482,60 @@ def upgrade_plan(rows, with_docker=False):
     return sorted({r["package"] for r in rows if with_docker or r["kind"] != "docker"})
 
 
-def upgrade_argv(packages):
-    """The one apt call: only upgrades of the named packages, the existing
-    configuration files kept, and `--no-remove` -- apt aborts instead of
-    removing anything (§4: never a removal)."""
-    return (["apt-get", "install", "--only-upgrade", "--no-remove", "-y", "-q",
-             "-o", "Dpkg::Options::=--force-confold",
-             "-o", "Dpkg::Options::=--force-confdef"] + list(packages))
+def upgrade_argv(parts_dir=None):
+    """The one apt call (§11, measured 2026-12-05 on raspberrypi): apt's own
+    `upgrade` -- it never removes a package (§4) and keeps back what would
+    need a removal, where `install --only-upgrade --no-remove` refused the
+    whole run for one library transition. `--with-new-pkgs`: a new kernel
+    comes as a new package. The existing configuration files stay.
+    `parts_dir`: a preferences.d for this run only that pins the Docker
+    packages at their version when the box is not ticked (D4)."""
+    argv = ["apt-get", "upgrade", "--with-new-pkgs", "-y", "-q",
+            "-o", "Dpkg::Options::=--force-confold",
+            "-o", "Dpkg::Options::=--force-confdef"]
+    if parts_dir:
+        argv += ["-o", f"Dir::Etc::PreferencesParts={parts_dir}"]
+    return argv
+
+
+def docker_pins(rows):
+    """apt preferences that keep every Docker package at its installed
+    version for one run (Pin-Priority -1 on the new version)."""
+    return "".join(f"Package: {r['package']}\nPin: version {r['version']}\nPin-Priority: -1\n\n"
+                   for r in rows if r.get("kind") == "docker")
+
+
+def upgraded_count(text):
+    """`N upgraded, M newly installed` of apt's summary -> N (or None)."""
+    m = re.search(r"(\d+) upgraded, (\d+) newly installed", text or "")
+    return int(m.group(1)) if m else None
+
+
+# RFC-0139 §11 (measured 2026-12-05 on raspberrypi): a library transition
+# (libcamera0.7 -> libcamera0.8) made `install --only-upgrade --no-remove`
+# refuse the whole run -- 122 packages for one removal. apt's own `upgrade`
+# keeps such packages back and says so; these read what it said.
+
+
+def kept_back(text):
+    """The packages apt's `upgrade` keeps back (LC_ALL=C output)."""
+    out, on = [], False
+    for line in (text or "").splitlines():
+        if line.startswith("The following packages have been kept back"):
+            on = True
+            continue
+        if on:
+            if line.startswith(" "):
+                out += line.split()
+            else:
+                on = False
+    return sorted(set(out))
+
+
+def removals(text):
+    """`Remv <pkg>` lines of an apt simulation."""
+    return sorted({line.split()[1] for line in (text or "").splitlines()
+                   if line.startswith("Remv ") and len(line.split()) > 1})
 
 
 def upgrade_env(path=None):
@@ -512,6 +559,14 @@ def upgrade_text(res):
     if res.get("result") == "apt-failed":
         return ("apt ist fehlgeschlagen (" + (res.get("detail") or "?") + "). "
                 "Die Sicherung von vorher liegt bereit; `oaap status` zeigt den Stand.")
+    held = res.get("held") or []
+    held_s = ""
+    if held:
+        held_s = (f"{len(held)} Paket(e) zurückgehalten, weil sie ein Entfernen bräuchten"
+                  + (f" ({', '.join(res.get('removes') or [])})" if res.get("removes") else "")
+                  + " -- das macht ein Mensch an der Maschine (apt full-upgrade). ")
+    if res.get("result") == "held":
+        return ("Nichts eingespielt: " + held_s).strip()
     n = res.get("packages") or 0
     s = (f"{n} Paket(e) eingespielt in {res.get('seconds', 0)} s"
          + (f", davon {res.get('docker', 0)} von Docker" if res.get("docker") else "") + ". ")
@@ -526,8 +581,8 @@ def upgrade_text(res):
         s += " (Docker: nur mit dem Haken)." if res.get("left_docker") else "."
         s += " "
     if res.get("reboot_required"):
-        s += "Ein Neustart wartet; die Neustartplanung des Knotens übernimmt."
-    return s.strip()
+        s += "Ein Neustart wartet; die Neustartplanung des Knotens übernimmt. "
+    return (s + held_s).strip()
 
 
 def measure(run=sh, os_release="/etc/os-release", external="", advisories=None,
