@@ -32496,8 +32496,16 @@ def _stack_access_subject(project, shape, service, port):
             raise AccessRefused(f"no service '{service}' in this stack")
     gateway_ip = container_ip(GATEWAY_CONTAINER, net)
     if shape == "wireguard":
+        # every container attached to the network, a STOPPED one too:
+        # `docker network inspect` lists only running ones (measured
+        # 05.12. on oaap-test, 0.1.453: a stopped NPM attached to the
+        # stack's network was not seen -- started again, the peer would
+        # have reached it)
+        attached = {stacks._name(c) for c in docker_inspect_all()
+                    if net in (((c.get("NetworkSettings") or {}).get("Networks")) or {})}
         alien = stacks.foreign_members(
-            network_members(net), [stacks._name(c) for c in _stack_containers(project)],
+            set(network_members(net)) | attached,
+            [stacks._name(c) for c in _stack_containers(project)],
             (GATEWAY_CONTAINER, CONNECT_CONTAINER))
         if alien:
             raise AccessRefused(f"{net} also holds {', '.join(alien)} -- a WireGuard peer "

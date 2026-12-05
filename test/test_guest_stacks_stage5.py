@@ -297,6 +297,10 @@ print("\n=== H. WireGuard in ein Stack-Netz ===")
 a.network_members = lambda net: ["gast-db-1", "oaap-gateway-1", "npm-app-1"]
 a._stack_containers = lambda project, containers=None: [c for c in CONTS
                                                          if "gast" in c["Name"]]
+a.wg_genkey = lambda: ("PRIV", "PEERPUB")
+PEERS, FENCE = [], []
+a.wg_add_peer = lambda *x: PEERS.append(x)
+a.firewall_fence_add = lambda *x: FENCE.append(x)
 UPS = []
 a.wg_instance_up = lambda *x: UPS.append(x) or ("PUB", {"instance_subnet": "172.30.0.0/16",
                                                         "external_port": 51821})
@@ -304,10 +308,15 @@ ok("fremder Container im Netz: abgelehnt, mit Namen, nichts aufgebaut",
    "npm-app-1" in refused(a.access_open, "stack.gast", "wireguard", "lars",
                           target={"endpoint": "1.2.3.4", "service": "db"}) and not UPS)
 a.network_members = lambda net: ["gast-db-1"]
-a.wg_genkey = lambda: ("PRIV", "PEERPUB")
-PEERS, FENCE = [], []
-a.wg_add_peer = lambda *x: PEERS.append(x)
-a.firewall_fence_add = lambda *x: FENCE.append(x)
+NPM_STOPPED = C("npm-app-1", "npm", "app", running=False, nets=["gast_default", "npm_default"])
+a.docker_inspect_all = lambda: CONTS + [NPM_STOPPED]
+ok("auch ein ANGEHALTENER fremder Container im Netz lehnt ab (network inspect sieht ihn "
+   "nicht; gemessen 0.1.453)",
+   "npm-app-1" in refused(a.access_open, "stack.gast", "wireguard", "lars",
+                          target={"endpoint": "1.2.3.4", "service": "db"}) and not UPS)
+a.docker_inspect_all = lambda: CONTS
+UPS.clear()
+FENCE.clear()
 wrec = a.access_open("stack.gast", "wireguard", "lars", hours=1,
                      target={"endpoint": "1.2.3.4", "service": "db"}, who="anna", role="root")
 ok("nur der Stack im Netz: Tunnel auf, ohne Gateway, Netz im Datensatz",
