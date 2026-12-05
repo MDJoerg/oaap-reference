@@ -45925,8 +45925,222 @@ def _tenant_archive(tid, label, out_dir, out_file):
     return out_path
 
 
+# ------------------------------------------- one instance back (RFC-0110 B1)
+#
+# `oaap backup restore-instance <name> [--from <archive>] [--yes]
+#  [--drop-previous]`. The platform could restore a whole node, or adopt a
+# tenant onto an EMPTY node -- not bring ONE instance of a running node
+# back to the state of an archive (measured 2026-11-23 with BookStack:
+# done by hand). This is that, and only that:
+#
+#   * into the SAME instance (same id, so the same directory) -- never a
+#     merge, never another tenant's;
+#   * from a tenant archive or a node archive, whichever holds its data;
+#   * the current data is kept beside it (`<dir>.vor-ruecksicherung`, one
+#     copy per instance) until the operator drops it;
+#   * refused when the disk would get full: the archive's bytes plus 1 GiB
+#     must be free, and the disk no fuller than 90 % afterwards;
+#   * data of a NEWER app version is refused (a downgrade of data is not a
+#     restore); older data is allowed -- the app migrates it at start, as
+#     after an update.
+
+RESTORE_ASIDE = ".vor-ruecksicherung"
+RESTORE_MARGIN = 1 << 30
+RESTORE_MAX_USE = 0.90
+
+
+def _backup_base():
+    try:
+        with open(BACKUP_SCHEDULE_FILE, encoding="utf-8") as f:
+            return (json.load(f) or {}).get("target") or BACKUP_DIR_DEFAULT
+    except (OSError, ValueError):
+        return BACKUP_DIR_DEFAULT
+
+
+def restore_candidates(inst):
+    """Archives that may hold this instance, newest first: (mtime, path, bytes)."""
+    tid = resolve_tenant(inst.get("tenant")) or ""
+    base = _backup_base()
+    out = []
+    for d, prefix in ((os.path.join(base, "tenants", tid), "oaap-tenant-"),
+                      (base, "oaap-backup-")):
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for f in names:
+            if f.startswith(prefix) and f.endswith(".tar.gz"):
+                path = os.path.join(d, f)
+                st = os.stat(path)
+                out.append((st.st_mtime, path, st.st_size))
+    return sorted(out, reverse=True)
+
+
+def _archive_json(archive, member):
+    r = subprocess.run(["tar", "--occurrence=1", "-xzOf", archive, member],
+                       capture_output=True)
+    if r.returncode != 0 or not r.stdout:
+        return None
+    try:
+        return json.loads(r.stdout.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+def _archive_bytes(archive, rel):
+    """(entries, bytes) the archive holds under `rel`."""
+    r = subprocess.run(["tar", "-tvzf", archive, rel], capture_output=True, text=True)
+    if r.returncode != 0:
+        return 0, 0
+    n = total = 0
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 6:
+            n += 1
+            try:
+                total += int(parts[2])
+            except ValueError:
+                pass
+    return n, total
+
+
+def _du_bytes(path):
+    r = subprocess.run(["du", "-sb", path], capture_output=True, text=True)
+    try:
+        return int(r.stdout.split()[0])
+    except (ValueError, IndexError):
+        return 0
+
+
+def restore_plan(name, archive):
+    """What a restore of `name` from `archive` would do -- or die with why not."""
+    reg = load_registry()
+    inst = reg["instances"].get(name)
+    if not inst:
+        die(f"no instance '{name}' on this node -- restore-instance brings an EXISTING "
+            "instance back; a removed one comes back with 'oaap tenant adopt' or a node restore")
+    if not os.path.isfile(archive):
+        die(f"no such archive: {archive}")
+    kind, areg = "tenant", _archive_json(archive, "tenant-registry.json")
+    if areg is None:
+        kind, areg = "node", _archive_json(archive, "apps/registry.json")
+    if areg is None:
+        die(f"{os.path.basename(archive)} is neither a tenant nor a node archive of OAAP")
+    old = (areg.get("instances") or {}).get(name)
+    if not old:
+        die(f"the archive does not know an instance '{name}'")
+    if old.get("id") != inst.get("id") or \
+            resolve_tenant(old.get("tenant")) != resolve_tenant(inst.get("tenant")):
+        die(f"the archive's '{name}' is another instance (id {old.get('id')}, now "
+            f"{inst.get('id')}): it was removed and installed anew since. Nothing done.")
+    if old.get("app_name") and old.get("app_name") != inst.get("app_name"):
+        die(f"the archive's '{name}' is the app {old.get('app_name')}, now {inst.get('app_name')}")
+    if _version_key(old.get("version")) > _version_key(inst.get("version")):
+        die(f"the archive holds data of {old.get('app_name')} {old.get('version')}, newer than "
+            f"the installed {inst.get('version')} -- data does not go back to an older app. "
+            "Update the instance first.")
+    d = instance_dir(name, inst)
+    rel = os.path.relpath(d, DATA_DIR).replace(os.sep, "/")
+    entries, need = _archive_bytes(archive, rel)
+    if not entries:
+        die(f"the archive holds no data of '{name}' ({rel}) -- a test instance is not in the "
+            "node archive (oaap backup test-instances), a tenant archive has it")
+    du = shutil.disk_usage(DATA_DIR)
+    after_used = du.used + need
+    if du.free < need + RESTORE_MARGIN or after_used > RESTORE_MAX_USE * du.total:
+        die(f"not enough room: the restore unpacks {need / 1e9:.1f} GB, {du.free / 1e9:.1f} GB "
+            f"are free; it needs that plus 1 GB and leaves the disk at most 90 % full. "
+            f"Free space first (an older copy: 'oaap backup restore-instance {name} "
+            "--drop-previous').")
+    manifest = _archive_json(archive, "tenant-manifest.json" if kind == "tenant"
+                             else "backup-manifest.json") or {}
+    return {"name": name, "inst": inst, "kind": kind, "archive": archive, "dir": d, "rel": rel,
+            "entries": entries, "bytes": need, "now_bytes": _du_bytes(d) if os.path.isdir(d) else 0,
+            "free": du.free, "created": manifest.get("created", ""),
+            "old_version": old.get("version", ""), "aside": d + RESTORE_ASIDE,
+            "older": _version_key(old.get("version")) < _version_key(inst.get("version"))}
+
+
+def restore_instance(plan, who="root"):
+    name, inst, d, aside = plan["name"], plan["inst"], plan["dir"], plan["aside"]
+    tid = resolve_tenant(inst.get("tenant")) or ensure_default_tenant()
+    if deployment_in_flight(name, ""):
+        die("a deployment of this instance is queued or running -- wait for it")
+    with backup_lock():
+        restart_record_running([name], "restore", "Rücksicherung der Instanz")
+        cs = [x["container"] for x in instance_services(inst) if x.get("container")]
+        if cs:
+            subprocess.run(["docker", "stop", "-t", "30", *cs], capture_output=True, text=True)
+        if os.path.isdir(aside):
+            shutil.rmtree(aside)           # one copy per instance, said in the plan
+        moved = False
+        if os.path.isdir(d):
+            os.rename(d, aside)
+            moved = True
+        try:
+            run(["tar", "--numeric-owner", "-xzpf", plan["archive"], "-C", DATA_DIR, plan["rel"]])
+            if not os.path.isdir(d):
+                raise OSError(f"the archive did not bring {plan['rel']} back")
+        except (subprocess.CalledProcessError, OSError) as exc:
+            shutil.rmtree(d, ignore_errors=True)
+            if moved:
+                os.rename(aside, d)
+            restart_instance(name, inst, who=who)
+            die(f"restore failed, the instance has its data of before: {exc}")
+        msg = restart_instance(name, load_registry()["instances"].get(name) or inst, who=who)
+    audit_tenant("instance.restored", tid, subject=name, who=who,
+                 result=f"from {os.path.basename(plan['archive'])} ({plan['created'] or '?'})")
+    return msg
+
+
+def cmd_backup_restore_instance(args):
+    name = args.target or die("backup restore-instance <instance> [--from <archive>] [--yes]")
+    inst = load_registry()["instances"].get(name)
+    if inst and args.drop_previous:
+        aside = instance_dir(name, inst) + RESTORE_ASIDE
+        if not os.path.isdir(aside):
+            print(f"No earlier copy of '{name}' is kept.")
+            return
+        size = _du_bytes(aside)
+        shutil.rmtree(aside)
+        audit_tenant("instance.restore-copy-dropped", resolve_tenant(inst.get("tenant")) or "",
+                     subject=name, who=os.environ.get("SUDO_USER") or "root")
+        print(f"Dropped the copy of before the restore ({size / 1e9:.1f} GB freed).")
+        return
+    if not args.from_:
+        if not inst:
+            die(f"no instance '{name}' on this node")
+        cands = restore_candidates(inst)
+        if not cands:
+            die(f"no archive found under {_backup_base()} -- name one with --from")
+        print(f"Archives that may hold '{name}' (newest first):")
+        for mt, path, size in cands[:10]:
+            print(f"  {time.strftime('%Y-%m-%d %H:%M', time.localtime(mt))}  "
+                  f"{size / 1e9:6.1f} GB  {path}")
+        print(f"Then: sudo oaap backup restore-instance {name} --from <archive>   (shows the plan)")
+        return
+    plan = restore_plan(name, args.from_)
+    print(f"Restore '{name}' ({plan['inst'].get('app_name')} {plan['inst'].get('version')}) "
+          f"from the {plan['kind']} archive of {plan['created'] or '?'}:")
+    print(f"  {plan['entries']} entries, {plan['bytes'] / 1e9:.2f} GB into {plan['dir']}")
+    print(f"  the data of now ({plan['now_bytes'] / 1e9:.2f} GB) is kept as {plan['aside']}"
+          + (" -- replacing the copy kept there" if os.path.isdir(plan["aside"]) else ""))
+    if plan["older"]:
+        print(f"  the archive holds data of version {plan['old_version']}: the app migrates it "
+              "at start, as after an update")
+    print(f"  the instance stops for the unpacking; free now {plan['free'] / 1e9:.1f} GB")
+    if not args.yes:
+        print("Nothing done. Add --yes to do it.")
+        return
+    msg = restore_instance(plan, who=os.environ.get("SUDO_USER") or "root")
+    print(f"Restored: {msg}. The copy of before stays at {plan['aside']} until "
+          f"'sudo oaap backup restore-instance {name} --drop-previous'.")
+
+
 def cmd_backup(args):
     """Offline-consistent platform backup: one self-contained archive."""
+    if args.action == "restore-instance":
+        return cmd_backup_restore_instance(args)
     if args.action == "schedule":
         return cmd_backup_schedule(args)
     if args.action in ("exclude", "include"):
@@ -48911,7 +49125,8 @@ def build_parser():
                         help="platform backup: create, schedule, status, exclude or include a tenant")
     pb.add_argument("action", choices=["create", "schedule", "exclude",
                                        "include", "status", "class",
-                                       "test-instances", "tenant", "tenant-run"])
+                                       "test-instances", "tenant", "tenant-run",
+                                       "restore-instance"])
     pb.add_argument("target", nargs="?", help="tenant label for "
                                               "exclude/include; offsite|local|none "
                                               "for class; on|off for test-instances")
@@ -48936,6 +49151,11 @@ def build_parser():
     pb.add_argument("--off", action="store_true", help="schedule: disarm it")
     pb.add_argument("--refresh", action="store_true",
                     help="schedule: only rewrite what the timer says")
+    pb.add_argument("--from", dest="from_", default="",
+                    help="restore-instance: the archive (tenant or node) to take it from")
+    pb.add_argument("--yes", action="store_true", help="restore-instance: do it, not only plan")
+    pb.add_argument("--drop-previous", dest="drop_previous", action="store_true",
+                    help="restore-instance: delete the copy kept from before the last restore")
     pb.set_defaults(fn=cmd_backup)
     pf = sub.add_parser("files",
                         help="the byte store of RFC-0034 (Stufe 1, local)")
