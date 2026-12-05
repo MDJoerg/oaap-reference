@@ -26155,17 +26155,29 @@ def _own_container_names(reg=None):
     return out
 
 
-def docker_inspect_all():
-    """`docker inspect` of every container on the node, [] if Docker is away."""
+def docker_inspect_all(strict=False):
+    """`docker inspect` of every container on the node, [] if Docker is away
+    (strict: None, so a caller can tell "no answer" from "no container").
+
+    A container removed between `ps` and `inspect` -- a `docker run --rm`
+    of the images' reading -- makes `inspect` exit 1 while it still prints
+    every other container. Measured 05.12.2026 on oaap-test: the view said
+    "nicht mehr da" for every guest stack while the images were read. The
+    printed list counts; only output that is no list is no answer."""
     r = subprocess.run(["docker", "ps", "-aq"], capture_output=True, text=True)
-    ids = (r.stdout or "").split() if r.returncode == 0 else []
+    if r.returncode != 0:
+        return None if strict else []
+    ids = (r.stdout or "").split()
     if not ids:
         return []
     r = subprocess.run(["docker", "inspect", *ids], capture_output=True, text=True)
     try:
-        return json.loads(r.stdout or "[]") if r.returncode == 0 else []
+        got = json.loads(r.stdout or "null")
     except ValueError:
-        return []
+        got = None
+    if not isinstance(got, list) or (not got and r.returncode != 0):
+        return None if strict else []
+    return got
 
 
 def found_stacks():
@@ -26437,7 +26449,7 @@ def stacks_view():
 
 # ------------------------------------------------- the eye (stage 3)
 #
-# RFC-0122 §7, oaap.apps.stacks §11. Every minute (in the notifications'
+# RFC-0122 §7, oaap.apps.stacks §10. Every minute (in the notifications'
 # step) the node reads Docker's report of the ADOPTED stacks: a service
 # that does not run, restarts in a loop or calls itself unhealthy for
 # GRACE seconds opens the matter `stack.down` -- not while a backup in
@@ -26505,7 +26517,13 @@ def stacks_conditions(now=None):
     if not has_profile("stacks") or not load_stacks():
         stacks_eye(now)          # clears the state of a node without stacks
         return {}
-    found, _ = found_stacks()
+    allc = docker_inspect_all(strict=True)
+    if allc is None:
+        # Docker did not answer: no reading is no news -- what was open
+        # stays open, nothing opens, nothing is "Behoben"
+        last = (_read_json_file(STACK_EYE_FILE) or {}).get("conds")
+        return last if isinstance(last, dict) else {}
+    found, _ = stacks.discover(allc, _own_container_names())
     eye = stacks_eye(now, found)
     if not eye:
         return {}
@@ -26520,6 +26538,12 @@ def stacks_conditions(now=None):
             "type": "stack.down", "kurz": key,
             "text": stacks.trouble_text(key, rec.get("title", ""), t.get("label", "?"),
                                         e["held"], (found.get(key) or {}).get("services"))}
+    try:
+        d = _read_json_file(STACK_EYE_FILE) or {}
+        d["conds"] = out
+        _write_json_private(STACK_EYE_FILE, d, mode=0o644)
+    except OSError:
+        pass
     return out
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gast-Stacks Stufe 3, die Beobachtung (RFC-0122 §7, oaap.apps.stacks §11)
+"""Gast-Stacks Stufe 3, die Beobachtung (RFC-0122 §7, oaap.apps.stacks §10)
 -- ohne echten Knoten.
 
 Festgehalten wird:
@@ -297,6 +297,35 @@ ok("der Bericht trägt den Abschnitt", "## Gast-Stacks" in full)
 ok("ohne Gast-Stacks kein Abschnitt",
    "Gast-Stacks" not in report.build([], ["2026-12-01"], "T", scope_is_node=True))
 
+print("\n=== G0. Docker fragen ===")
+_run = a.subprocess.run
+
+
+class _R:
+    def __init__(self, rc, out):
+        self.returncode, self.stdout, self.stderr = rc, out, ""
+
+
+def _fake_run(answers):
+    def run(cmd, *x, **k):
+        return answers[cmd[1]]
+    return run
+
+
+a.subprocess.run = _fake_run({"ps": _R(0, "aaa\nbbb\n"),
+                              "inspect": _R(1, json.dumps([{"Name": "/aaa"}]))})
+ok("ein Container verschwand zwischen ps und inspect (Exit 1): die übrigen zählen",
+   a.docker_inspect_all() == [{"Name": "/aaa"}]
+   and a.docker_inspect_all(strict=True) == [{"Name": "/aaa"}])
+a.subprocess.run = _fake_run({"ps": _R(1, ""), "inspect": _R(0, "[]")})
+ok("Docker antwortet nicht: [] -- streng: None (keine Antwort, nicht 'kein Container')",
+   a.docker_inspect_all() == [] and a.docker_inspect_all(strict=True) is None)
+a.subprocess.run = _fake_run({"ps": _R(0, "aaa\n"), "inspect": _R(1, "")})
+ok("inspect ohne Liste: keine Antwort", a.docker_inspect_all(strict=True) is None)
+a.subprocess.run = _fake_run({"ps": _R(0, ""), "inspect": _R(0, "[]")})
+ok("wirklich kein Container: []", a.docker_inspect_all(strict=True) == [])
+a.subprocess.run = _run
+
 print("\n=== G. Der Wirt ===")
 os.makedirs(a.APPS_DIR, exist_ok=True)
 a.save_profiles(["stacks"])
@@ -324,7 +353,7 @@ CONTS = [C("gast-db-1", "gast", "db", vols=["gast_db"]),
          C("gast-web-1", "gast", "web", status="exited", exit_=1),
          C("gast-mig-1", "gast", "mig", status="exited", exit_=0, policy="no"),
          C("frei-x-1", "frei", "x", status="exited", exit_=2)]
-a.docker_inspect_all = lambda: CONTS
+a.docker_inspect_all = lambda strict=False: CONTS
 a.save_stacks({"gast": {"project": "gast", "tenant": "t-k", "title": "Gast", "exposures": []}})
 fs, _ = a.found_stacks()
 ok("Docker-Bericht trägt Exit-Code, Neustarts, Regel, Volumes je Dienst",
@@ -344,6 +373,11 @@ ok("... für den Knoten (server_admin), Text mit Mandant und Exit-Code",
    and "Exit-Code 1" in cond["stack.down/gast"]["text"], cond)
 ok("ein gefundener, nicht übernommener Stack meldet nichts (§10.4)",
    not any("frei" in k for k in cond))
+_dia = a.docker_inspect_all
+a.docker_inspect_all = lambda strict=False: None if strict else []
+ok("Docker antwortet nicht: die offene Lage bleibt (kein 'Behoben', kein 'nicht mehr da')",
+   list(a.stacks_conditions(now=10_000 + s.GRACE + 60)) == ["stack.down/gast"])
+a.docker_inspect_all = _dia
 a.stack_hold(["gast"], True, now=10_000 + 500)
 ok("während die eigene Sicherung hält: still", a.stacks_conditions(now=10_000 + 600) == {})
 a.stack_hold(["gast"], False)

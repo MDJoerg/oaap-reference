@@ -407,7 +407,7 @@ PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 
 # ------------------------------------------------------- the eye (stage 3)
 #
-# RFC-0122 §7, oaap.apps.stacks §11. What the node watches of an ADOPTED
+# RFC-0122 §7, oaap.apps.stacks §10. What the node watches of an ADOPTED
 # stack (a found one gets nothing, §10.4): whether its services run, the
 # image each runs and whether upstream moved on, and what is open inside
 # it. Pure: appctl feeds Docker's report, the clock and the last reading.
