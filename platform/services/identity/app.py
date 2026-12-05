@@ -2805,7 +2805,10 @@ def coupling_create(tid, gate, address, user, label, key_days, window_min, issue
         kept = coupling.prune(recs, now)
         keyed = {k["principal"] for k in load_keys()}
         for r in recs:
-            if r in kept or r.get("state") == "redeemed":
+            # only a gate ticket made its own principal; a platform-key
+            # ticket names one that was there before (stage 2) and stays
+            if r in kept or r.get("state") == "redeemed" \
+                    or (r.get("kind") or "gate-access") != "gate-access":
                 continue
             u = find_user(users, r.get("principal") or "")
             if u and not u.get("active") and u.get("kind") == "machine" \
@@ -2831,6 +2834,139 @@ def coupling_create(tid, gate, address, user, label, key_days, window_min, issue
     return coupling.public(rec, _now_iso())
 
 
+def place_origin(tid):
+    """https://<the tenant's place as the platform prints it>, or "" (RFC-0115 §5)."""
+    try:
+        at = place.canonical_place_host(tid, known_tenants(), _external_host(),
+                                        default_tenant_id())
+    except Exception:        # noqa: BLE001 -- no address is an answer, not a crash
+        at = ""
+    return f"https://{at}" if at else ""
+
+
+def key_coupling_refusal(users, actor_name, principal, roles, instance):
+    """Why `actor_name` may not have a key for `principal` with `roles` and
+    `instance` -> '' or a sentence. The rules of the people's key door
+    (keys_create), asked once at issue and AGAIN at redemption: a ticket
+    redeemed in seven days carries the rights its issuer holds then."""
+    role, actor_tenant, err = authority(actor_name)
+    if not role:
+        return err or "Nicht berechtigt."
+    target = find_user(users, principal or "")
+    if not target:
+        return f"Diesen Prinzipal gibt es nicht: '{principal}'."
+    if not target.get("active", True):
+        return f"'{principal}' ist deaktiviert."
+    if not may_see(role, actor_tenant, target):
+        return "Dieser Prinzipal gehoert zu einem anderen Mandanten."
+    why = door_refusal(principal, instance)
+    if not why and str(principal).startswith("client:") and sorted(roles or []) != ["user"]:
+        why = "Ein Integrations-Client trägt genau die Rolle user."
+    if why:
+        return why
+    wanted = {r for r in (roles or []) if r in ASSIGNABLE_ROLES}
+    if not wanted:
+        return "Mindestens eine gueltige Rolle ist erforderlich."
+    if wanted & KEY_FORBIDDEN_ROLES:
+        return "Ein Schluessel darf server_admin nicht tragen (RFC-0027 D2)."
+    excess = wanted - set((find_user(users, actor_name) or {}).get("roles") or [])
+    if excess:
+        return ("Sie koennen keine Rolle vergeben, die Sie selbst nicht halten: "
+                + ",".join(sorted(excess)))
+    if not wanted <= set(target.get("roles") or []):
+        return (f"'{principal}' haelt diese Rollen selbst nicht: "
+                + ",".join(sorted(wanted - set(target.get("roles") or []))))
+    return ""
+
+
+def coupling_create_key(actor_name, principal, roles, instance, label, key_days,
+                        window_min, code_hash, link_hash):
+    """A ticket for one platform key (RFC-0136 stage 2, the page „Zugänge“)
+    -> (status, answer). The principal is there already -- a person or a
+    machine -- and stays as it is; the key is born at redemption with the
+    same rules as the people's key door, asked again then (D4). The
+    portal made code and link and hands over only their hashes."""
+    for h in (code_hash, link_hash):
+        if not coupling.HASH_RE.match(str(h or "")):
+            return 400, {"error": "Code und Link kommen als SHA-256 (hex)."}
+    try:
+        window = coupling.window_minutes(window_min)
+    except ValueError:
+        return 400, {"error": "Fenster: 1 Minute bis 7 Tage."}
+    days = str(key_days or "").strip()
+    days = int(days) if days.isdigit() else KEY_DEFAULT_DAYS
+    if not 1 <= days <= KEY_MAX_DAYS:
+        return 400, {"error": f"Gueltigkeit: 1 bis {KEY_MAX_DAYS} Tage."}
+    label = str(label or "").strip()[:80]
+    if not label:
+        return 400, {"error": "Wofür ist der Schlüssel? Die Kopplung braucht eine Bezeichnung."}
+    principal = str(principal or "").strip()
+    instance = str(instance or "").strip()
+    roles = sorted({r for r in (roles or []) if r in ASSIGNABLE_ROLES})
+    now = time.time()
+    with users_rw() as users:
+        role, _at, _e = authority(actor_name)
+        why = key_coupling_refusal(users, actor_name, principal, roles, instance)
+        target = find_user(users, principal)
+        tid = (resolve_tenant((target or {}).get("tenant")) or "") if target else ""
+        if why:
+            audit("coupling.refused", tid, subject=principal, who=actor_name or "?",
+                  role=role, result="refused", detail=f"platform key not issued: {why}"[:200])
+            return (403 if target else 404), {"error": why}
+        origin = place_origin(tid)
+        if not origin:
+            return 400, {"error": "Dieser Mandant hat keine äußere Adresse -- eine Kopplung "
+                                  "wird dort eingelöst (oaap external oder die Domain "
+                                  "des Mandanten)."}
+        recs = load_couplings()
+        if any(r.get("code_hash") == code_hash or r.get("link_hash") == link_hash
+               for r in recs):
+            return 400, {"error": "Dieser Code wurde schon benutzt -- bitte neu erzeugen."}
+        rec = {"id": secrets.token_hex(4), "kind": "platform-key", "tenant": tid,
+               "principal": principal, "roles": roles, "instance": instance,
+               "label": label, "address": origin, "key_days": days,
+               "code_hash": code_hash, "link_hash": link_hash,
+               "issued": coupling.iso(now), "until": coupling.iso(now + window * 60),
+               "issuer": actor_name, "state": "open"}
+        _save(COUPLINGS_FILE, coupling.prune(recs, now) + [rec])
+    audit("coupling.issue", tid, subject=principal, who=actor_name, role=role,
+          detail=f"ticket {rec['id']}, platform key, roles {','.join(roles)}"
+                 + (f", instance {instance}" if instance else "")
+                 + f", label {label}, until {rec['until']}")
+    pub = coupling.public(rec, _now_iso())
+    pub.update(redeem=origin + "/platform/couple/redeem", browser=origin + "/platform/couple/")
+    return 201, {"ok": True, "coupling": pub}
+
+
+def _redeem_key_ticket(users, rec, ip, via):
+    """The redemption of a platform-key ticket inside the lock -> (status,
+    answer). The issuer's rights are asked again: a tenant_admin who lost
+    the role, a principal deactivated, a role taken away -- no key."""
+    tid = rec.get("tenant") or ""
+    why = key_coupling_refusal(users, rec.get("issuer") or "", rec.get("principal"),
+                               rec.get("roles"), rec.get("instance"))
+    if why:
+        audit("coupling.refused", tid, subject=rec.get("principal"), result="refused",
+              who=f"ticket:{rec['id']}", detail=f"{why}, from {ip}"[:200])
+        return 410, {"error": coupling.GONE}
+    try:
+        krec, secret = issue_key(users, rec["principal"], rec["roles"], rec.get("instance") or "",
+                                 rec["label"], rec["key_days"], f"coupling:{rec['id']}")
+    except ValueError as e:
+        audit("coupling.refused", tid, subject=rec.get("principal"), result="refused",
+              who=f"ticket:{rec['id']}", detail=f"key not issued: {e}"[:200])
+        return 500, {"error": "Der Schlüssel konnte nicht erzeugt werden."}
+    rec.update(state="redeemed", redeemed=_now_iso(), redeemed_from=ip, key_id=krec["id"],
+               via=via)
+    audit("coupling.redeem", tid, subject=rec["principal"], who=f"ticket:{rec['id']}",
+          detail=f"key {krec['id']}, platform key, from {ip}, via {via}, "
+                 f"until {krec['expires']}")
+    return 200, {"kind": "platform-key", "key": secret, "principal": rec["principal"],
+                 "roles": krec["roles"], "instance": krec.get("instance") or "",
+                 "address": rec.get("address") or "", "expires": krec["expires"],
+                 "label": rec["label"], "use": "Authorization: Bearer <key>"}
+
+
 def coupling_redeem(tid, ip, code=None, link=None):
     """(status, answer) of one redemption (§3). 200 with the key once; 410
     for a ticket that is over; 404 for an unknown code -- never which."""
@@ -2843,6 +2979,16 @@ def coupling_redeem(tid, ip, code=None, link=None):
         if rec is None:
             return 404, {"error": coupling.UNKNOWN}, None
         st = coupling.state(rec, now)
+        if rec.get("kind") == "platform-key":
+            if st != "open":
+                audit("coupling.refused", tid, subject=rec.get("principal"), result="refused",
+                      who=f"ticket:{rec['id']}", detail=f"{st}, from {ip}")
+                return 410, {"error": coupling.GONE}, rec
+            status, ans = _redeem_key_ticket(users, rec, ip,
+                                             "link" if code is None else "code")
+            if status == 200:
+                _save(COUPLINGS_FILE, recs)
+            return status, ans, rec
         gate = load_gates()["gates"].get(gates.gate_key(tid, rec["gate"]))
         u = find_user(users, rec["principal"])
         if st != "open" or not gate or not u:
@@ -2888,12 +3034,16 @@ def coupling_withdraw(tid, cid, who):
         if coupling.state(rec, now) != "open":
             return f"coupling '{cid}' is not open ({coupling.state(rec, now)})"
         rec.update(state="withdrawn", withdrawn=now, withdrawn_by=who or "?")
-        u = find_user(users, rec["principal"])
+        # a platform-key ticket names a principal that was there before it --
+        # a person, perhaps: withdrawing the ticket leaves it as it is
+        u = find_user(users, rec["principal"]) \
+            if (rec.get("kind") or "gate-access") == "gate-access" else None
         if u and not any(k["principal"] == rec["principal"] for k in load_keys()):
             u["active"] = False
             save_users(users)
         _save(COUPLINGS_FILE, recs)
-    audit("coupling.withdraw", tid, subject=rec["gate"], who=who or "?",
+    audit("coupling.withdraw", tid, subject=rec.get("gate") or rec.get("principal"),
+          who=who or "?",
           detail=f"ticket {cid}, principal {rec['principal']}")
     return ""
 
@@ -2922,6 +3072,13 @@ COUPLE_PAGE = _HEAD + "<title>Kopplung — OAAP</title>" + _CARD_STYLE + "{{ the
   diese Seite lässt sich nicht noch einmal öffnen.</p>
   <p><code style="word-break:break-all;font-size:1.05rem">{{ key }}</code></p>
   <p class="hint">Gültig bis {{ ans.expires[:10] }}.</p>
+  {% if ans.kind == "platform-key" %}
+  <h2>Verwendung</h2>
+  <p>Als Kopfzeile <code>Authorization: Bearer &lt;Schlüssel&gt;</code> an
+  <code>{{ ans.address }}</code>{% if ans.instance %}, begrenzt auf
+  <code>{{ ans.instance }}</code>{% endif %}. Er handelt als <code>{{ ans.principal }}</code>
+  mit den Rollen {{ ans.roles|join(", ") }}.</p>
+  {% else %}
   <h2>In SAP: SM59, Verbindungstyp G</h2>
   <p>Zielhost <code>{{ ans.sm59.host }}</code> · Servicenummer <code>443</code>, SSL aktiv<br>
   Pfadpräfix <code>{{ ans.sm59.path }}</code><br>
@@ -2929,9 +3086,16 @@ COUPLE_PAGE = _HEAD + "<title>Kopplung — OAAP</title>" + _CARD_STYLE + "{{ the
   Passwort = der Schlüssel oben</p>
   <p class="hint">Der Verbindungstest ist der Ping. Die Vorlage zum Befüllen:
   <code>{{ ans.address }}/template?form=placeholders</code></p>
+  {% endif %}
 {% else %}
+  {% if rec.kind == "platform-key" %}
+  <p>Hier entsteht ein Schlüssel <strong>{{ rec.label }}</strong> für
+  <code>{{ rec.principal }}</code> an {{ rec.address }}{% if rec.instance %}, begrenzt auf
+  <code>{{ rec.instance }}</code>{% endif %}.</p>
+  {% else %}
   <p>Hier entsteht der Schlüssel für den Zugang <strong>{{ rec.label }}</strong>
   zum Tor <code>{{ rec.gate }}</code> ({{ rec.address }}).</p>
+  {% endif %}
   <p class="hint">Erst der Knopf erzeugt ihn — und nur einmal. Danach ist dieser Link
   verbraucht. Gültig bis {{ rec.until.replace("T", " ")[:16] }} UTC.</p>
   <form method="post"><button>Schlüssel jetzt erzeugen</button></form>
@@ -3008,6 +3172,44 @@ def couple_link_redeem(link):
     if status != 200:
         return _couple_page(status, rec=rec, error=ans.get("error"))
     return _couple_page(200, rec=rec, key=ans["key"], ans=ans)
+
+
+@app.post("/internal/couplings")
+def couplings_create():
+    """A platform-key ticket (RFC-0136 stage 2) for the portal's page
+    „Schlüssel ausstellen“. Same rules as POST /internal/keys, judged from
+    the actor's own record; the portal sends only the hashes."""
+    body = request.get_json(force=True, silent=True) or {}
+    actor_name = _actor(body)
+    role, _t, err = authority(actor_name)
+    if not role:
+        return {"error": err or "Nicht berechtigt."}, 403
+    status, ans = coupling_create_key(
+        actor_name, body.get("principal"), body.get("roles") or [], body.get("instance"),
+        body.get("label"), body.get("days"), body.get("window"),
+        body.get("code_hash"), body.get("link_hash"))
+    return ans, status
+
+
+@app.post("/internal/couplings/<cid>/withdraw")
+def couplings_withdraw(cid):
+    """Withdraw an open platform-key ticket from the page „Kopplungen“ (a
+    gate's ticket goes through the host, `oaap gate withdraw`). A
+    tenant_admin withdraws in their own tenant, a server_admin anywhere."""
+    body = request.get_json(force=True, silent=True) or {}
+    actor_name = _actor(body)
+    role, actor_tenant, err = authority(actor_name)
+    if not role:
+        return {"error": err or "Nicht berechtigt."}, 403
+    rec = next((r for r in load_couplings() if r.get("id") == str(cid)), None)
+    if rec is None or (role == "tenant_admin" and rec.get("tenant") != actor_tenant):
+        return {"error": "Diese Kopplung gibt es hier nicht."}, 404
+    if rec.get("kind") != "platform-key":
+        return {"error": "Die Kopplung eines Tors zieht die Seite „Tore“ zurück."}, 400
+    why = coupling_withdraw(rec.get("tenant") or "", rec["id"], actor_name)
+    if why:
+        return {"error": "Diese Kopplung ist nicht mehr offen."}, 409
+    return {"ok": True}
 
 
 @app.get("/internal/couplings")

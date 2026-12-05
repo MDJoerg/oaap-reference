@@ -113,7 +113,7 @@ def _when(ts):
     return (ts or "")[:16].replace("T", " ")
 
 
-KIND_TITLES = {"gate-access": "Zugang zu einem Tor"}
+KIND_TITLES = {"gate-access": "Zugang zu einem Tor", "platform-key": "Plattformschlüssel"}
 VIA_TITLES = {"code": "Programm (Code)", "link": "Mensch (Link)"}
 
 
@@ -125,8 +125,14 @@ def coupling_rows(couplings, tid, gate=None):
         if c.get("tenant") != tid or (gate is not None and c.get("gate") != gate):
             continue
         st = c.get("state") or "open"
-        rows.append({"id": c.get("id", ""), "kind_title": KIND_TITLES.get(c.get("kind"), c.get("kind")),
+        kind = c.get("kind") or "gate-access"
+        rows.append({"id": c.get("id", ""), "kind": kind,
+                     "kind_title": KIND_TITLES.get(kind, kind),
                      "gate": c.get("gate", ""), "label": c.get("label", ""),
+                     # what the ticket is for: the gate, or the principal a
+                     # platform key acts as (stage 2)
+                     "target": c.get("gate", "") if kind == "gate-access"
+                     else c.get("principal", ""),
                      "issuer": c.get("issuer", ""), "issued": _when(c.get("issued")),
                      "until": _when(c.get("until")), "state": st,
                      "state_title": STATE_TITLES.get(st, st),

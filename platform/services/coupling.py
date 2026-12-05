@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 
 PREFIX = "OAAP-COUPLE1."
 VERSION = 1
-KINDS = ("gate-access",)               # stage 1 (D6); platform-key, fleet-node later
+KINDS = ("gate-access", "platform-key")  # stage 1 (D6), stage 2; fleet-node later
 WINDOW_DEFAULT_MIN = 15                # D3
 WINDOW_MAX_MIN = 7 * 24 * 60           # D3: up to 7 days for a hand-over by mail
 WINDOW_CHOICES = ((15, "15 Minuten"), (60, "1 Stunde"), (24 * 60, "1 Tag"),
@@ -147,6 +147,24 @@ def gate_ticket(detail, code, link):
     return doc
 
 
+def key_ticket(detail, code, link):
+    """The ticket of a platform key (stage 2) from identity's record of it
+    (`detail`, with `redeem` and `browser`) and the issuer's code and link.
+    `user` is the principal the key acts as; `scope` its instance, if any."""
+    doc = {"v": VERSION, "kind": "platform-key", "address": detail.get("address") or "",
+           "label": detail.get("label") or "", "user": detail.get("principal") or "",
+           "roles": list(detail.get("roles") or []), "scope": detail.get("instance") or "",
+           "redeem": detail.get("redeem") or "", "code": code,
+           "until": detail.get("until") or "", "key_days": detail.get("key_days"),
+           "links": {"browser": (detail.get("browser") or "") + link},
+           "issuer": detail.get("issuer") or "", "issued": detail.get("issued") or ""}
+    if detail.get("pin"):
+        doc["pin"] = detail["pin"]
+    if detail.get("ca"):
+        doc["ca"] = detail["ca"]
+    return doc
+
+
 # --- trust for a non-public address (§2, D8, F1) ----------------------------
 
 def _tlv(b, i):
@@ -187,3 +205,35 @@ def trust_of(der, publicly_trusted):
     if publicly_trusted or not der:
         return {}
     return {"pin": pin_of(der), "ca": pem_of(der)}
+
+
+def probe_trust(host, addrs=None, timeout=4):
+    """What a ticket says about the certificate `host` presents (D8, F1):
+    {} when it is publicly trusted, else pin and ca. Asked at each of
+    `addrs` (default: the name itself) in turn; nothing reachable -> {}
+    (the normal chain). Shared by the host (appctl) and the portal."""
+    import socket
+    if not host:
+        return {}
+
+    def hello(addr, verify):
+        ctx = ssl.create_default_context()
+        if not verify:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        with socket.create_connection((addr, 443), timeout=timeout) as raw:
+            with ctx.wrap_socket(raw, server_hostname=host) as s:
+                return s.getpeercert(binary_form=True)
+
+    for addr in (addrs or [host]):
+        try:
+            hello(addr, True)
+            return {}
+        except ssl.SSLCertVerificationError:
+            try:
+                return trust_of(hello(addr, False), False)
+            except (OSError, ssl.SSLError, ValueError, IndexError):
+                return {}
+        except (OSError, ssl.SSLError):
+            continue
+    return {}

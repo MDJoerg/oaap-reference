@@ -454,7 +454,10 @@ ok("... Präfix weg, dann umschreiben -- in einem route-Block, sonst ordnet Cadd
    " (gemessen auf oaap-test: identity bekam /couple-door/platform/couple/...)",
    "\t\troute {" in blk and blk.index("route {") < blk.index("uri strip_prefix /platform/couple")
    < blk.index("rewrite * /couple-door{uri}"), blk)
-ok("ein Mandant ohne Tor: keine Tür (Stufe 1)", m.gate_site_lines(ANDERE) == [])
+_other = "\n".join(m.gate_site_lines(ANDERE))
+ok("ein Mandant ohne Tor: nur die Tür der Kopplung, kein Block der Tore (Stufe 2: Plattformschlüssel)",
+   m.gate_site_lines(ANDERE) == m.couple_site_lines(ANDERE) and "handle /gate/*" not in _other
+   and f"header_up X-OAAP-Couple-Tenant {ANDERE}" in _other, _other)
 ok("die Tür sitzt vor dem Block der Tore", site.index("/platform/couple/*") < site.index("handle /gate/*"))
 
 print("")
@@ -467,7 +470,7 @@ for said_, want in (("--coupling ID is required", "Welche Kopplung?"),
 idsrc = open(os.path.join(SERVICES, "identity", "app.py"), encoding="utf-8").read()
 import re as _re  # noqa: E402
 
-body = idsrc.split("\ndef coupling_create(")[1].split("\ndef coupling_redeem(")[0] \
+body = idsrc.split("\ndef coupling_create(")[1].split("\ndef place_origin(")[0] \
     + idsrc.split("\ndef coupling_withdraw(")[1].split("\ndef _couple_json(")[0]
 said = [_re.sub(r"\{[^}]*\}", "7", s_) for s_ in _re.findall(r'(?:ValueError\(|return )f?"([^"]+)"', body)]
 said = [s_ if not s_.startswith("coupling '7' is not open") else "coupling '7' is not open (open)"

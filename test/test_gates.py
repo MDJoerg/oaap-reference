@@ -299,7 +299,9 @@ ok("Ping und Vorlagen: GET/HEAD auf die Adresse und /template gehen an identity"
 blk = site.split("@gatedoor1")[0] if "@gatedoor1" in site else site
 ok("ein Tor ohne Ziel hat keinen Lieferweg, nur die Tuer bei identity",
    "uri /verify?gate=T-bec/ohne-ziel" not in site and "path /gate/ohne-ziel /gate/ohne-ziel/*" in site)
-ok("ein anderer Mandant: kein Block", m.gate_site_lines("T-other", INSTS, doc) == [])
+ok("ein anderer Mandant: kein Block der Tore, nur die Tür der Kopplung (RFC-0136 Stufe 2)",
+   m.gate_site_lines("T-other", INSTS, doc) == m.couple_site_lines("T-other")
+   and "/gate/" not in "\n".join(m.gate_site_lines("T-other", INSTS, doc)))
 d2 = json.loads(json.dumps(doc))
 d2["processes"]["T-bec/sap-case"]["instance"] = "vorgaenge-test"
 ok("der Prozess kann eine Instanz nennen", "reverse_proxy oaap-vorgaenge-test:8000" in

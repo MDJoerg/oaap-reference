@@ -36320,8 +36320,9 @@ def gate_target(insts, tid, proc):
 
 
 def gate_site_lines(tid, insts=None, doc=None):
-    """The /gate/* block of a tenant's place site (RFC-0135 §2), or [] when
-    the tenant has no gate. Every gate gets two handles: its delivery and
+    """The /gate/* block of a tenant's place site (RFC-0135 §2), always
+    after the coupling door (RFC-0136), which is all a tenant without a gate
+    gets. Every gate gets two handles: its delivery and
     reading (identity asks, then the target) and its ping and templates
     (identity answers). Anything else under /gate/ goes to identity too,
     which answers an unknown gate exactly like a wrong key (D6)."""
@@ -36329,7 +36330,9 @@ def gate_site_lines(tid, insts=None, doc=None):
     mine = sorted((g for g in doc["gates"].values() if g.get("tenant") == tid),
                   key=lambda g: g["name"])
     if not mine:
-        return []
+        # RFC-0136 stage 2: a platform key is coupled at every tenant's
+        # place, gate or not -- the redemption door stands everywhere
+        return couple_site_lines(tid)
     insts = _cases_registry() if insts is None else insts
     out = couple_site_lines(tid)
     out += [f"\t# gates of tenant {tid} (RFC-0135)", "\thandle /gate/* {"]
@@ -36394,7 +36397,7 @@ def couple_site_lines(tid):
     go to identity, which knows the tenant from a header only this block
     sets. No login -- the code is the proof; identity counts failures per
     client address, which the gateway vouches for (X-OAAP-Client, as the
-    guard). Stage 1: only where the tenant has a gate."""
+    guard). Since stage 2 at every tenant's place (platform keys)."""
     edge = load_external_conf()[1]
     client = ("{http.request.header.X-Forwarded-For}" if edge
               else "{http.request.remote.host}")
@@ -36813,32 +36816,7 @@ def couple_trust(host):
     and ca of the certificate it presents. Asked by name first, then (not
     behind an edge) at this node itself -- a node that cannot reach its own
     name still knows what it serves. Unreachable: nothing (the normal chain)."""
-    import socket
-    import ssl
-    if not host:
-        return {}
-
-    def hello(addr, verify):
-        ctx = ssl.create_default_context()
-        if not verify:
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-        with socket.create_connection((addr, 443), timeout=4) as raw:
-            with ctx.wrap_socket(raw, server_hostname=host) as s:
-                return s.getpeercert(binary_form=True)
-
-    for addr in [host] + ([] if load_external_conf()[1] else ["127.0.0.1"]):
-        try:
-            hello(addr, True)
-            return {}
-        except ssl.SSLCertVerificationError:
-            try:
-                return coupling.trust_of(hello(addr, False), False)
-            except (OSError, ssl.SSLError, ValueError, IndexError):
-                return {}
-        except (OSError, ssl.SSLError):
-            continue
-    return {}
+    return coupling.probe_trust(host, [host] + ([] if load_external_conf()[1] else ["127.0.0.1"]))
 
 
 def gate_couple(tid, name, label, days, window, who, code_hash, link_hash):

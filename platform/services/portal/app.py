@@ -897,6 +897,7 @@ KEYS_LIST_BODY = """
   <h1>Zugänge</h1>
   <span><a class="btn" href="/keys/new">Schlüssel ausstellen</a>
   <a class="btn" href="/zugaenge/integration">Integration (Zwilling)</a>
+  <a class="btn" href="/kopplungen">Kopplungen</a>
         <a class="btn" href="/terminal/new">Dieses Gerät zum Terminal machen</a></span>
 </div>
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
@@ -1009,7 +1010,21 @@ Leser oder eine Automatisierung.</p></div>
     <p class="muted">„Nie ablaufen" gibt es nicht. Ein Schlüssel ohne Ablauf
        überlebt die Menschen, die ihn ausgestellt haben, und die Gründe, aus
        denen es ihn gab.</p>
-    <button>Schlüssel ausstellen</button>
+  </div>
+  <div class="card">
+    <h2>Übergabe</h2>
+    <p class="muted"><strong>Kopplung erzeugen:</strong> Du bekommst ein Ticket mit einem Code
+       statt des Schlüssels. Wer es bekommt, löst es einmal ein -- ein Programm mit einem
+       <code>POST</code>, ein Mensch über einen Link mit Knopf. Erst dann entsteht der Schlüssel;
+       ein Ticket, das in einer Mail liegen bleibt, ist nach dem Einlösen oder Ablauf wertlos.
+       <strong>Schlüssel sofort zeigen:</strong> wie bisher, für den, der ihn selbst gleich
+       einträgt.</p>
+    <label>Einlösbar für
+      <select name="window">
+        {% for m, w in windows %}<option value="{{ m }}" {{ 'selected' if m|string == form.window|string }}>{{ w }}</option>{% endfor %}
+      </select></label>
+    <p><button name="how" value="couple">Kopplung erzeugen</button>
+       <button name="how" value="show" class="secondary">Schlüssel sofort zeigen</button></p>
   </div>
 </form>
 {% endif %}
@@ -6575,7 +6590,7 @@ def _new_user_form():
 
 def _key_form(**over):
     form = {"principal": "", "roles": ["user"], "instance": "",
-            "label": "", "days": 90}
+            "label": "", "days": 90, "window": coupling.WINDOW_DEFAULT_MIN}
     form.update(over)
     return form
 
@@ -6858,7 +6873,7 @@ def keys_new():
                 principals=identity_users(), all_roles=_key_role_choices(),
                 instances=_instance_choices(), is_server_admin=is_server_admin(),
                 form=_key_form(instance=request.args.get("instance", "")),
-                msg=request.args.get("msg"), error=None)
+                windows=coupling.WINDOW_CHOICES, msg=request.args.get("msg"), error=None)
 
 
 @app.post("/keys/create")
@@ -6872,6 +6887,10 @@ def keys_create():
         instance=request.form.get("instance", "").strip(),
         label=request.form.get("label", "").strip(),
         days=request.form.get("days", "90"))
+    if request.form.get("how") == "couple":
+        form["window"] = (request.form.get("window") or "").strip()[:6]
+        return _key_couple(form)
+    form.pop("window", None)
     resp = INTERNAL.post(f"{IDENTITY}/internal/keys",
                          json={**form, "actor": caller_name()}, timeout=5)
     if resp.status_code == 201:
@@ -6884,9 +6903,44 @@ def keys_create():
     return page(KEY_NEW_BODY, "Schlüssel ausstellen", "keys",
                 status=resp.status_code, principals=identity_users(),
                 all_roles=_key_role_choices(), instances=_instance_choices(),
-                form=form, msg=None,
+                form=_key_form(**form), windows=coupling.WINDOW_CHOICES, msg=None,
                 error=(resp.json() or {}).get("error",
                                               "Ausstellen fehlgeschlagen."))
+
+
+def _key_couple(form):
+    """RFC-0136 stage 2: a platform key handed over as a ticket. Code and
+    link are made HERE and go only into the ticket; identity gets their
+    SHA-256, checks the same rules as for a shown key, and makes the key
+    at redemption. The ticket is shown once, on this page."""
+    code, link = coupling.new_code(), coupling.new_link()
+    try:
+        resp = INTERNAL.post(f"{IDENTITY}/internal/couplings", json={
+            "actor": caller_name(), "principal": form["principal"], "roles": form["roles"],
+            "instance": form["instance"], "label": form["label"], "days": form["days"],
+            "window": form["window"], "code_hash": coupling.digest(code),
+            "link_hash": coupling.digest(link)}, timeout=5)
+        body = resp.json() or {}
+    except Exception:  # noqa: BLE001 -- identity unreachable is a sentence, not a 500
+        resp, body = None, {"error": "Die Anmeldung antwortet gerade nicht."}
+    if resp is None or resp.status_code != 201 or not isinstance(body.get("coupling"), dict):
+        return page(KEY_NEW_BODY, "Schlüssel ausstellen", "keys",
+                    status=getattr(resp, "status_code", 502), principals=identity_users(),
+                    all_roles=_key_role_choices(), instances=_instance_choices(),
+                    is_server_admin=is_server_admin(), form=form,
+                    windows=coupling.WINDOW_CHOICES, msg=None,
+                    error=body.get("error") or "Die Kopplung wurde nicht erzeugt.")
+    d = dict(body["coupling"])
+    d.update(coupling.probe_trust(d.get("address", "")[len("https://"):]))
+    tk = coupling.key_ticket(d, code, link)
+    try:
+        qr_svg = qr.svg(qr.encode(tk["links"]["browser"]), scale=4).replace(
+            ' width="', ' style="width:100%;height:auto" data-w="', 1)
+    except (ValueError, KeyError):
+        qr_svg = ""
+    return page(COUPLE_KEY_BODY, "Kopplung", "keys", t=tk, d=d, qr_svg=qr_svg,
+                line=coupling.encode(tk), file=base64.b64encode(json.dumps(
+                    tk, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii"))
 
 
 @app.post("/keys/create-broker")
@@ -21094,6 +21148,44 @@ COUPLE_BODY = """
 <a class="btn" href="/tore{{ q }}">Fertig</a> <a href="/kopplungen{{ q }}">Alle Kopplungen</a>
 """
 
+COUPLE_KEY_BODY = """
+<a class="back" href="/keys">← Zurück zu den Zugängen</a>
+<h1>Kopplung „{{ d.label }}“ für {{ d.principal }}</h1>
+<div class="card">
+  <p><strong>Einlösbar bis {{ d.until.replace("T", " ")[:16] }} UTC, genau einmal.</strong>
+  Der Schlüssel entsteht erst beim Einlösen und gilt dann {{ d.key_days }} Tage
+  -- mit den Rollen {{ d.roles|join(", ") }}{% if d.instance %}, begrenzt auf
+  <code>{{ d.instance }}</code>{% endif %}. Diese Seite zeigt das Ticket nur jetzt.</p>
+  <p>Das Ticket (eine Zeile; ein Zeilenumbruch beim Kopieren schadet nicht):</p>
+  <textarea readonly rows="5" style="width:100%;font-family:monospace;font-size:.85rem"
+    onfocus="this.select()">{{ line }}</textarea>
+  <p><a class="btn" download="kopplung-{{ d.principal|replace(':', '-') }}-{{ d.id }}.json"
+        href="data:application/json;charset=utf-8;base64,{{ file }}">Als Datei herunterladen</a></p>
+  <p class="muted">Kopplung <code>{{ d.id }}</code> -- sie steht auf der Seite
+  <a href="/kopplungen">Kopplungen</a> als „wartet auf Einlösung“, bis jemand einlöst.</p>
+</div>
+<div class="card">
+  <h2>Für einen Menschen</h2>
+  <p>Diesen Link schicken; wer ihn öffnet, sieht einen Knopf, und erst der Klick erzeugt den
+  Schlüssel. Eine Linkvorschau verbraucht ihn nicht.</p>
+  <p><code style="word-break:break-all">{{ t.links.browser }}</code></p>
+  {% if qr_svg %}<div style="display:flex;gap:1rem;align-items:center;flex-wrap:wrap">
+  <div style="width:180px;max-width:100%" aria-label="QR-Code des Links">{{ qr_svg|safe }}</div>
+  <p class="muted" style="flex:1;min-width:12rem">Oder mit dem Telefon scannen: Der QR-Code
+  enthält nur diesen Link -- nichts wird beim Scannen eingelöst.</p></div>{% endif %}
+</div>
+<div class="card">
+  <h2>Für ein Programm</h2>
+  <p>Ein <code>POST</code> mit dem Code löst ein und bekommt den Schlüssel als JSON; er gilt
+  danach als <code>Authorization: Bearer</code>:</p>
+  <pre style="white-space:pre-wrap;word-break:break-all">curl {% if t.pin %}--pinnedpubkey '{{ t.pin }}' -k {% endif %}-H 'Content-Type: application/json' \\
+  -d '{"code":"{{ t.code }}"}' {{ t.redeem }}</pre>
+  {% if t.pin %}<p class="muted">Diese Adresse hat kein öffentlich vertrautes Zertifikat. Das Ticket
+  trägt deshalb den Fingerabdruck (<code>pin</code>, für curl) und das Zertifikat (<code>ca</code>).</p>{% endif %}
+</div>
+<a class="btn" href="/keys">Fertig</a> <a href="/kopplungen">Alle Kopplungen</a>
+"""
+
 COUPLINGS_BODY = """
 <div class="pagehead">
   <h1>Kopplungen{% if label %} · {{ label }}{% endif %}</h1>
@@ -21102,20 +21194,24 @@ COUPLINGS_BODY = """
 {% if msg %}<p class="ok">{{ msg }}</p>{% endif %}
 <p class="muted">Eine <strong>Kopplung</strong> übergibt einen Schlüssel, ohne ihn zu zeigen: ein
 Ticket mit einem Code, der einmal und nur in seinem Fenster eingelöst werden kann. Erst das
-Einlösen erzeugt den Schlüssel. Erzeugt werden sie auf der Seite <a href="/tore{{ q }}">Tore</a>.</p>
+Einlösen erzeugt den Schlüssel. Erzeugt werden sie auf den Seiten <a href="/tore{{ q }}">Tore</a>
+(Zugang zu einem Tor) und <a href="/keys/new">Schlüssel ausstellen</a> (Plattformschlüssel).</p>
 <div class="card">
   <h2>Offen</h2>
   {% if v.open %}
   <table>
-    <tr><th>Art</th><th>Tor</th><th>Absender</th><th>Kopplung</th><th>Einlösbar bis</th><th>von</th><th></th></tr>
+    <tr><th>Art</th><th>Für</th><th>Bezeichnung</th><th>Kopplung</th><th>Einlösbar bis</th><th>von</th><th></th></tr>
     {% for c in v.open %}
-    <tr><td>{{ c.kind_title }}</td><td><code>{{ c.gate }}</code></td><td>{{ c.label }}</td>
+    <tr><td>{{ c.kind_title }}</td><td><code>{{ c.target }}</code></td><td>{{ c.label }}</td>
       <td><code>{{ c.id }}</code></td><td>{{ c.until }}</td><td class="muted">{{ c.issuer }}</td>
-      <td><form method="post" action="/tore/withdraw{{ q }}" style="display:inline">
+      <td>{% if c.kind == "platform-key" %}<form method="post" action="/kopplungen/withdraw{{ q }}" style="display:inline">
+        <input type="hidden" name="coupling" value="{{ c.id }}">
+        <button class="rowaction">Zurückziehen</button></form>
+      {% else %}<form method="post" action="/tore/withdraw{{ q }}" style="display:inline">
         <input type="hidden" name="name" value="{{ c.gate }}">
         <input type="hidden" name="coupling" value="{{ c.id }}">
         <input type="hidden" name="back" value="kopplungen">
-        <button class="rowaction">Zurückziehen</button></form></td></tr>
+        <button class="rowaction">Zurückziehen</button></form>{% endif %}</td></tr>
     {% endfor %}
   </table>
   {% else %}<p class="muted">Keine offene Kopplung.</p>{% endif %}
@@ -21124,11 +21220,11 @@ Einlösen erzeugt den Schlüssel. Erzeugt werden sie auf der Seite <a href="/tor
   <h2>Eingelöst</h2>
   {% if v.redeemed %}
   <table>
-    <tr><th>Tor</th><th>Absender</th><th>Kopplung</th><th>Eingelöst</th><th>von Adresse</th><th>Weg</th><th>Schlüssel</th></tr>
+    <tr><th>Für</th><th>Bezeichnung</th><th>Kopplung</th><th>Eingelöst</th><th>von Adresse</th><th>Weg</th><th>Schlüssel</th></tr>
     {% for c in v.redeemed %}
-    <tr><td><code>{{ c.gate }}</code></td><td>{{ c.label }}</td><td><code>{{ c.id }}</code></td>
+    <tr><td><code>{{ c.target }}</code></td><td>{{ c.label }}</td><td><code>{{ c.id }}</code></td>
       <td>{{ c.redeemed }}</td><td class="muted">{{ c.redeemed_from }}</td><td>{{ c.via_title }}</td>
-      <td><a href="/tore{{ q }}"><code>{{ c.key_id }}</code></a></td></tr>
+      <td><a href="{{ '/keys/' ~ c.key_id if c.kind == 'platform-key' else '/tore' ~ q }}"><code>{{ c.key_id }}</code></a></td></tr>
     {% endfor %}
   </table>
   {% else %}<p class="muted">Noch keine.</p>{% endif %}
@@ -21137,9 +21233,9 @@ Einlösen erzeugt den Schlüssel. Erzeugt werden sie auf der Seite <a href="/tor
   <h2>Abgelaufen oder zurückgezogen <span class="muted" style="font-weight:normal">(30 Tage)</span></h2>
   {% if v.ended %}
   <table>
-    <tr><th>Tor</th><th>Absender</th><th>Kopplung</th><th>Zustand</th><th>seit</th><th>von</th></tr>
+    <tr><th>Für</th><th>Bezeichnung</th><th>Kopplung</th><th>Zustand</th><th>seit</th><th>von</th></tr>
     {% for c in v.ended %}
-    <tr><td><code>{{ c.gate }}</code></td><td>{{ c.label }}</td><td><code>{{ c.id }}</code></td>
+    <tr><td><code>{{ c.target }}</code></td><td>{{ c.label }}</td><td><code>{{ c.id }}</code></td>
       <td>{{ c.state_title }}</td><td>{{ c.ended }}</td><td class="muted">{{ c.issuer }}</td></tr>
     {% endfor %}
   </table>
@@ -21162,6 +21258,37 @@ def couplings_page():
                 label=(label if tid != default_tenant_id() else ""),
                 q=(f"?tenant={quote(label)}" if named else ""),
                 msg=request.args.get("msg"), error=request.args.get("err"))
+
+
+@app.post("/kopplungen/withdraw")
+def couplings_withdraw():
+    """Withdraw an open platform-key ticket (stage 2). identity judges the
+    actor's own record; a gate's ticket keeps its way through the host."""
+    denied = require_user_admin()
+    if denied:
+        return denied
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    tid, label, role = _messages_target()
+    if tid is None:
+        return role
+    named = role == "server_admin" and tid != default_tenant_id()
+    back = "/kopplungen" + (f"?tenant={quote(label)}" if named else "")
+    joiner = "&" if "?" in back else "?"
+    cid = (request.form.get("coupling") or "").strip()[:8]
+    if not _re.match(r"^[0-9a-f]{8}$", cid):
+        return redirect(f"{back}{joiner}err=" + quote("Welche Kopplung? Die Kennung fehlt."),
+                        code=303)
+    try:
+        resp = INTERNAL.post(f"{IDENTITY}/internal/couplings/{cid}/withdraw",
+                             json={"actor": caller_name()}, timeout=5)
+        body = resp.json() or {}
+    except Exception:  # noqa: BLE001
+        resp, body = None, {}
+    if resp is not None and resp.status_code == 200:
+        return redirect(f"{back}{joiner}msg=" + quote(f"Kopplung {cid} zurückgezogen."), code=303)
+    return redirect(f"{back}{joiner}err=" + quote(
+        body.get("error") or "Die Kopplung wurde nicht zurückgezogen."), code=303)
 
 
 def _gates_render(tid, label, role, msg=None, error=None):
