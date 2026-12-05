@@ -187,9 +187,15 @@ a.load_registry = lambda: REG
 a._authz_admin_open = lambda k: k in ("pxx-rr", "pxx-rr-test", "pxx-rr-noaddr", "sgl-rr")
 a.instance_tenant_ref = lambda i: i.get("tenant")
 a.is_rehearsal = lambda i: False
+AUTO = {"pxx-rr-noaddr": ["rr2.pxx.node.test"]}
+a.instance_auto_hosts = lambda k, i, ext_host=None: AUTO.get(k, [])
 apps = a.org_rights_apps("t-a")
-ok("nur Produktion des Mandanten mit offener Tür und Adresse",
-   [x["url"] for x in apps] == ["https://rechte.pxx.node.test/"], apps)
+ok("nur Produktion des Mandanten mit offener Tür; eigene Adresse, sonst die automatische",
+   [x["url"] for x in apps] == ["https://rechte.pxx.node.test/", "https://rr2.pxx.node.test/"],
+   apps)
+AUTO.clear()
+ok("ohne jede Adresse: nicht verlinkt",
+   [x["url"] for x in a.org_rights_apps("t-a")] == ["https://rechte.pxx.node.test/"])
 src = open(os.path.join(PLATFORM, "appctl.py"), encoding="utf-8").read()
 ok("die Ansicht trägt rights_apps", '"rights_apps": org_rights_apps(tid)' in src)
 

@@ -20257,7 +20257,9 @@ def org_rights_apps(tid):
         if (instance_tenant_ref(i) != tid or i.get("channel") != "production"
                 or is_rehearsal(i) or not _authz_admin_open(k)):
             continue
-        names = instance_names(i)
+        # its own name (RFC-0009) if it has one, else the automatic address
+        # `<instance>.<label>.<node>` -- most instances have only that one
+        names = instance_names(i) or instance_auto_hosts(k, i)
         if names:
             out.append({"name": instance_name(k, i), "url": f"https://{names[0]}/"})
     return out
