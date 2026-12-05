@@ -37795,9 +37795,16 @@ def _fleet_cmd_backup_run(_args, cmd, now):
                     {"kind": "backup", "after": _iso_now()}, within=4 * 3600)
 
 
-def _fleet_cmd_follow(verb, wait, _now):
-    """The second answer of backup.run: None while it runs."""
+def _fleet_cmd_follow(verb, wait, now):
+    """The second answer of a command answered `accepted`: None while it
+    runs. backup.run reads the node's backup record, backup.tenant the
+    tenant's, the instance verbs the result their unit wrote."""
     import datetime
+    kind = (wait or {}).get("kind")
+    if kind == "tenant-backup":
+        return _fleet_cmd_follow_tenant(wait)
+    if kind == "unit":
+        return _fleet_cmd_follow_unit(wait, now)
     if verb != "backup.run":
         return ("failed", f"für {verb} gibt es kein nachgereichtes Ergebnis", None)
     last = last_backup_run() or {}
@@ -37868,12 +37875,223 @@ def _fleet_cmd_reboot_cancel(args, cmd, _now):
             {"cancelled": True, "source": stored.get("source", "")})
 
 
+# Stage 3 (RFC-0089 §2.3): the verbs inside one tenant. The hub's
+# server_admin may send them with scope "node" (any tenant on the node) or
+# narrowed to "tenant:<label>" -- the shape stage 4 gives a tenant owner.
+# Whether an instance belongs to that tenant only the node knows; outside
+# it the command is refused, with the same sentence whether the instance
+# exists or not (a tenant's scope learns nothing of the others).
+
+FLEET_CMD_RUNS = os.path.join(METRICS_SENDER_DIR, "command-runs")   # <id>.job / <id>.json
+FLEET_CMD_UNIT = "oaap-fleet-command-"
+FLEET_CMD_INSTANCE_VERBS = ("instance.restart", "instance.standby", "instance.wake")
+
+
+def _fleet_cmd_scope(cmd):
+    """'' when the command stays inside its scope, else the refusal."""
+    import fleet_cmd
+    label = fleet_cmd.scope_tenant(cmd.get("scope"))
+    if not label:
+        return ""
+    tid, _t = tenant_by_label(label, include_former=False)
+    if not tid:
+        return f"Mandant {label} gibt es auf diesem Knoten nicht"
+    args = cmd.get("args") if isinstance(cmd.get("args"), dict) else {}
+    if "instance" in args:
+        inst = load_registry()["instances"].get(str(args["instance"]))
+        if not inst or resolve_tenant(inst.get("tenant")) != tid:
+            return "Instanz außerhalb des Geltungsbereichs"
+    return ""
+
+
+def _fleet_cmd_tenant_audit(tid, cmd, detail):
+    """A tenant verb also in that tenant's own log (§2.6, RFC-0022 1.7)."""
+    audit_tenant("fleet.command", tid, subject=str((cmd.get("args") or {}).get("instance", "")),
+                 who=str(cmd.get("by") or "hub")[:160], role="server_admin",
+                 detail=f"{cmd.get('verb')} -- Kommando {cmd.get('id')} der Zentrale: {detail}"[:300])
+
+
+def _fleet_cmd_backup_tenant(args, cmd, now):
+    """backup.tenant: the tenant's own archive now -- its unit, the same
+    one its timer starts (RFC-0081 stage 2), the same lock and record."""
+    import metrics_sender as ms
+    label = str(args.get("tenant") or "")
+    tid, _t = tenant_by_label(label, include_former=False)
+    if not tid:
+        raise RuntimeError(f"Mandant {label} gibt es auf diesem Knoten nicht")
+    cls = tenant_backup_class(tid)
+    if cls != "own":
+        raise RuntimeError(
+            f"{label} hat kein eigenes Archiv -- "
+            + ("seine Daten sind in der Sicherung des Knotens (backup.run)" if cls == "node"
+               else "er ist von der Sicherung ausgenommen"))
+    last = tenant_backup_last(tid)
+    wait = {"kind": "tenant-backup", "tid": tid, "label": label}
+    if last.get("state") == "running":
+        return ms.Later(f"eine Sicherung von {label} läuft schon seit "
+                        f"{str(last.get('started'))[:16]}; ihr Ergebnis folgt",
+                        {**wait, "after": last.get("started")}, within=4 * 3600)
+    r = _systemctl("start", "--no-block", f"{TENANT_BACKUP_UNIT}{tid}.service")
+    if r.returncode != 0:
+        raise RuntimeError("systemd startet die Sicherung nicht: "
+                           + ((r.stderr or r.stdout or "").strip()[:200] or f"exit {r.returncode}"))
+    audit_fleet({"event": "command.backup.tenant", "id": cmd.get("id"), "by": cmd.get("by"),
+                 "tenant": label})
+    _fleet_cmd_tenant_audit(tid, cmd, "Sicherung gestartet")
+    return ms.Later(f"Sicherung von {label} gestartet; das Ergebnis folgt",
+                    {**wait, "after": _iso_now()}, within=4 * 3600)
+
+
+def _fleet_cmd_follow_tenant(wait):
+    import datetime
+    last = tenant_backup_last(str(wait.get("tid") or ""))
+
+    def _t(x):
+        try:
+            return datetime.datetime.fromisoformat(str(x))
+        except ValueError:
+            return None
+    after, started = _t(wait.get("after")), _t(last.get("started"))
+    if last.get("state") == "running" or not started or not after \
+            or started < after - datetime.timedelta(seconds=5):
+        return None
+    label = wait.get("label") or wait.get("tid")
+    if last.get("state") == "ok":
+        b = int(last.get("bytes") or 0)
+        return ("done", f"Sicherung von {label} fertig: {b / 1e9:.2f} GB in "
+                        f"{last.get('total_seconds', '?')} s",
+                {"bytes": b, "total_seconds": last.get("total_seconds"),
+                 "finished": last.get("finished", "")})
+    return ("failed", f"Sicherung von {label} fehlgeschlagen: "
+            + str(last.get("message") or "ohne Grund")[:220], None)
+
+
+def _fleet_cmd_instance(args, cmd, now):
+    """instance.restart / .standby / .wake: the same functions as the
+    portal's buttons and `oaap app restart|standby|wake`, in a unit of
+    their own -- a wake waits up to three minutes for the app, the
+    sender has twenty seconds. Answered `accepted`, the result follows."""
+    import metrics_sender as ms
+    verb, name, cid = str(cmd.get("verb")), str(args.get("instance") or ""), str(cmd["id"])
+    inst = load_registry()["instances"].get(name)
+    if not inst:
+        raise RuntimeError(f"Instanz {name} gibt es auf diesem Knoten nicht")
+    if deployment_in_flight(name):
+        raise RuntimeError("eine Bereitstellung dieser Instanz läuft gerade -- später noch einmal")
+    os.makedirs(FLEET_CMD_RUNS, mode=0o700, exist_ok=True)
+    for ext in (".json", ".job"):
+        try:
+            os.remove(os.path.join(FLEET_CMD_RUNS, cid + ext))
+        except OSError:
+            pass
+    _write_json_private(os.path.join(FLEET_CMD_RUNS, cid + ".job"),
+                        {"id": cid, "verb": verb, "instance": name,
+                         "by": str(cmd.get("by") or "hub")[:120]})
+    argv = [sys.executable, os.path.abspath(__file__), "fleet", "command", "run", cid]
+    unit = FLEET_CMD_UNIT + cid
+    if shutil.which("systemd-run"):
+        r = subprocess.run(["systemd-run", f"--unit={unit}", "--collect",
+                            f"--setenv=OAAP_DATA_DIR={DATA_DIR}"] + argv,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=15, check=False)
+        if r.returncode != 0:
+            raise RuntimeError("systemd-run: " + ((r.stderr or "").strip()[:200] or "?"))
+    else:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True,
+                         env=dict(os.environ, OAAP_DATA_DIR=DATA_DIR))
+    audit_fleet({"event": "command." + verb, "id": cid, "by": cmd.get("by"), "instance": name})
+    what = {"instance.restart": "Neustart", "instance.standby": "Standby",
+            "instance.wake": "Aufwecken"}[verb]
+    return ms.Later(f"{what} von {name} läuft; das Ergebnis folgt",
+                    {"kind": "unit", "id": cid, "unit": unit, "started": int(now)},
+                    within=30 * 60)
+
+
+def _fleet_cmd_unit_active(unit):
+    """True/False; None when systemd cannot say (then wait for the file)."""
+    if not shutil.which("systemctl"):
+        return None
+    r = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True,
+                       timeout=10, check=False)
+    st = (r.stdout or "").strip()
+    return st in ("active", "activating", "reloading") if st else None
+
+
+def _fleet_cmd_follow_unit(wait, now):
+    cid = str(wait.get("id") or "")
+    path = os.path.join(FLEET_CMD_RUNS, cid + ".json")
+    res = _read_json_file(path)
+    if isinstance(res, dict) and res.get("state") in ("done", "failed"):
+        for ext in (".json", ".job"):
+            try:
+                os.remove(os.path.join(FLEET_CMD_RUNS, cid + ext))
+            except OSError:
+                pass
+        return (res["state"], str(res.get("text") or "")[:280], None)
+    # a unit that ended without a word (killed, the node rebooted): say so
+    # instead of waiting half an hour -- after a grace for its start
+    if int(now) - int(wait.get("started") or 0) > 90 \
+            and _fleet_cmd_unit_active(str(wait.get("unit") or "")) is False:
+        return ("failed", "der Lauf endete ohne Ergebnis (Journal der Unit "
+                          f"{wait.get('unit')})", None)
+    return None
+
+
+def fleet_command_run(cid):
+    """`oaap fleet command run <id>` -- the unit of one instance verb."""
+    import fleet_cmd
+    if not fleet_cmd.ID_RE.match(cid or ""):
+        die("fleet command run <id>")
+    job = _read_json_file(os.path.join(FLEET_CMD_RUNS, cid + ".job")) or {}
+    verb, name = str(job.get("verb") or ""), str(job.get("instance") or "")
+    who = f"{job.get('by') or 'hub'} -- Kommando {cid}"[:200]
+    state, text = "failed", ""
+    try:
+        if verb not in FLEET_CMD_INSTANCE_VERBS:
+            raise DiagnoseRefused(f"no job for '{cid}'")
+        inst = load_registry()["instances"].get(name)
+        if not inst:
+            raise DiagnoseRefused(f"Instanz {name} gibt es nicht mehr")
+        if verb == "instance.restart":
+            text = restart_instance(name, inst, who=who, role="server_admin")
+        elif verb == "instance.standby":
+            text = standby_instance(name, inst, who=who, role="server_admin")
+        else:
+            text = wake_instance(name, inst, who=who, role="server_admin")
+        state = "failed" if "did not answer" in text else "done"
+        text = f"{name}: {text}"
+    except SystemExit:
+        text = f"{name}: {LAST_DIE or 'abgebrochen'}"
+    except subprocess.CalledProcessError as e:
+        text = f"{name}: " + ((e.stderr or str(e)).strip().splitlines() or ["?"])[-1]
+    except Exception as e:  # noqa: BLE001 -- the answer says it
+        text = f"{name}: {e}" if isinstance(e, DiagnoseRefused) else \
+            f"{name}: {type(e).__name__}: {e}"
+    if state == "failed":
+        tid = resolve_tenant(((load_registry()["instances"].get(name)) or {}).get("tenant"))
+        if tid:
+            audit_tenant({"instance.restart": "instance.restarted",
+                          "instance.standby": "instance.standby",
+                          "instance.wake": "instance.wake"}.get(verb, "fleet.command"),
+                         tid, subject=name, result="denied", who=who, role="server_admin",
+                         detail=text[:300])
+    _write_json_private(os.path.join(FLEET_CMD_RUNS, cid + ".json"),
+                        {"id": cid, "state": state, "text": text[:280],
+                         "finished": _iso_now()})
+    print(f"{state}: {text}")
+
+
 def fleet_cmd_actions():
-    return {"backup.run": _fleet_cmd_backup_run, "reboot.plan": _fleet_cmd_reboot_plan,
-            "reboot.cancel": _fleet_cmd_reboot_cancel, "follow": _fleet_cmd_follow}
+    acts = {"backup.run": _fleet_cmd_backup_run, "reboot.plan": _fleet_cmd_reboot_plan,
+            "reboot.cancel": _fleet_cmd_reboot_cancel, "backup.tenant": _fleet_cmd_backup_tenant,
+            "follow": _fleet_cmd_follow, "scope": _fleet_cmd_scope}
+    for v in FLEET_CMD_INSTANCE_VERBS:
+        acts[v] = _fleet_cmd_instance
+    return acts
 
 
-def fleet_command_send(node, verb, ttl, now=None, via="", args=None):
+def fleet_command_send(node, verb, ttl, now=None, via="", args=None, scope="node"):
     import fleet_cmd
     now = int(now or time.time())
     keys = _read_json_file(FLEET_CMD_KEYS) or {}
@@ -37889,7 +38107,7 @@ def fleet_command_send(node, verb, ttl, now=None, via="", args=None):
     me = fleet_node_name()
     try:
         cmd = fleet_cmd.make(node, verb, args or {}, f"{_dest_who()} (server_admin, hub {me})",
-                             secret, now, ttl)
+                             secret, now, ttl, scope=scope or "node")
     except fleet_cmd.Refusal as exc:
         die(str(exc))
     key = _read_platform_env("BROKER_COMMAND_KEY")
@@ -37912,16 +38130,18 @@ def fleet_command_send(node, verb, ttl, now=None, via="", args=None):
     sent.append({**{k: v for k, v in cmd.items() if k not in ("sig", "nonce")}, "entry": entry})
     _write_json_private(FLEET_CMD_SENT, sent[-FLEET_CMD_KEEP:])
     audit_fleet({"event": "command.send", "id": cmd["id"], "node": node, "verb": verb,
+                 "args": cmd["args"], "scope": cmd["scope"],
                  "entry": entry, "by": cmd["by"], "expires": cmd["expires"]})
     return cmd, entry
 
 
-def fleet_command_args(verb, at="", reason=""):
+def fleet_command_args(verb, at="", reason="", tenant="", instance=""):
     """The arguments of a verb from the command line or a form: exactly
     what the closed list names (fleet_cmd.VERBS), nothing else."""
     import fleet_cmd
     want = fleet_cmd.VERBS.get(verb, ())
-    given = {"at": (at or "").strip(), "reason": (reason or "").strip()}
+    given = {"at": (at or "").strip(), "reason": (reason or "").strip(),
+             "tenant": (tenant or "").strip().lower(), "instance": (instance or "").strip()}
     extra = [k for k, v in given.items() if v and k not in want]
     if extra:
         die(f"{verb} takes no --{extra[0]}")
@@ -37997,8 +38217,13 @@ def fleet_command_job(req, role, actor):
             node, verb = str(a.get("node") or ""), str(a.get("verb") or "")
             if verb not in fleet_cmd.VERBS:
                 return False, f"Unbekanntes Verb „{verb}“."
-            cargs = fleet_command_args(verb, str(a.get("at") or ""), str(a.get("reason") or ""))
-            cmd, entry = fleet_command_send(node, verb, fleet_cmd.TTL_DEFAULT, args=cargs)
+            cargs = fleet_command_args(verb, str(a.get("at") or ""), str(a.get("reason") or ""),
+                                       str(a.get("tenant") or ""), str(a.get("instance") or ""))
+            scope = str(a.get("scope") or "").strip().lower()
+            scope = f"tenant:{scope}" if scope and not scope.startswith("tenant:") else (
+                scope or "node")
+            cmd, entry = fleet_command_send(node, verb, fleet_cmd.TTL_DEFAULT, args=cargs,
+                                            scope=scope)
             way = "direkt" if entry == fleet_node_name() else f"über {entry}"
             return True, (f"{verb} an {node} gesendet ({way}), Nummer {cmd['id']}; "
                           "die Antwort steht in der Liste, sobald sie kommt (meist binnen "
@@ -38097,8 +38322,14 @@ def cmd_fleet_command(args):
         except fleet_cmd.Refusal as exc:
             die(str(exc))
         cargs = fleet_command_args(extra, getattr(args, "cmd_at", ""),
-                                   getattr(args, "cmd_reason", ""))
-        cmd, entry = fleet_command_send(label, extra, ttl, now, (args.via or "").strip(), cargs)
+                                   getattr(args, "cmd_reason", ""),
+                                   getattr(args, "tenant", "") or "",
+                                   getattr(args, "cmd_instance", "") or "")
+        scope = (getattr(args, "cmd_scope", "") or "node").strip().lower()
+        if scope != "node" and not scope.startswith("tenant:"):
+            scope = "tenant:" + scope
+        cmd, entry = fleet_command_send(label, extra, ttl, now, (args.via or "").strip(), cargs,
+                                        scope=scope)
         way = "direkt" if entry == fleet_node_name() else f"über {entry}"
         print(f"Sent {cmd['id']} ({extra} to {label}, {way}), expires {cmd['expires']}.")
         wait = int(args.wait or 0)
@@ -38116,6 +38347,9 @@ def cmd_fleet_command(args):
                 print("No final answer yet -- 'oaap fleet command list' shows it when it comes.")
                 return
             time.sleep(3)
+        return
+    if act == "run":
+        fleet_command_run(label)      # internal: the unit of an instance verb (stage 3)
         return
     if act in ("list", "show"):
         if act == "show" and not label:
@@ -49378,7 +49612,7 @@ def build_parser():
                                        "unpair", "remove",
                                        # RFC-0089 'command'
                                        "enable", "disable", "accept", "refuse", "key",
-                                       "add", "send"])
+                                       "add", "send", "run"])
     pf.add_argument("--ttl", default="",
                     help="for 'command send': expiry, e.g. 15m (default), at most 24h")
     pf.add_argument("--wait", default="0",
@@ -49389,6 +49623,12 @@ def build_parser():
     pf.add_argument("--reason", dest="cmd_reason", default="",
                     help="for 'command send <node> reboot.plan|reboot.cancel': why, in "
                          "words every tenant can read")
+    pf.add_argument("--instance", dest="cmd_instance", default="",
+                    help="for 'command send <node> instance.restart|instance.standby|"
+                         "instance.wake': the instance on that node")
+    pf.add_argument("--scope", dest="cmd_scope", default="node",
+                    help="for 'command send': 'node' (default) or 'tenant:<label>' -- the "
+                         "node refuses an instance outside that tenant (RFC-0089 stage 3)")
     pf.add_argument("--via", default="",
                     help="for 'pair code': the entry the node sends through (default: "
                          "this hub directly, RFC-0085 stage 3); for 'command send': the "
@@ -49405,7 +49645,8 @@ def build_parser():
                     help="for 'pair code': write the code to this file (0600)")
     pf.add_argument("--tenant", default="",
                     help="for 'disclose': set this tenant's level instead of the node's "
-                         "ceiling (RFC-0087 §4)")
+                         "ceiling (RFC-0087 §4); for 'command send <node> backup.tenant': "
+                         "the tenant's label on that node")
     pf.add_argument("label", nargs="?",
                     help="who watches, e.g. fleetview@oaap-demo; for 'hub twin' the "
                          "tenant whose twin the fleet writes (default oaap-ops)")

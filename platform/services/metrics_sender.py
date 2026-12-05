@@ -477,6 +477,16 @@ def handle_commands(client, cfg, cfg_dir, have, msgs, now, version, audit=None,
         # spent BEFORE it runs: a crash after this never runs it twice
         seen = fleet_cmd.remember(seen, cid, now)
         _write_private(_path(cfg_dir, COMMAND_SEEN), json.dumps(seen))
+        if state == "accepted" and (actions or {}).get("scope") is not None:
+            # stage 3: does the instance belong to the scope's tenant? Only
+            # the host knows; outside it is a refusal, not a failure (§2.2)
+            try:
+                why = str(actions["scope"](c) or "")
+            except Exception as exc:  # noqa: BLE001 -- refused, with the reason
+                why = f"Geltungsbereich nicht prüfbar: {type(exc).__name__}"
+            if why:
+                state = "refused"
+                rec.update({"verdict": state, "why": why})
         if state == "accepted":
             try:
                 res = _execute(c["verb"], dict(c.get("args") or {}), c, cfg, st, version,

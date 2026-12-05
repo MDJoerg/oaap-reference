@@ -150,7 +150,7 @@ ok("während des Neustarts: weder planen noch absagen",
    and "startet gerade neu" in raises(a._fleet_cmd_reboot_plan, {"at": later, "reason": "x"}, CMD, 0))
 hc.clear_plan(a.APPS_DIR)
 ok("die Aktionen sind die, die der Sender bekommt",
-   set(a.fleet_cmd_actions()) == {"backup.run", "reboot.plan", "reboot.cancel", "follow"})
+   {"backup.run", "reboot.plan", "reboot.cancel", "follow"} <= set(a.fleet_cmd_actions()))
 
 print("\n=== D: die Karte „Kommandos“ (Spool) ===")
 a.METRICS_SENDER_DIR = os.path.join(DATA, "metrics-sender")

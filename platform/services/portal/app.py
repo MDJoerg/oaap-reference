@@ -20063,12 +20063,20 @@ def fleet_pair_file(rid):
 FLEET_CMD_VIEW = "/apps-registry/fleet-command-view.json"
 CMD_VERB_TEXT = {"ping": "Ping", "status.send": "Status jetzt senden",
                  "backup.run": "Sicherung jetzt", "reboot.plan": "Neustart planen",
-                 "reboot.cancel": "Neustartplan absagen"}
+                 "reboot.cancel": "Neustartplan absagen",
+                 # stage 3: inside one tenant
+                 "backup.tenant": "Mandant sichern", "instance.restart": "Instanz neu starten",
+                 "instance.standby": "Instanz schlafen legen", "instance.wake": "Instanz aufwecken"}
+CMD_TENANT_VERBS = ("backup.tenant", "instance.restart", "instance.standby", "instance.wake")
 CMD_VERB_HELP = {"ping": "antwortet mit Version, Laufzeit und Uhr",
                  "status.send": "schickt den Status sofort statt bei der nächsten Änderung",
                  "backup.run": "die nächtliche Sicherung jetzt; das Ergebnis folgt",
                  "reboot.plan": "ein Plan wie von Hand, mindestens 24 h voraus; Schutz gilt",
-                 "reboot.cancel": "sagt den gespeicherten Plan ab"}
+                 "reboot.cancel": "sagt den gespeicherten Plan ab",
+                 "backup.tenant": "das eigene Archiv eines Mandanten jetzt; das Ergebnis folgt",
+                 "instance.restart": "erzeugt die Container einer Instanz neu",
+                 "instance.standby": "hält eine Instanz an, die Daten bleiben",
+                 "instance.wake": "startet eine schlafende Instanz"}
 CMD_STATE_TEXT = {"wartet": "wartet", "keine Antwort": "keine Antwort",
                   "accepted": "angenommen", "done": "erledigt", "failed": "fehlgeschlagen",
                   "refused": "abgelehnt", "ignored": "übergangen"}
@@ -20109,6 +20117,23 @@ FLEET_CMD_BODY = """
           <button>Planen</button>
         </form></details>
       {% endif %}
+      {% set tv = cmd_tenant_verbs | select("in", n.accepts or []) | list %}
+      {% if tv %}
+        <details><summary>Mandant oder Instanz</summary>
+        <form method="post" action="/flotte/kommando" onsubmit="return confirm('Kommando an {{ n.name }} senden?');">
+          <input type="hidden" name="op" value="send"><input type="hidden" name="node" value="{{ n.name }}">
+          <p><label>Kommando <select name="verb">
+            {% for v in tv %}<option value="{{ v }}">{{ cmd_text[v] }}</option>{% endfor %}
+          </select></label></p>
+          <p><label>Mandant (Kürzel) <input name="tenant" maxlength="31"></label>
+             <label>Instanz <input name="instance" maxlength="100"></label></p>
+          <p><label><input type="checkbox" name="scoped" value="1"> nur innerhalb dieses Mandanten</label></p>
+          <p class="muted">„Mandant sichern“ braucht nur den Mandanten (er muss ein eigenes Archiv haben).
+          Die Instanzbefehle brauchen die Instanz; mit dem Haken lehnt der Knoten eine Instanz ab,
+          die nicht zu diesem Mandanten gehört. Die Antwort kommt nachgereicht.</p>
+          <button>Senden</button>
+        </form></details>
+      {% endif %}
       {% if n.accepts is not none and n.accepts | length < cmd_verbs | length %}
         <p class="muted">Nicht angenommen: {% for v in cmd_verbs if v not in n.accepts %}{{ cmd_text[v] }}{{ ", " if not loop.last }}{% endfor %}
         — freischalten kann nur der Knoten selbst.</p>
@@ -20124,7 +20149,7 @@ FLEET_CMD_BODY = """
     <thead><tr><th>gesendet</th><th>Knoten</th><th>Kommando</th><th>Stand</th><th>Antwort</th></tr></thead>
     <tbody>
     {% for r in cv.hub.rows %}
-    <tr><td>{{ r.issued }}</td><td>{{ r.node }}</td><td>{{ cmd_text.get(r.verb, r.verb) }}</td>
+    <tr><td>{{ r.issued }}</td><td>{{ r.node }}</td><td>{{ cmd_text.get(r.verb, r.verb) }}{% if r.args and (r.args.instance or r.args.tenant) %} <strong>{{ r.args.instance or r.args.tenant }}</strong>{% endif %}{% if r.scope and r.scope != "node" %} <span class="muted">(nur {{ r.scope[7:] }})</span>{% endif %}</td>
       <td class="{{ 'ok' if r.state == 'done' else 'err' if r.state in ['failed', 'refused', 'keine Antwort'] else 'muted' }}">{{ cmd_state.get(r.state, r.state) }}</td>
       <td>{{ r.text }}</td></tr>
     {% endfor %}
@@ -20173,7 +20198,7 @@ def _cmd_page_ctx(is_server_admin):
     cv = _read_json(FLEET_CMD_VIEW) if is_server_admin else None
     return {"cv": cv if isinstance(cv, dict) else None, "cmd_text": CMD_VERB_TEXT,
             "cmd_help": CMD_VERB_HELP, "cmd_state": CMD_STATE_TEXT,
-            "cmd_verbs": list(CMD_VERB_TEXT)}
+            "cmd_verbs": list(CMD_VERB_TEXT), "cmd_tenant_verbs": list(CMD_TENANT_VERBS)}
 
 
 @app.post("/flotte/kommando")
@@ -20196,6 +20221,17 @@ def fleet_command_act():
             args["at"] = (request.form.get("at") or "").strip().replace("T", " ")[:16]
         if verb in ("reboot.plan", "reboot.cancel"):
             args["reason"] = (request.form.get("reason") or "").strip()[:200]
+        if verb in CMD_TENANT_VERBS:
+            tenant = (request.form.get("tenant") or "").strip().lower()[:31]
+            if verb == "backup.tenant":
+                args["tenant"] = tenant
+            else:
+                args["instance"] = (request.form.get("instance") or "").strip()[:100]
+            if request.form.get("scoped") == "1":
+                if not tenant:
+                    return redirect("/flotte?err=" + quote(
+                        "„nur innerhalb“ braucht den Mandanten.") + "#kommandos", code=303)
+                args["scope"] = tenant
     elif op in ("accept", "refuse"):
         args = {"verb": verb}
     else:

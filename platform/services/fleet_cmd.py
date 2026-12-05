@@ -29,8 +29,16 @@ import time
 KEY_PREFIX = "OAAP-CMD1."
 # RFC-0089 §2.3 -- the closed list. A verb not here is not a command.
 VERBS = {"ping": (), "status.send": (), "backup.run": (),
-         "reboot.plan": ("at", "reason"), "reboot.cancel": ("reason",)}
-BUILT = ("ping", "status.send", "backup.run", "reboot.plan", "reboot.cancel")   # stages 1+2
+         "reboot.plan": ("at", "reason"), "reboot.cancel": ("reason",),
+         "backup.tenant": ("tenant",), "instance.restart": ("instance",),
+         "instance.standby": ("instance",), "instance.wake": ("instance",)}
+BUILT = tuple(VERBS)                        # stages 1-3
+# Stage 3: the verbs that act inside one tenant. Only they may carry the
+# narrower scope "tenant:<label>"; a node verb (backup.run, reboot.*) is
+# always "node" -- a tenant's command never reboots the node.
+TENANT_VERBS = ("backup.tenant", "instance.restart", "instance.standby", "instance.wake")
+LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")              # = appctl TENANT_LABEL_RE
+INSTANCE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,99}$")
 FINAL = ("refused", "done", "failed")       # `accepted` may be followed by one of these
 AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")   # reboot.plan: the node's clock
 REASON_MAX = 200
@@ -117,6 +125,29 @@ def new_id(now):
     return time.strftime("c-%Y%m%d-", time.gmtime(int(now))) + secrets.token_hex(4)
 
 
+def scope_problem(verb, scope, args):
+    """What is wrong with the scope of a command, or ''. "node" fits every
+    verb; "tenant:<label>" only a tenant verb, and backup.tenant only for
+    that very tenant. Whether an instance belongs to the tenant only the
+    node knows (handle_commands asks its host)."""
+    scope = str(scope or "")
+    if scope == "node":
+        return ""
+    if not scope.startswith("tenant:") or not LABEL_RE.match(scope[7:]):
+        return "Geltungsbereich nicht erlaubt"
+    if verb not in TENANT_VERBS:
+        return f"{verb} wirkt auf den ganzen Knoten -- nie im Geltungsbereich eines Mandanten"
+    if verb == "backup.tenant" and str((args or {}).get("tenant", "")) != scope[7:]:
+        return "Mandant außerhalb des Geltungsbereichs"
+    return ""
+
+
+def scope_tenant(scope):
+    """The tenant label of a "tenant:<label>" scope, else ''."""
+    scope = str(scope or "")
+    return scope[7:] if scope.startswith("tenant:") else ""
+
+
 def make(node, verb, args, by, secret, now, ttl=TTL_DEFAULT, scope="node"):
     """A signed command. Refuses what the closed list does not have."""
     if not NODE_RE.match(node or ""):
@@ -127,6 +158,9 @@ def make(node, verb, args, by, secret, now, ttl=TTL_DEFAULT, scope="node"):
     if set(args) != set(VERBS[verb]):
         raise Refusal(f"„{verb}“ nimmt genau: {', '.join(VERBS[verb]) or 'keine Angaben'}.")
     bad = args_problem(verb, args)
+    if bad:
+        raise Refusal(bad)
+    bad = scope_problem(verb, scope, args)
     if bad:
         raise Refusal(bad)
     if not 60 <= int(ttl) <= TTL_MAX:
@@ -150,6 +184,10 @@ def args_problem(verb, args):
     for k in ("reason",):
         if len(str(args.get(k, ""))) > REASON_MAX:
             return f"{verb}: Grund höchstens {REASON_MAX} Zeichen."
+    if "tenant" in VERBS.get(verb, ()) and not LABEL_RE.match(str(args.get("tenant", ""))):
+        return f"{verb}: das Kürzel eines Mandanten (Kleinbuchstaben, Ziffern, Bindestrich)."
+    if "instance" in VERBS.get(verb, ()) and not INSTANCE_RE.match(str(args.get("instance", ""))):
+        return f"{verb}: der Name einer Instanz."
     return ""
 
 
@@ -206,8 +244,9 @@ def judge(cmd, topic, node, secret, now, seen, accept):
     bad = args_problem(verb, args)
     if bad:
         return "refused", bad
-    if cmd.get("scope") != "node":
-        return "refused", "Geltungsbereich nicht erlaubt"
+    bad = scope_problem(verb, cmd.get("scope"), args)
+    if bad:
+        return "refused", bad
     if verb not in BUILT:
         return "refused", f"{verb} kann dieser Knoten noch nicht (RFC-0089 Stufe 2)"
     return "accepted", ""
@@ -254,7 +293,7 @@ def view(sent, answers, now):
         else:
             st = "wartet" if now <= exp + SKEW else "keine Antwort"
         rows.append({**{k: c.get(k) for k in ("id", "node", "verb", "by", "issued", "expires",
-                                              "entry")},
+                                              "entry", "args", "scope")},
                      "state": st, "text": a.get("text", ""), "at": a.get("at", ""),
                      "data": a.get("data")})
     return rows

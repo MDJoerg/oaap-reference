@@ -76,6 +76,7 @@ ACTION_WORDS = {
     "instance.ai-fetchers": "KI-Abrufer umgeschaltet",
     "host.upgraded": "Updates des Servers eingespielt",
     "backup.failed": "Backup fehlgeschlagen",
+    "fleet.command": "Kommando der Zentrale",
 }
 
 # the audit's `detail` says which way a switch went
