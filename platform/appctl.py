@@ -52183,7 +52183,8 @@ def build_parser():
                           "https://127.0.0.1:9443 (the token is read from stdin)")
     pgs.add_argument("--endpoint", default="",
                      help="for 'portainer register': the environment, when the token "
-                          "may not read Docker's id")
+                          "may not read Docker's id; for 'access open --shape wireguard': "
+                          "the address the peer dials")
     pgs.add_argument("--address", action="append", default=None,
                      help="for 'expose': an own full name, e.g. wiki.example.org "
                           "(repeat) -- the names Nginx Proxy Manager served")
@@ -52229,8 +52230,6 @@ def build_parser():
                                                   "(default: you)")
     pgs.add_argument("--hours", type=int, default=8, choices=[1, 8, 24],
                      help="for 'access open': how long (default 8)")
-    pgs.add_argument("--endpoint", default="",
-                     help="for 'access open --shape wireguard': the address the peer dials")
     pgs.add_argument("--id", dest="access_id", default="",
                      help="for 'access <project> close': the access id")
     pgs.set_defaults(fn=cmd_stacks)

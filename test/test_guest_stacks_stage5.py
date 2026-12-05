@@ -372,7 +372,23 @@ ok("eine Weigerung des Lesers kommt als Satz", out["result"]["isError"] is True
    and "Administrator" in out["result"]["content"][0]["text"])
 ok("keine Stacks: gesagt", "keine" in ld.stacks_of("server_admin", [], "")["nichts"])
 
-print("\n=== J. Seite und Portal ===")
+print("\n=== J. Befehlszeile, Seite und Portal ===")
+# 0.1.452 on oaap-test: a second --endpoint broke the WHOLE command line
+# (argparse refuses a duplicate option while building the parser)
+try:
+    P = a.build_parser()
+    ns = P.parse_args(["stacks", "access", "gast", "open", "--shape", "wireguard",
+                       "--endpoint", "1.2.3.4", "--service", "db"])
+    ns2 = P.parse_args(["stacks", "backup", "gast", "--mode", "hook", "--hook-service",
+                        "db", "--hook", "pg_dump -U app app"])
+    ns3 = P.parse_args(["stacks", "portainer", "register", "https://127.0.0.1:9443",
+                        "--endpoint", "2"])
+    parsed = (ns.shape, ns.endpoint, ns.service, ns2.mode, ns2.hook_service, ns2.hook,
+              ns3.endpoint)
+except Exception as e:  # noqa: BLE001
+    parsed = repr(e)
+ok("der ganze Parser baut; access, hook und portainer register lesen ihre Optionen",
+   parsed == ("wireguard", "1.2.3.4", "db", "hook", "db", "pg_dump -U app app", "2"), parsed)
 ok("Formular: Modus hook, Dienst, Befehl", 'value="hook"' in portal_src
    and 'name="hook_service"' in portal_src and 'name="hook"' in portal_src)
 ok("das Portal reicht Dienst und Befehl weiter", 'args["hook_service"]' in portal_src
