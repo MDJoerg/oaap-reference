@@ -207,6 +207,48 @@ ok("Ansicht: der gefundene Stack nennt, was Portainer weiß; der Adapter steht o
    v["found"][0]["portainer"]["id"] == 3 and v["portainer"]["version"] == "2.45.4", v)
 ok("... und kein Token in der Ansicht für das Portal", "ptr_SECRET" not in json.dumps(v))
 
+print("\n--- connect: neu verbinden (gemessen 05.12.: frische Datenbank, gleiche Token-Nummer)")
+CC = []
+
+
+def connect_call(base, path, method="GET", body=None, token="", jwt="", timeout=5):
+    CC.append((method, path))
+    if path == "/api/system/status":
+        return {"Version": "2.45.4"}
+    if path == "/api/auth":
+        return {"jwt": "J"}
+    if path == "/api/users/me":
+        return {"Id": 1}
+    if path == "/api/settings":
+        return {"EnableTelemetry": method == "GET"}
+    if path == "/api/endpoints":
+        return [{"Id": 1, "Name": "primary", "URL": "unix:///var/run/docker.sock"}]
+    if path == "/api/users/1/tokens" and method == "POST":
+        return {"rawAPIKey": "ptr_NEW", "apiKey": {"id": 7}}
+    if path.startswith("/api/users/1/tokens/") and method == "DELETE":
+        return {}
+    if path == "/api/stacks":
+        return API
+    raise AssertionError(path)
+
+
+a._portainer_call = connect_call
+a._portainer_password = lambda key, inst: "pw"
+with contextlib.redirect_stdout(io.StringIO()):
+    lines = a.portainer_connect("default-portainer", who="anna")
+i_del = CC.index(("DELETE", "/api/users/1/tokens/7")) if ("DELETE", "/api/users/1/tokens/7") in CC else 99
+i_new = CC.index(("POST", "/api/users/1/tokens"))
+ok("das alte Token wird VOR dem neuen gelöscht -- nie das gerade gemachte",
+   i_del < i_new and a.load_portainer()["token"] == "ptr_NEW", CC)
+WRITES = [(m, p) for m, p in CC if m in ("POST", "PUT", "DELETE")]
+ok("... sonst schreibt connect nichts in Portainer außer dem Telemetrie-Schalter",
+   set(p for _m, p in WRITES) <= {"/api/auth", "/api/settings", "/api/users/1/tokens",
+                                  "/api/users/1/tokens/7"}
+   and ("PUT", "/api/settings") in WRITES, WRITES)
+ok("... und kein Kennwort, kein Token in dem, was connect sagt",
+   "ptr_NEW" not in " ".join(lines) and " pw " not in f" {' '.join(lines)} ", lines)
+a._portainer_call = fake_call
+
 print("\n=== C. Portalseite ===")
 ok("Wirt: ein tenant_admin wird abgewiesen, auch wenn die Anfrage anderes sagt",
    a.stacks_job({"op": "adopt", "args": {"project": "gast", "tenant": "kunde"}},

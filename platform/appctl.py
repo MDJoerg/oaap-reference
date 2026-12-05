@@ -26396,7 +26396,7 @@ def stacks_view():
                             for e in rec.get("exposures") or []}})
     others = [{"project": k, "state": stacks.stack_state(v), **v}
               for k, v in sorted(found.items()) if k not in st]
-    pv, pstate = portainer_stacks() if found or st else ({}, {})
+    pv, pstate = portainer_stacks()
     for row in adopted + others:
         if row["project"] in pv:
             row["portainer"] = pv[row["project"]]
@@ -26526,6 +26526,15 @@ def portainer_connect(ref, who="root"):
         raise stacks.StackRefused("Portainer kennt die Docker-Umgebung dieses Knotens "
                                   "nicht (kein Endpoint unix://)")
     old = load_portainer()
+    if old.get("token_id") and old.get("instance") == key:
+        # BEFORE the new one: in a fresh Portainer database the new token
+        # gets the old one's number, and deleting afterwards removed the
+        # token just made (measured 05.12. on oaap-test: 401 after connect)
+        try:
+            _portainer_call(base, f"/api/users/{me.get('Id')}/tokens/{old['token_id']}",
+                            "DELETE", jwt=jwt)
+        except (OSError, ValueError):
+            pass
     tok = _portainer_call(base, f"/api/users/{me.get('Id')}/tokens", "POST",
                           {"password": pw, "description": "oaap stacks (reading)"}, jwt=jwt)
     raw = tok.get("rawAPIKey", "")
@@ -26535,12 +26544,6 @@ def portainer_connect(ref, who="root"):
                     "version": status.get("Version", ""), "token": raw,
                     "token_id": (tok.get("apiKey") or {}).get("id"),
                     "connected": _iso_now(), "by": who})
-    if old.get("token_id") and old.get("instance") == key:
-        try:
-            _portainer_call(base, f"/api/users/{me.get('Id')}/tokens/{old['token_id']}",
-                            "DELETE", jwt=jwt)
-        except (OSError, ValueError):
-            pass
     write_stacks_view()
     owner = resolve_tenant(inst.get("tenant")) or ensure_default_tenant()
     audit_tenant("stack.adapter", owner, subject=key, who=who, role="server_admin",
