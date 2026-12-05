@@ -105,6 +105,9 @@ services:
       # Checks the fleet's watching principal 'oaap.watch' (RFC-0085 stage
       # 2): reads only. Held by identity and 'fleet', and read by the host.
       BROKER_WATCH_KEY: "${BROKER_WATCH_KEY:-}"
+      # Checks the hub's commanding principal 'oaap.command' (RFC-0089):
+      # publishes commands only. Held by identity, read by the host.
+      BROKER_COMMAND_KEY: "${BROKER_COMMAND_KEY:-}"
       # The root of the metrics branch (RFC-0052 2, RFC-0054 6): nobody
       # but the matching node key writes under it. Unset means the
       # default, 'oaap-node'.

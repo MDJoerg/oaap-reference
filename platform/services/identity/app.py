@@ -4163,6 +4163,10 @@ RELAY_KEY = os.environ.get("BROKER_RELAY_KEY", "")
 # host's broker watch.
 WATCH_USER = mqtt_acl.WATCH_USER
 WATCH_KEY = os.environ.get("BROKER_WATCH_KEY", "")
+# The hub's commanding principal (RFC-0089): publishes into the control
+# tree only (mqtt_acl.command_allows). Its own secret, read by the host.
+COMMAND_USER = mqtt_acl.COMMAND_USER
+COMMAND_KEY = os.environ.get("BROKER_COMMAND_KEY", "")
 # mosquitto-go-auth's 'acc': 1 read, 2 write (publish), 3 read+write,
 # 4 subscribe. The relay only ever publishes.
 MQTT_ACC_WRITE = 2
@@ -4241,6 +4245,12 @@ def mqtt_auth_getuser():
                 WATCH_KEY.encode("utf-8")):
             return {"Ok": True, "Error": ""}, 200
         return {"Ok": False, "Error": "invalid credentials"}, 200
+    if body.get("username", "") == COMMAND_USER:
+        if COMMAND_KEY and secrets.compare_digest(
+                (body.get("password", "") or "").encode("utf-8"),
+                COMMAND_KEY.encode("utf-8")):
+            return {"Ok": True, "Error": ""}, 200
+        return {"Ok": False, "Error": "invalid credentials"}, 200
     token = body.get("password", "")
     m = KEY_TOKEN_RE.fullmatch(token)
     if not m or body.get("username", "") != m.group(1):
@@ -4276,6 +4286,10 @@ def mqtt_auth_aclcheck():
                                          METRICS_ROOT)
         return {"Ok": bool(WATCH_KEY) and ok_,
                 "Error": "" if (WATCH_KEY and ok_) else (why or "no watch secret")}, 200
+    if kid == COMMAND_USER:
+        ok_, why = mqtt_acl.command_allows(body.get("topic", ""), body.get("acc"))
+        return {"Ok": bool(COMMAND_KEY) and ok_,
+                "Error": "" if (COMMAND_KEY and ok_) else (why or "no command secret")}, 200
     rec = next((k for k in load_keys()
                 if k["id"] == kid and not k["revoked"]), None)
     if not rec:

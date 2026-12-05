@@ -10541,7 +10541,8 @@ def cmd_metrics(args):
             import cli_reference
             metrics_sender.run(METRICS_DIR, METRICS_SENDER_DIR,
                                version=cli_reference.read_version(
-                                   os.path.dirname(os.path.abspath(__file__))))
+                                   os.path.dirname(os.path.abspath(__file__))),
+                               audit=audit_fleet)
         except Exception as exc:  # noqa: BLE001
             print(f"metrics: sender skipped ({type(exc).__name__}: {exc})",
                   file=sys.stderr)
@@ -34756,8 +34757,8 @@ def _key_issue_broker(args):
     print("")
     if rec["kind"] == "node":
         print(f"Node key {rec['id']} '{args.name}': may publish under "
-              f"{res['root']}/{rec['node']}/ and nothing else; it cannot "
-              f"subscribe. Valid until {rec['expires'][:10]}.")
+              f"{res['root']}/{rec['node']}/; it cannot subscribe to anything "
+              f"but its own signed commands (RFC-0089). Valid until {rec['expires'][:10]}.")
     else:
         print(f"Operator key {rec['id']} '{args.name}', valid until "
               f"{rec['expires'][:10]}:")
@@ -37666,9 +37667,198 @@ def _fleet_disclose_show(d):
     print("Instance names leave the node at every level (oaap.fleet.status 0.10).")
 
 
+# ------------------------------------------- commands (RFC-0089 stage 1)
+#
+# Node:  oaap fleet command enable|show|accept <verb>|refuse <verb>|key|disable
+# Hub:   oaap fleet command add            (the node's key text on stdin)
+#        oaap fleet command send <node> <verb> [--ttl 15m] [--wait 120]
+#        oaap fleet command list [<node>]
+#
+# The node's half runs in the sender (metrics_sender.handle_commands); the
+# hub's answers arrive through the fleet service (state.json "commands").
+
+FLEET_CMD_KEYS = os.path.join(FLEET_DIR, "command-keys.json")   # {node: {secret, added}}
+FLEET_CMD_SENT = os.path.join(FLEET_DIR, "commands.json")       # [command without sig]
+FLEET_CMD_KEEP = 200
+
+
+def _fleet_cmd_entry(node):
+    """Through which entry the hub reaches `node`: the fleet service's last
+    word (`<via>/<node>`), else directly (the hub itself)."""
+    st = _read_json_file(FLEET_STATE) or {}
+    me = fleet_node_name()
+    best = None
+    for key, n in (st.get("nodes") or {}).items():
+        if (n or {}).get("name") == node:
+            rx = int((n or {}).get("rx") or 0)
+            if best is None or rx > best[0]:
+                best = (rx, (n or {}).get("via") or me)
+    return best[1] if best else None
+
+
+def fleet_command_send(node, verb, ttl, now=None, via=""):
+    import fleet_cmd
+    now = int(now or time.time())
+    keys = _read_json_file(FLEET_CMD_KEYS) or {}
+    secret = (keys.get(node) or {}).get("secret")
+    if not secret:
+        die(f"no command key for '{node}' on this hub -- on the node "
+            "'oaap fleet command enable' and 'oaap fleet command key', here "
+            "'oaap fleet command add' with that text")
+    entry = via or _fleet_cmd_entry(node)
+    if not entry:
+        die(f"this hub has never heard of '{node}' (oaap fleet hub show); "
+            "--via <entry> names the way")
+    me = fleet_node_name()
+    try:
+        cmd = fleet_cmd.make(node, verb, {}, f"{_dest_who()} (server_admin, hub {me})",
+                             secret, now, ttl)
+    except fleet_cmd.Refusal as exc:
+        die(str(exc))
+    key = _read_platform_env("BROKER_COMMAND_KEY")
+    if not key:
+        die("no BROKER_COMMAND_KEY in the platform .env ('sudo oaap update' makes one)")
+    ip = container_ip(CARE_BROKER_CONTAINER, PLATFORM_NETWORK)
+    ipaddress.ip_address(ip)
+    cfg = {"url": f"mqtt://{ip}:1883", "user": "oaap.command", "node": me}
+    client = metrics_sender.Client(cfg, time.monotonic() + 20, client_id="oaap-fleet-command")
+    topic = fleet_cmd.cmd_topic(entry, node, cmd["id"])
+    try:
+        client.connect(key)
+        client.publish(topic, json.dumps(cmd, ensure_ascii=False,
+                                         separators=(",", ":")).encode("utf-8"), retain=False)
+    except metrics_sender.SenderError as exc:
+        die(f"the broker did not take the command: {exc}")
+    finally:
+        client.close()
+    sent = _read_json_file(FLEET_CMD_SENT) or []
+    sent.append({**{k: v for k, v in cmd.items() if k not in ("sig", "nonce")}, "entry": entry})
+    _write_json_private(FLEET_CMD_SENT, sent[-FLEET_CMD_KEEP:])
+    audit_fleet({"event": "command.send", "id": cmd["id"], "node": node, "verb": verb,
+                 "entry": entry, "by": cmd["by"], "expires": cmd["expires"]})
+    return cmd, entry
+
+
+def fleet_command_rows(node="", now=None):
+    import fleet_cmd
+    sent = [c for c in (_read_json_file(FLEET_CMD_SENT) or [])
+            if not node or c.get("node") == node]
+    answers = (_read_json_file(FLEET_STATE) or {}).get("commands") or {}
+    return fleet_cmd.view(sent, answers, int(now or time.time()))
+
+
+_CMD_STATE_DE = {"done": "erledigt", "failed": "fehlgeschlagen", "refused": "abgelehnt",
+                 "accepted": "angenommen"}
+
+
+def _fleet_command_print(rows):
+    if not rows:
+        print("No commands sent from this hub.")
+    for r in rows:
+        st = _CMD_STATE_DE.get(r["state"], r["state"])
+        print(f"{r['id']}  {r['issued']}  {r['node']:<14} {r['verb']:<12} {st}"
+              + (f" -- {r['text']}" if r.get("text") else "")
+              + (f"  (über {r['entry']})" if r.get("entry") else ""))
+
+
+def cmd_fleet_command(args):
+    import fleet_cmd
+    act, label, extra = args.action, args.label or "", getattr(args, "extra", "") or ""
+    now = int(time.time())
+    if act == "enable":
+        if not metrics_sender.load_config(METRICS_SENDER_DIR):
+            die("this node has no sender ('oaap metrics sender set' or a pairing)")
+        have, made = metrics_sender.enable_command(METRICS_SENDER_DIR, now)
+        if made:
+            audit_fleet({"event": "command.enable", "accept": have["accept"]})
+        print(("Commands enabled" if made else "Commands were already enabled")
+              + f"; accepted: {', '.join(have['accept']) or '(none)'}.\n"
+              "Carry the key to the hub: 'sudo oaap fleet command key' here, "
+              "'sudo oaap fleet command add' there (paste, then Ctrl-D).")
+        return
+    if act == "key":
+        try:
+            print(metrics_sender.command_key(METRICS_SENDER_DIR, now))
+        except metrics_sender.ConfigError as exc:
+            die(str(exc))
+        return
+    if act in ("accept", "refuse"):
+        try:
+            acc = metrics_sender.set_accept(METRICS_SENDER_DIR, label, act == "accept")
+        except metrics_sender.ConfigError as exc:
+            die(str(exc))
+        audit_fleet({"event": f"command.{act}", "verb": label, "accept": acc})
+        print(f"Accepted now: {', '.join(acc) or '(none)'}.")
+        return
+    if act == "disable":
+        gone = metrics_sender.disable_command(METRICS_SENDER_DIR)
+        if gone:
+            audit_fleet({"event": "command.disable"})
+        print("Commands disabled; the hub's key for this node no longer works."
+              if gone else "Commands were not enabled.")
+        return
+    if act == "add":
+        text = sys.stdin.read()
+        try:
+            node, secret = fleet_cmd.read_key_text(text)
+        except fleet_cmd.Refusal as exc:
+            die(str(exc))
+        keys = _read_json_file(FLEET_CMD_KEYS) or {}
+        replaced = node in keys
+        keys[node] = {"secret": secret, "added": fleet_cmd.iso(now)}
+        _write_json_private(FLEET_CMD_KEYS, keys)
+        audit_fleet({"event": "command.key", "node": node, "replaced": replaced})
+        print(f"Command key for '{node}' {'replaced' if replaced else 'stored'}. "
+              f"Try: sudo oaap fleet command send {node} ping --wait 120")
+        return
+    if act == "send":
+        if not label or not extra:
+            die("fleet command send <node> <verb> [--ttl 15m] [--wait 120]")
+        try:
+            ttl = fleet_cmd.parse_ttl(args.ttl or "15m")
+        except fleet_cmd.Refusal as exc:
+            die(str(exc))
+        cmd, entry = fleet_command_send(label, extra, ttl, now, (args.via or "").strip())
+        way = "direkt" if entry == fleet_node_name() else f"über {entry}"
+        print(f"Sent {cmd['id']} ({extra} to {label}, {way}), expires {cmd['expires']}.")
+        wait = int(args.wait or 0)
+        end = time.time() + wait
+        while wait:
+            row = next((r for r in fleet_command_rows(label) if r["id"] == cmd["id"]), None)
+            if row and row["state"] in fleet_cmd.STATES:
+                _fleet_command_print([row])
+                return
+            if time.time() >= end:
+                print("No answer yet -- 'oaap fleet command list' shows it when it comes.")
+                return
+            time.sleep(3)
+        return
+    if act in ("list", "show"):
+        if act == "show" and not label:
+            have = metrics_sender.load_command(METRICS_SENDER_DIR)
+            print("This node: " + (f"commands on since {have['since']}, accepted: "
+                                   f"{', '.join(have['accept']) or '(none)'}" if have
+                                   else "commands off ('oaap fleet command enable')"))
+            log = metrics_sender.command_log(METRICS_SENDER_DIR, 10)
+            for r in log:
+                print(f"  {r.get('at')}  {r.get('id') or '-':<20} {r.get('verb') or '-':<12} "
+                      f"{r.get('verdict')}" + (f" ({r['why']})" if r.get("why") else "")
+                      + (f" -> {r['answer']}" if r.get("answer") else ""))
+            keys = _read_json_file(FLEET_CMD_KEYS) or {}
+            if keys:
+                print("As hub: command keys for " + ", ".join(sorted(keys)) + ".")
+            return
+        _fleet_command_print(fleet_command_rows(label))
+        return
+    die("fleet command: enable | show | accept <verb> | refuse <verb> | key | disable "
+        "| add | send <node> <verb> | list [<node>]")
+
+
 def cmd_fleet(args):
     if args.object == "pair":
         return cmd_fleet_pair(args)
+    if args.object == "command":
+        return cmd_fleet_command(args)
     if args.object == "disclose":
         if args.action == "show":
             return _fleet_disclose_show(fleet_disclose_load())
@@ -48672,14 +48862,22 @@ def build_parser():
     pas.set_defaults(fn=cmd_assets)
     pf = sub.add_parser("fleet",
                         help="the fleet: keys for /fleet/status (RFC-0021), the hub, disclosure, pairing (RFC-0085)")
-    pf.add_argument("object", choices=["key", "hub", "disclose", "pair"])
+    pf.add_argument("object", choices=["key", "hub", "disclose", "pair", "command"])
     pf.add_argument("action", choices=["issue", "list", "revoke", "show", "twin",
                                        "count", "pseudonym", "names", "default",
                                        "code", "offer", "entry", "apply", "classes",
-                                       "unpair", "remove"])
+                                       "unpair", "remove",
+                                       # RFC-0089 'command'
+                                       "enable", "disable", "accept", "refuse", "key",
+                                       "add", "send"])
+    pf.add_argument("--ttl", default="",
+                    help="for 'command send': expiry, e.g. 15m (default), at most 24h")
+    pf.add_argument("--wait", default="0",
+                    help="for 'command send': seconds to wait for the answer")
     pf.add_argument("--via", default="",
                     help="for 'pair code': the entry the node sends through (default: "
-                         "this hub directly, RFC-0085 stage 3)")
+                         "this hub directly, RFC-0085 stage 3); for 'command send': the "
+                         "entry to publish through (default: where the node was last seen)")
     pf.add_argument("--lan", action="store_true",
                     help="for 'pair code' (direct): the node sits in this hub's LAN and "
                          "connects to its LAN address")
@@ -48696,6 +48894,8 @@ def build_parser():
     pf.add_argument("label", nargs="?",
                     help="who watches, e.g. fleetview@oaap-demo; for 'hub twin' the "
                          "tenant whose twin the fleet writes (default oaap-ops)")
+    pf.add_argument("extra", nargs="?",
+                    help="for 'command send <node> <verb>': the verb")
     pf.set_defaults(fn=cmd_fleet)
     pmg = sub.add_parser("migrate-guard", help="internal: the secret-file guard into old "
                                                 "instance sites (RFC-0084, called by update)")

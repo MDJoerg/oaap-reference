@@ -428,7 +428,7 @@ def key_cmd(**kw):
 
 out, code = key_cmd(name="oaapx02", kind="node", node="oaapx02")
 ok("--kind node stellt aus und sagt, was er darf und dass er nur den Broker oeffnet",
-   code == 0 and "may publish under oaap-node/oaapx02/" in out and "cannot subscribe" in out
+   code == 0 and "may publish under oaap-node/oaapx02/" in out and "cannot subscribe to anything" in out
    and "broker and nothing else" in out and "oaapk_" in out, out)
 ok("... gueltig 365 Tage (Vorgabe fuer Broker-Schluessel)",
    mi.load_keys()[-1]["expires"][:4] == str(int(mi._now_iso()[:4]) + 1)

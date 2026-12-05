@@ -16,8 +16,9 @@ Three kinds of key reach the broker:
             publish in a tenant's tree: the relay (identity's own check,
             not this module) and nobody else.
   node      one OAAP node (RFC-0052). May publish under
-            `<root>/<node>/#` and do nothing else: it cannot subscribe,
-            so a stolen node key reads nothing, not even its own branch.
+            `<root>/<node>/#`, and read one thing: its own commands
+            (RFC-0089, `cmd_filter`), signed and expiring. A stolen node
+            key reads nothing else, not even its own branch.
   operator  the operator's own people, tools and devices: a list of
             grants (a topic filter and read / write / readwrite) on trees
             OUTSIDE `oaap/`. Writing is allowed -- the broker is not a
@@ -56,6 +57,11 @@ VIA_ROOT = "oaap-via"
 FLEET_ROOT = "oaap-fleet"
 # The platform's watching principal (RFC-0085 stage 2): reads, never writes.
 WATCH_USER = "oaap.watch"
+# The hub's commanding principal (RFC-0089 stage 1): publishes commands into
+# the control tree and does nothing else -- no read, no other topic.
+COMMAND_USER = "oaap.command"
+_COMMAND_TOPIC = re.compile(r"^oaap-fleet/control/[a-z0-9][a-z0-9-]{0,38}[a-z0-9]/cmd/"
+                            r"[a-z0-9][a-z0-9-]{0,38}[a-z0-9]/c-\d{8}-[0-9a-f]{8}$")
 ACCESS = ("read", "write", "readwrite")
 MAX_GRANTS = 50
 MAX_FILTER = 200
@@ -211,6 +217,24 @@ def watch_allows(topic, acc, root):
     return False, "outside what the watch principal reads"
 
 
+def command_allows(topic, acc):
+    """(allowed, reason) for `oaap.command`: one literal command topic,
+    publish only. What it may SAY there is the node's business (signature,
+    accepted verbs -- fleet_cmd.judge)."""
+    if need(acc) != "write":
+        return False, "the command principal only publishes"
+    if not isinstance(topic, str) or not _COMMAND_TOPIC.match(topic):
+        return False, "only oaap-fleet/control/<entry>/cmd/<node>/<id>"
+    return True, ""
+
+
+def cmd_filter(node):
+    """What a node key may subscribe and read: its own commands through any
+    entry (RFC-0089 §2.1) -- signed and expiring, so reading them gives a
+    stolen key nothing it could use."""
+    return f"{FLEET_ROOT}/control/+/cmd/{node}/#"
+
+
 def decide(rec, topic, acc, root, tenant_allowed):
     """(allowed, reason) for one key record, one topic, one access.
 
@@ -240,8 +264,10 @@ def decide(rec, topic, acc, root, tenant_allowed):
             return False, "a node key without a valid node name"
         if what == "write" and covers(f"{root}/{node}/#", topic):
             return True, ""
+        if what == "read" and covers(cmd_filter(node), topic):
+            return True, ""             # RFC-0089: its own commands
         return False, ("a node key may only publish under "
-                       f"{root}/{node}/")
+                       f"{root}/{node}/ and read its commands")
     if kind == "operator":
         for g in rec.get("grants") or []:
             if g.get("access") in ("readwrite", what) and \

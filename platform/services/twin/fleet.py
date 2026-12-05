@@ -69,12 +69,15 @@ SUBSCRIPTIONS = [f"{ROOT}/+/alive", f"{ROOT}/+/status", f"{ROOT}/+/broker",
                  f"{ROOT}/+/events/#", f"{ROOT}/+/bridge/+",
                  f"{VIA}/+/+/alive", f"{VIA}/+/+/status", f"{VIA}/+/+/broker",
                  f"{VIA}/+/+/events/#", f"{FLEET}/bridge/#",
-                 f"{ROOT}/+/metrics/+", f"{VIA}/+/+/metrics/+"]
+                 f"{ROOT}/+/metrics/+", f"{VIA}/+/+/metrics/+",
+                 # RFC-0089: the nodes' answers to the hub's commands
+                 f"{ROOT}/+/cmd/+", f"{VIA}/+/+/cmd/+"]
+COMMANDS_KEEP = 200
 
 lock = threading.Lock()
 state = {"v": 1, "started": int(time.time()), "written": 0, "connected": False,
          "messages": 0, "bad": 0, "nodes": {}, "bridges": {}, "brokers": {}, "events": [],
-         "sink": {}}
+         "sink": {}, "commands": {}}
 dirty = True
 # What waits for the twin (fleet_sink): new status documents, metric points.
 pending = {"status": {}, "points": []}
@@ -88,7 +91,7 @@ def load_previous():
             old = json.load(f)
     except (OSError, ValueError):
         return
-    for k in ("nodes", "bridges", "brokers", "events", "sink"):
+    for k in ("nodes", "bridges", "brokers", "events", "sink", "commands"):
         if isinstance(old.get(k), type(state[k])):
             state[k] = old[k]
     # a bridge record without its entry and hub is of an older build
@@ -138,6 +141,10 @@ def _alive(key, name, via, payload, now):
             n["resets"] = int(n.get("resets", 0)) + 1   # the node's state began anew
     n["alive"] = {k: payload.get(k) for k in ("t", "seq", "version", "interval", "lost",
                                               "events_dropped")}
+    acc = payload.get("commands")
+    if isinstance(acc, list):
+        # RFC-0089 §2.4: the verbs this node accepts
+        n["alive"]["commands"] = [str(v)[:40] for v in acc[:20]]
     cls = payload.get("classes")
     if isinstance(cls, list):
         # RFC-0085 §4.4 / A3: what the node offers -- a class it does not
@@ -182,6 +189,18 @@ def handle(topic, raw, now):
         return False
     if not isinstance(payload, (dict, list)):
         return False
+    if cls == "cmd" and len(rest) == 2 and isinstance(payload, dict):
+        # RFC-0089 §2.5: an answer. The topic names node and id; a body
+        # naming another id is not placed.
+        if payload.get("id") != rest[1] or payload.get("state") not in (
+                "accepted", "refused", "done", "failed"):
+            return False
+        cm = state.setdefault("commands", {})
+        cm[rest[1]] = {"node": name, "via": via, "rx": now,
+                       **{k: payload[k] for k in ("state", "at", "text", "data") if k in payload}}
+        for old in sorted(cm, key=lambda k: cm[k].get("rx", 0))[:-COMMANDS_KEEP]:
+            del cm[old]
+        return True
     if cls == "alive" and isinstance(payload, dict):
         _alive(key, name, via, payload, now)
         return True

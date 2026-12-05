@@ -44,6 +44,7 @@ import ssl
 import struct
 import time
 
+import fleet_cmd
 import metrics
 
 DEFAULT_ROOT = "oaap-node"
@@ -64,6 +65,14 @@ EVENTS_OUT = "events-out"            # one file per notification
 EVENTS_KEEP = 500
 BROKER_FRESH = 180           # an older broker-watch.json is not sent
 SECRET_FILE = "sender.secret"
+# RFC-0089: commands from the hub -- the node's own decision (§2.4)
+COMMAND_FILE = "command.json"        # {"accept": [verbs], "since"}
+COMMAND_SECRET = "command.secret"    # the HMAC secret the hub shares, 0600
+COMMAND_SEEN = "command-seen.json"   # the journal: ids of the last 7 days
+COMMAND_LOG = "command-log.jsonl"    # what came and the verdict, newest last
+COMMAND_LOG_KEEP = 500
+COMMAND_WAIT = 2                     # seconds to gather what waits after CONNECT
+SESSION_EXPIRY = 7 * 86400           # = the brokers' persistent_client_expiration
 
 _NODE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,38}[a-z0-9]$")
 _LEVEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
@@ -300,6 +309,152 @@ def remove_config(cfg_dir, metrics_dir):
     return gone
 
 
+# --- commands from the hub (RFC-0089) ---------------------------------
+
+def load_command(cfg_dir):
+    """{"accept": [...], "secret"} when this node takes commands, else None."""
+    d = _read_json(_path(cfg_dir, COMMAND_FILE))
+    try:
+        with open(_path(cfg_dir, COMMAND_SECRET), encoding="utf-8") as f:
+            secret = f.read().strip()
+    except OSError:
+        secret = ""
+    if not isinstance(d, dict) or not secret:
+        return None
+    acc = [v for v in d.get("accept") or [] if v in fleet_cmd.VERBS]
+    return {"accept": acc, "secret": secret, "since": d.get("since", "")}
+
+
+def enable_command(cfg_dir, now):
+    """Make the secret (once) and the accepted list (D3: ping, status.send).
+    -> (config, made) -- `made` False when it was already enabled."""
+    have = load_command(cfg_dir)
+    if have:
+        return have, False
+    os.makedirs(cfg_dir, exist_ok=True)
+    _write_private(_path(cfg_dir, COMMAND_SECRET), fleet_cmd.new_secret() + "\n")
+    _write_private(_path(cfg_dir, COMMAND_FILE), json.dumps(
+        {"accept": list(fleet_cmd.DEFAULT_ACCEPT), "since": fleet_cmd.iso(now)}) + "\n")
+    return load_command(cfg_dir), True
+
+
+def set_accept(cfg_dir, verb, on):
+    have = load_command(cfg_dir)
+    if not have:
+        raise ConfigError("commands are off on this node ('oaap fleet command enable')")
+    if verb not in fleet_cmd.VERBS:
+        raise ConfigError(f"unknown verb {verb!r} (known: {', '.join(fleet_cmd.VERBS)})")
+    acc = [v for v in fleet_cmd.VERBS
+           if (v in have["accept"] and v != verb) or (v == verb and on)]
+    _write_private(_path(cfg_dir, COMMAND_FILE), json.dumps(
+        {"accept": acc, "since": have.get("since", "")}) + "\n")
+    return acc
+
+
+def disable_command(cfg_dir):
+    gone = False
+    for name in (COMMAND_FILE, COMMAND_SECRET):
+        try:
+            os.remove(_path(cfg_dir, name))
+            gone = True
+        except OSError:
+            pass
+    return gone
+
+
+def command_key(cfg_dir, now):
+    """The key text a person carries to the hub (holds the secret)."""
+    cfg, have = load_config(cfg_dir), load_command(cfg_dir)
+    if not cfg or not have:
+        raise ConfigError("no sender, or commands are off on this node")
+    return fleet_cmd.key_text(cfg["node"], have["secret"], now)
+
+
+def command_log(cfg_dir, n=20):
+    try:
+        with open(_path(cfg_dir, COMMAND_LOG), encoding="utf-8") as f:
+            lines = f.readlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines[-n:]:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+def _log_command(cfg_dir, rec):
+    path = _path(cfg_dir, COMMAND_LOG)
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.readlines()[-(COMMAND_LOG_KEEP - 1):]
+    except OSError:
+        lines = []
+    lines.append(json.dumps(rec, ensure_ascii=False) + "\n")
+    _write_private(path, "".join(lines))
+
+
+def _uptime():
+    try:
+        with open("/proc/uptime", encoding="ascii") as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def _execute(verb, version, now):
+    if verb == "ping":
+        return fleet_cmd.ping(version, _uptime(), now)
+    raise RuntimeError(f"{verb} is not built on this node")
+
+
+def handle_commands(client, cfg, cfg_dir, have, msgs, now, version, audit=None):
+    """Judge, run and answer what arrived. -> how many answers went out."""
+    seen = _read_json(_path(cfg_dir, COMMAND_SEEN))
+    seen = seen if isinstance(seen, dict) else {}
+    n = 0
+    for topic_name, payload in msgs:
+        try:
+            cmd = json.loads(payload.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            cmd = None
+        state, why = fleet_cmd.judge(cmd, topic_name, cfg["node"], have["secret"], now,
+                                     seen, have["accept"])
+        c = cmd if isinstance(cmd, dict) else {}
+        rec = {"at": fleet_cmd.iso(now), "id": str(c.get("id", ""))[:40],
+               "verb": str(c.get("verb", ""))[:40], "by": str(c.get("by", ""))[:120],
+               "topic": topic_name[:200], "verdict": state or "ignored", "why": why}
+        if state is None:
+            _log_command(cfg_dir, rec)
+            continue
+        cid = c["id"]
+        # spent BEFORE it runs: a crash after this never runs it twice
+        seen = fleet_cmd.remember(seen, cid, now)
+        _write_private(_path(cfg_dir, COMMAND_SEEN), json.dumps(seen))
+        if state == "accepted":
+            try:
+                text, data = _execute(c["verb"], version, now)
+                ans = fleet_cmd.answer(cid, "done", now, text, data)
+            except Exception as exc:  # noqa: BLE001 -- the answer says it
+                ans = fleet_cmd.answer(cid, "failed", now, f"{type(exc).__name__}: {exc}")
+        else:
+            ans = fleet_cmd.answer(cid, "refused", now, why)
+        client.publish(fleet_cmd.answer_topic(cfg["root"], cfg["node"], cid),
+                       json.dumps(ans, ensure_ascii=False, separators=(",", ":"))
+                       .encode("utf-8"), retain=False)
+        n += 1
+        rec.update({"answer": ans["state"], "text": ans.get("text", "")})
+        _log_command(cfg_dir, rec)
+        if audit:
+            try:
+                audit({"event": "command", **rec})
+            except Exception:  # noqa: BLE001 -- the log line above holds it
+                pass
+    return n
+
+
 # --- the run state ----------------------------------------------------
 
 def load_state(metrics_dir):
@@ -341,10 +496,15 @@ def _utf8(s):
     return struct.pack(">H", len(b)) + b
 
 
-def connect_packet(client_id, user, secret, keepalive=KEEPALIVE):
-    body = (_utf8("MQTT") + b"\x05" + b"\xc2" + struct.pack(">H", keepalive)
-            + b"\x00"                       # no properties
-            + _utf8(client_id) + _utf8(user) + _utf8(secret))
+def connect_packet(client_id, user, secret, keepalive=KEEPALIVE, persistent=False):
+    """`persistent` (RFC-0089 §2.1): clean start off and a session expiry,
+    so a command published while the node was away waits in the broker."""
+    if persistent:
+        flags, props = b"\xc0", b"\x05\x11" + struct.pack(">I", SESSION_EXPIRY)
+    else:
+        flags, props = b"\xc2", b"\x00"     # clean start, no properties
+    body = (_utf8("MQTT") + b"\x05" + flags + struct.pack(">H", keepalive)
+            + props + _utf8(client_id) + _utf8(user) + _utf8(secret))
     return b"\x10" + _varlen(len(body)) + body
 
 
@@ -354,20 +514,32 @@ def publish_packet(topic_name, payload, packet_id, retain=True):
     return bytes([0x32 | (1 if retain else 0)]) + _varlen(len(body)) + body
 
 
-def subscribe_packet(filters, packet_id):
-    """SUBSCRIBE at QoS 0 for every filter (MQTT 5, no properties)."""
+def subscribe_packet(filters, packet_id, qos=0):
+    """SUBSCRIBE at `qos` for every filter (MQTT 5, no properties)."""
     body = struct.pack(">H", packet_id) + b"\x00" + b"".join(
-        _utf8(f) + b"\x00" for f in filters)
+        _utf8(f) + bytes([qos]) for f in filters)
     return b"\x82" + _varlen(len(body)) + body
 
 
+def puback_packet(packet_id):
+    return b"\x40\x02" + struct.pack(">H", packet_id)
+
+
+def publish_id(flags, body):
+    """The packet id of a QoS-1/2 PUBLISH, else None."""
+    if not (flags >> 1) & 3:
+        return None
+    n = struct.unpack(">H", body[:2])[0]
+    return struct.unpack(">H", body[2 + n:4 + n])[0]
+
+
 def parse_publish(flags, body):
-    """(topic, payload bytes, retained) of an incoming QoS-0 PUBLISH."""
+    """(topic, payload bytes, retained) of an incoming PUBLISH."""
     n = struct.unpack(">H", body[:2])[0]
     name = body[2:2 + n].decode("utf-8", "replace")
     i = 2 + n
     if (flags >> 1) & 3:
-        i += 2                      # a packet id (we subscribe at 0, but)
+        i += 2                      # the packet id
     plen, mult = 0, 1               # the properties' varint length
     while True:
         b = body[i]
@@ -420,6 +592,18 @@ class Client:
         # (the node's care event, appctl._care_publish) names itself,
         # so that two connections never kick each other off the broker.
         self.client_id = client_id or "oaap-metrics-" + cfg["node"]
+        # RFC-0089: QoS-1 messages that arrive while this client waits for
+        # something else -- acknowledged and kept, never skipped (a skipped
+        # one would come again only at the next connection, and again ...)
+        self.inbox = []
+
+    def _incoming(self, flags, body):
+        """A PUBLISH from the broker: acknowledge it (QoS 1), keep it."""
+        name, payload, _retained = parse_publish(flags, body)
+        pid = publish_id(flags, body)
+        if pid is not None:
+            self.sock.sendall(puback_packet(pid))
+        self.inbox.append((name, payload))
 
     def _timeout(self, cap):
         left = self.deadline - time.monotonic()
@@ -427,7 +611,7 @@ class Client:
             raise SenderError("the time budget of this run is used up")
         return max(0.5, min(cap, left))
 
-    def connect(self, secret):
+    def connect(self, secret, persistent=False):
         scheme, host, port = parse_url(self.cfg["url"])
         dial = self.cfg.get("address") or host
         try:
@@ -447,7 +631,8 @@ class Client:
         self.sock = sock
         try:
             sock.settimeout(self._timeout(CONNECT_TIMEOUT))
-            sock.sendall(connect_packet(self.client_id, self.cfg["user"], secret))
+            sock.sendall(connect_packet(self.client_id, self.cfg["user"], secret,
+                                        persistent=persistent))
             ptype, _flags, body = read_packet(sock)
         except (OSError, struct.error) as exc:
             self.close()
@@ -498,16 +683,49 @@ class Client:
             raise SenderError(f"subscription failed ({type(exc).__name__})") from None
         return out
 
+    def receive(self, filters, seconds):
+        """Subscribe at QoS 1 and gather for `seconds` what arrives; every
+        message is acknowledged and lands in `self.inbox` (RFC-0089)."""
+        self.pid = self.pid % 65535 + 1
+        try:
+            self.sock.settimeout(self._timeout(CONNECT_TIMEOUT))
+            self.sock.sendall(subscribe_packet(filters, self.pid, qos=1))
+            end = time.monotonic() + seconds
+            while True:
+                left = min(end - time.monotonic(), self.deadline - time.monotonic())
+                if left <= 0:
+                    break
+                self.sock.settimeout(max(0.05, left))
+                try:
+                    ptype, flags, body = read_packet(self.sock)
+                except socket.timeout:
+                    break
+                if ptype == 9:
+                    codes = body[3:] if len(body) > 3 else b""
+                    bad = [f for f, c in zip(filters, codes) if c >= 0x80]
+                    if bad:
+                        raise AuthRefused("the broker refused the subscription "
+                                          f"to {', '.join(bad)}")
+                elif ptype == 3:
+                    self._incoming(flags, body)
+        except (OSError, struct.error, IndexError) as exc:
+            raise SenderError(f"subscription failed ({type(exc).__name__})") from None
+        out, self.inbox = self.inbox, []
+        return out
+
     def publish(self, topic_name, payload, retain=True):
         self.pid = self.pid % 65535 + 1
         try:
             self.sock.settimeout(self._timeout(CONNECT_TIMEOUT))
             self.sock.sendall(publish_packet(topic_name, payload, self.pid, retain))
             while True:
-                ptype, _flags, body = read_packet(self.sock)
+                ptype, flags, body = read_packet(self.sock)
                 if ptype == 4 and len(body) >= 2 and \
                         struct.unpack(">H", body[:2])[0] == self.pid:
-                    break               # (anything else is not ours: skip it)
+                    break
+                if ptype == 3:          # a command arriving meanwhile: keep it
+                    self._incoming(flags, body)
+                # (anything else is not ours: skip it)
         except (OSError, struct.error) as exc:
             raise SenderError(f"no acknowledgement ({type(exc).__name__})") \
                 from None
@@ -590,7 +808,7 @@ def spool_event(metrics_dir, item):
         return False
 
 
-def _publish_classes(client, cfg, metrics_dir, st, now, version):
+def _publish_classes(client, cfg, metrics_dir, st, now, version, accept=None):
     """alive, then events, status and broker. Updates `st` in place;
     returns how many messages went out."""
     n = 0
@@ -601,6 +819,8 @@ def _publish_classes(client, cfg, metrics_dir, st, now, version):
              "events_dropped": int(st.get("events_dropped", 0))}
     if "classes" in cfg:
         alive["classes"] = list(cfg.get("classes") or ())
+    if accept is not None:
+        alive["commands"] = list(accept)        # RFC-0089 §2.4: what the hub may ask
     client.publish(class_topic(cfg, "alive"),
                    json.dumps(alive, separators=(",", ":")).encode("utf-8"))
     st["alive_seq"] = seq
@@ -631,7 +851,7 @@ def _publish_classes(client, cfg, metrics_dir, st, now, version):
     return n
 
 
-def run(metrics_dir, cfg_dir, now=None, client_factory=Client, version=""):
+def run(metrics_dir, cfg_dir, now=None, client_factory=Client, version="", audit=None):
     """Send `alive`, the class files and what is waiting. Never raises;
     returns what happened:
     {"status": "unconfigured"|"backoff"|"ok"|"error", "sent": n}."""
@@ -659,11 +879,21 @@ def run(metrics_dir, cfg_dir, now=None, client_factory=Client, version=""):
                                      and is_private_host(host)):
             raise ConfigError("a plain mqtt:// target is not allowed here")
         client = client_factory(cfg, time.monotonic() + RUN_BUDGET)
-        client.connect(secret)
+        have = load_command(cfg_dir)
+        if have:
+            # RFC-0089: a persistent session -- what the hub sent while this
+            # node was away waits in the broker and arrives right here
+            client.connect(secret, persistent=True)
+            msgs = client.receive([fleet_cmd.cmd_filter(cfg["node"])], COMMAND_WAIT)
+            st["commands_answered"] = int(st.get("commands_answered", 0)) + \
+                handle_commands(client, cfg, cfg_dir, have, msgs, now, version, audit)
+        else:
+            client.connect(secret)
         # RFC-0085 stage 2: alive on every run -- a node with nothing
         # queued is exactly the node whose silence must be noticed.
         st["class_sent_total"] = int(st.get("class_sent_total", 0)) + \
-            _publish_classes(client, cfg, metrics_dir, st, now, version)
+            _publish_classes(client, cfg, metrics_dir, st, now, version,
+                             have["accept"] if have else None)
         for e in metrics.queue_pending(metrics_dir):
             if not sends(cfg, "metrics"):
                 done = e["q"]           # not offered: taken off the queue unsent
@@ -676,6 +906,10 @@ def run(metrics_dir, cfg_dir, now=None, client_factory=Client, version=""):
             sent += 1
             if sent % ACK_EVERY == 0:
                 metrics.queue_ack(metrics_dir, done)
+        if have and getattr(client, "inbox", None):
+            msgs, client.inbox = client.inbox, []
+            st["commands_answered"] = int(st.get("commands_answered", 0)) + \
+                handle_commands(client, cfg, cfg_dir, have, msgs, now, version, audit)
         client.close()
         client = None
     except SenderError as exc:

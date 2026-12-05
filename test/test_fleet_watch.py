@@ -169,6 +169,24 @@ if have_paho:
     fl.handle("oaap-node/oaap-test/alive", A(1, "2027-01-15T09:00:00Z"), NOW + 3)
     ok("Folgenummer faellt: der Knoten begann neu (gezaehlt, keine Luecke)",
        fl.state["nodes"]["oaap-test"]["resets"] == 1 and fl.state["nodes"]["oaap-test"]["gaps"] == 3)
+    # RFC-0089: Antworten auf Kommandos, direkt und ueber den Eingang
+    cid = "c-20270115-0a1b2c3d"
+    ok("Antwort eines direkten Knotens landet unter ihrer Nummer",
+       fl.handle(f"oaap-node/oaap-test/cmd/{cid}",
+                 json.dumps({"v": 1, "id": cid, "state": "done", "text": "Version 1"}).encode(), NOW)
+       and fl.state["commands"][cid]["state"] == "done"
+       and fl.state["commands"][cid]["node"] == "oaap-test")
+    ok("Antwort ueber den Eingang nennt ihn",
+       fl.handle(f"oaap-via/oaapx01/oaapx01/cmd/{cid[:-1]}e",
+                 json.dumps({"v": 1, "id": cid[:-1] + "e", "state": "refused"}).encode(), NOW)
+       and fl.state["commands"][cid[:-1] + "e"]["via"] == "oaapx01")
+    ok("Antwort mit fremder Nummer im Koerper wird nicht eingeordnet",
+       not fl.handle(f"oaap-node/oaap-test/cmd/{cid}",
+                     json.dumps({"id": "c-x", "state": "done"}).encode(), NOW))
+    ok("alive mit commands: die Verben stehen beim Knoten",
+       fl.handle("oaap-node/oaap-bernd/alive", json.dumps(
+           {"v": 1, "t": "2027-01-15T08:00:00Z", "seq": 1, "commands": ["ping"]}).encode(), NOW)
+       and fl.state["nodes"]["oaap-bernd"]["alive"]["commands"] == ["ping"])
     ok("ein alive ueber den Eingang", fl.handle("oaap-via/oaapx01/oaapx01/alive", A(2), NOW)
        and fl.state["nodes"]["oaapx01/oaapx01"]["via"] == "oaapx01")
     ok("Bruecke (Stufe-1-Thema): 1, die Zentrale aus dem Thema",

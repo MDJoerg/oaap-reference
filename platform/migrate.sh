@@ -154,6 +154,21 @@ if [ -f "$ENVF" ] && ! grep -q '^BROKER_WATCH_KEY=' "$ENVF"; then
   say "  Done."
 fi
 
+# --- the hub's commanding principal (RFC-0089 stage 1) ---
+# 'oaap.command' publishes signed commands into oaap-fleet/control/ and
+# does nothing else. Held by identity (to check it) and read by the host
+# ('oaap fleet command send'); no container sends with it.
+if [ -f "$ENVF" ] && ! grep -q '^BROKER_COMMAND_KEY=' "$ENVF"; then
+  say ""
+  say "Adding the fleet commands' broker secret (RFC-0089) ..."
+  umask 077
+  printf 'BROKER_COMMAND_KEY=%s
+'     "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' 
+')" >> "$ENVF"
+  docker compose --project-directory "$APP_DIR" --project-name oaap     up -d --no-deps identity >/dev/null 2>&1     || say "  WARNING: identity could not be recreated — run 'docker compose --project-directory $APP_DIR --project-name oaap up -d identity'."
+  say "  Done."
+fi
+
 # --- the node rule of closed egress (RFC-0068 §3.2) ---
 # Before the networks are looked at, because a closed instance without the
 # rule counts as a fault there.
