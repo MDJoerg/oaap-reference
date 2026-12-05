@@ -939,6 +939,32 @@ def add_mapping(state, tenant, group, collection_id, who=""):
     return mid
 
 
+def team_rights(state, tenant, org):
+    """The tenant's teams (RFC-0131: `org.teams` in tenants.json) with what
+    each team's realm group gives here (RFC-0131 §12).
+
+    Pure and read-only. A team's group is `/Teams/<slug>` in the realm; it is
+    compared in the form a mapping stores (`Teams/<slug>`), so the page that
+    shows a team and the mapping that gives a right can never disagree about
+    the name. The members are not here: the realm keeps them (D1).
+    """
+    names = {cid: c["name"] for cid, c in state["collections"].items()
+             if c["tenant"] == tenant}
+    out = []
+    for t in (org or {}).get("teams") or []:
+        if not isinstance(t, dict) or not t.get("slug"):
+            continue
+        g = t.get("group") if isinstance(t.get("group"), dict) else {}
+        path = group_path(g.get("path") or f"Teams/{t['slug']}")
+        gives = sorted({names[m["collection"]] for m in state["mappings"].values()
+                        if m["tenant"] == tenant and m["group"] == path
+                        and m["collection"] in names})
+        out.append({"slug": str(t["slug"]), "title": str(t.get("title") or t["slug"]),
+                    "group": path, "group_state": str(g.get("state") or "none"),
+                    "collections": gives})
+    return out
+
+
 def remove_mapping(state, tenant, mapping_id, who=""):
     """Remove a mapping AND end what it gave, at once.
 

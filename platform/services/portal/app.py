@@ -14487,6 +14487,23 @@ ORG_VIEW_FILE = "/apps-registry/org-view.json"
 ORG_WAIT = 90          # a realm group and a setup call, each a few seconds
 
 
+def _org_team_rights(tid, role):
+    """{slug: [package, ...]} -- what each team's realm group gives (RFC-0131
+    §12), asked of identity as the person on the page; None when identity does
+    not answer (an older identity has no /teams: the page says "nicht lesbar")."""
+    args = {"actor": request.headers.get("X-OAAP-User", "")}
+    if role == "server_admin":
+        args["tenant"] = tid
+    try:
+        r = INTERNAL.get(f"{IDENTITY}/internal/authz/teams", params=args, timeout=5)
+        if r.status_code != 200:
+            return None
+        return {t.get("slug"): list(t.get("collections") or [])
+                for t in (r.json().get("teams") or []) if isinstance(t, dict)}
+    except (requests.RequestException, ValueError):
+        return None
+
+
 def _org_view_part(tid):
     try:
         with open(ORG_VIEW_FILE, encoding="utf-8") as f:
@@ -14511,7 +14528,7 @@ TENANT_ORG_BODY = """
      gelesen{% endif %}.</p>
   {% endif %}
   <table class="mini">
-    <tr><th>Name</th><th>Titel</th><th>Owner</th><th>Gruppe im Realm</th>
+    <tr><th>Name</th><th>Titel</th><th>Owner</th><th>Gruppe im Realm</th><th>Rechte</th>
         {% for s in systems %}<th>{{ s.name }}</th>{% endfor %}</tr>
     {% for r in rows %}
     <tr>
@@ -14524,6 +14541,12 @@ TENANT_ORG_BODY = """
           {% elif r.group.owner %}<br><span class="muted" title="{{ r.group.owner_note }}">Owner nicht darin</span>{% endif %}
           {% else %}<span class="badge todo" title="{{ r.group.note }}">nicht angelegt</span>{% endif %}
           {% else %}<span class="muted">– (der Mandant selbst)</span>{% endif %}</td>
+      <td>{% if r.kind == 'team' %}
+          {% if rights is none %}<span class="dot warn"></span><span class="muted">nicht lesbar</span>
+          {% elif rights.get(r.slug) %}{{ rights.get(r.slug)|join(', ') }}
+          {% else %}<span class="muted">keine</span>{% endif %}
+          {% for a in rights_apps %}<br><a href="{{ a.url }}mappings/new?group=Teams/{{ r.slug }}">Paket zuordnen</a>{% if rights_apps|length > 1 %} <span class="muted">({{ a.name }})</span>{% endif %}{% endfor %}
+          {% else %}<span class="muted">–</span>{% endif %}</td>
       {% for c in r.cells %}
       <td>{% if c.state == 'present' %}<span class="dot ok"></span>da
             {% if c.owners %}<br><span class="muted">Owner: {{ c.owners|join(', ') }}</span>{% endif %}
@@ -14562,6 +14585,9 @@ TENANT_ORG_BODY = """
      im Realm. Apps hängen Rechte daran: im Wiki sieht ein Team-Regal nur diese Gruppe. Die Organisation im
      Ablagesystem legst du danach in der Tabelle an. Umbenennen und Löschen geschieht im Produkt.
      Jede Anlage steht im Protokoll des Mandanten.</p>
+  <p class="muted"><strong>Rechte</strong> zeigt, welche Berechtigungspakete die Gruppe des Teams in den
+     Apps des Mandanten gibt. Zugeordnet wird in {% if rights_apps %}<a href="{{ rights_apps[0].url }}mappings">{{ rights_apps[0].name }}</a>{% else %}der App „Rollen &amp; Rechte“ (nicht installiert){% endif %};
+     wer in der Gruppe ist, bekommt das Paket bei seiner nächsten Anmeldung, wer sie verlässt, verliert es dann.</p>
 </div>
 """
 
@@ -14589,7 +14615,10 @@ def tenant_org_page():
     systems = [dict(v, key=k) for k, v in sorted((part.get("systems") or {}).items())]
     rows = teams.rows(label, teams.org_of(t), systems)
     q = f"?tenant={quote(label)}" if role == "server_admin" else ""
+    rights_apps = [a for a in (part.get("rights_apps") or [])
+                   if isinstance(a, dict) and str(a.get("url", "")).startswith("https://")]
     return page(TENANT_ORG_BODY, "Organisation", "tenant", label=label, rows=rows,
+                rights=_org_team_rights(tid, role), rights_apps=rights_apps,
                 systems=systems, q=q, read=str(part.get("read") or "")[:16].replace("T", " "),
                 msg=request.args.get("msg"), msg_ok=request.args.get("err") is None)
 

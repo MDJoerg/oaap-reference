@@ -20247,6 +20247,22 @@ def _org_read_system(label, key, inst):
             "items": [] if why else teams.own_items(label, doc.get("items"))}
 
 
+def org_rights_apps(tid):
+    """RFC-0131 §12: the tenant's production instances whose admin door is open
+    (`authorization.administer`, e.g. "Rollen & Rechte") -- the page
+    "Organisation" links to them to give a team's group a package. Name and
+    address only; nothing is asked of the app."""
+    out = []
+    for k, i in sorted(load_registry()["instances"].items()):
+        if (instance_tenant_ref(i) != tid or i.get("channel") != "production"
+                or is_rehearsal(i) or not _authz_admin_open(k)):
+            continue
+        names = instance_names(i)
+        if names:
+            out.append({"name": instance_name(k, i), "url": f"https://{names[0]}/"})
+    return out
+
+
 def org_view_write(only=None):
     view = org_view_read()
     parts = view.get("tenants") if isinstance(view.get("tenants"), dict) else {}
@@ -20259,7 +20275,8 @@ def org_view_write(only=None):
             got = _org_read_system(label, key, inst)
             if got is not None:
                 systems[key] = got
-        parts[tid] = {"read": _iso_now(), "systems": systems}
+        parts[tid] = {"read": _iso_now(), "systems": systems,
+                      "rights_apps": org_rights_apps(tid)}
     if not only:
         parts = {k: v for k, v in parts.items() if k in load_tenants()}
     os.makedirs(APPS_DIR, exist_ok=True)

@@ -5627,6 +5627,7 @@ _AUTHZ_ADMIN_ONE = {
     ("POST", "assignments"): "authz_assignments_create",
     ("GET", "mappings"): "authz_mappings_list",
     ("POST", "mappings"): "authz_mappings_create",
+    ("GET", "teams"): "authz_teams_list",
     ("GET", "users"): "authz_admin_users",
     ("GET", "effective"): "authz_admin_effective",
     ("GET", "log"): "authz_admin_log",
@@ -5892,6 +5893,18 @@ def authz_mappings_list():
     return {"mappings": [dict(m, collection_name=names.get(m["collection"], ""))
                          for m in st["mappings"].values()
                          if m["tenant"] == tenant]}
+
+
+@app.get("/internal/authz/teams")
+def authz_teams_list():
+    """The tenant's teams and what each team's realm group gives (RFC-0131
+    §12): the page "Organisation" shows it, an admin app offers the groups.
+    Read only; identity reads tenants.json and never writes it."""
+    role, tenant, _u, bad = _authz_actor(request.args)
+    if bad:
+        return bad
+    org = (known_tenants().get(tenant) or {}).get("org") or {}
+    return {"teams": authz.team_rights(load_authz(), tenant, org)}
 
 
 @app.post("/internal/authz/mappings")
