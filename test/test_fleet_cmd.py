@@ -158,6 +158,9 @@ class FakeClient:
         out, FakeClient.queue = FakeClient.queue, []
         return out
 
+    def subscribe_only(self, filters):
+        FakeClient.subscribed = filters
+
     def publish(self, topic_name, payload, retain=True):
         FakeClient.published.append((topic_name, json.loads(payload), retain))
 
@@ -179,6 +182,11 @@ with tempfile.TemporaryDirectory() as tmp:
        and (os.name == "nt" or oct(os.stat(os.path.join(cdir, s.COMMAND_SECRET)).st_mode)[-3:] == "600"))
     ok("zweites Freischalten macht kein neues Geheimnis",
        s.enable_command(cdir, NOW + 1)[0]["secret"] == have["secret"])
+    FakeClient.connects, FakeClient.subscribed = [], None
+    sess_ok, _ = s.open_session(cdir, client_factory=FakeClient)
+    ok("Sitzung gleich beim Freischalten: persistent, eigener Filter, nichts quittiert",
+       sess_ok and FakeClient.connects == [True]
+       and FakeClient.subscribed == ["oaap-fleet/control/+/cmd/oaap-test/#"])
     k = s.command_key(cdir, NOW)
     ok("Schluesseltext traegt das Geheimnis des Knotens",
        fc.read_key_text(k) == ("oaap-test", have["secret"]))

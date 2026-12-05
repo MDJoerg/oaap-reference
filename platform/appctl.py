@@ -37803,8 +37803,13 @@ def cmd_fleet_command(args):
         have, made = metrics_sender.enable_command(METRICS_SENDER_DIR, now)
         if made:
             audit_fleet({"event": "command.enable", "accept": have["accept"]})
+        # RFC-0089 §2.1: the session must exist before the hub sends
+        sess_ok, sess = metrics_sender.open_session(METRICS_SENDER_DIR)
         print(("Commands enabled" if made else "Commands were already enabled")
               + f"; accepted: {', '.join(have['accept']) or '(none)'}.\n"
+              + ("Broker session: " if sess_ok else "Broker session not made yet ("
+                 ) + sess + ("." if sess_ok else "); the next send makes it -- "
+                             "commands sent before that are lost.") + "\n"
               "Carry the key to the hub: 'sudo oaap fleet command key' here, "
               "'sudo oaap fleet command add' there (paste, then Ctrl-D).")
         return

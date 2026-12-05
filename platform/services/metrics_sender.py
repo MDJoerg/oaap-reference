@@ -713,6 +713,25 @@ class Client:
         out, self.inbox = self.inbox, []
         return out
 
+    def subscribe_only(self, filters):
+        """Subscribe at QoS 1, wait for the SUBACK, acknowledge nothing: a
+        command that arrives meanwhile stays with the broker (open_session)."""
+        self.pid = self.pid % 65535 + 1
+        try:
+            self.sock.settimeout(self._timeout(CONNECT_TIMEOUT))
+            self.sock.sendall(subscribe_packet(filters, self.pid, qos=1))
+            while True:
+                ptype, _flags, body = read_packet(self.sock)
+                if ptype == 9:
+                    codes = body[3:] if len(body) > 3 else b""
+                    bad = [f for f, c in zip(filters, codes) if c >= 0x80]
+                    if bad:
+                        raise AuthRefused("the broker refused the subscription "
+                                          f"to {', '.join(bad)}")
+                    return
+        except (OSError, struct.error, IndexError) as exc:
+            raise SenderError(f"subscription failed ({type(exc).__name__})") from None
+
     def publish(self, topic_name, payload, retain=True):
         self.pid = self.pid % 65535 + 1
         try:
@@ -931,6 +950,30 @@ def run(metrics_dir, cfg_dir, now=None, client_factory=Client, version="", audit
                "ok_at": now, "sent_total": int(st.get("sent_total", 0)) + sent})
     _save_state(metrics_dir, st)
     return {"status": "ok", "sent": sent}
+
+
+def open_session(cfg_dir, client_factory=Client):
+    """RFC-0089 §2.1: make the node's persistent session at the broker now.
+
+    A broker keeps QoS 1 messages only for a session that exists; before
+    the node's first persistent subscribe there is none, and what the hub
+    sends in that gap is lost (measured on oaap-test, 05.12.). So `enable`
+    connects once, subscribes and leaves -- whatever arrives in that short
+    wait stays unacknowledged and comes again on the next run.
+    Returns (ok, sentence)."""
+    cfg = load_config(cfg_dir)
+    secret = load_secret(cfg_dir)
+    if not cfg or not secret:
+        return False, "no sender configured"
+    client = client_factory(cfg, time.monotonic() + RUN_BUDGET)
+    try:
+        client.connect(secret, persistent=True)
+        client.subscribe_only([fleet_cmd.cmd_filter(cfg["node"])])
+    except SenderError as exc:
+        return False, _clean(str(exc), secret)
+    finally:
+        client.close()
+    return True, "the broker keeps commands for this node from now on"
 
 
 def test(cfg_dir):
