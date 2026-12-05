@@ -5,7 +5,7 @@ ohne echten Knoten; wo GNU tar da ist (Linux), auch das Archiv selbst.
 Festgehalten wird:
 A. Was angekreuzt werden darf: nur Volumes und Pfade des Stacks selbst;
    `/`, /etc, Dockers Verzeichnis, der Socket, OAAPs Datenverzeichnis
-   und jeder Pfad, der sie enthält, nie; Modus stop oder live.
+   und jeder Pfad, der sie enthält, nie; Modus stop, live oder (Stufe 5) hook.
 B. Ein neues Volume wird nicht von selbst angekreuzt, sondern gemeldet;
    ein angekreuztes, das fehlt, auch.
 C. Die Kopie: nur Stacks der Mandanten des Archivs; nur angekreuzte
@@ -73,7 +73,7 @@ ok("nur Pfade, die der Stack einbindet",
    "bindet dieser Stack nicht" in refused(s.check_backup_set, FS, [], ["/srv/anderes"], "stop"))
 ok("ein eingebundener, aber verbotener Pfad bleibt verboten",
    "/etc" in refused(s.check_backup_set, FS, [], ["/etc/x"], "stop"))
-ok("Modus nur stop oder live", "Modus" in refused(s.check_backup_set, FS, [], [], "hook"))
+ok("Modus nur stop, live oder hook (Stufe 5)", "Modus" in refused(s.check_backup_set, FS, [], [], "dump"))
 ok("ohne den Stack keine Auswahl", "nicht da" in refused(s.check_backup_set, None, [], [], "stop"))
 ok("gültig: sortiert, ohne Doppelte",
    s.check_backup_set(FS, ["gast_db", "gast_db"], ["/srv/gast/daten/"], "live")

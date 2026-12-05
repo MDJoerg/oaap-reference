@@ -243,8 +243,9 @@ ok("initialize: ohne Person, mit Anweisung „vorschlagen, nicht auslösen“",
    init["serverInfo"]["name"] == "oaap-lage" and init["protocolVersion"] == "2025-06-18"
    and "schlägst du vor" in init["instructions"], init)
 tl = ld.answer(rpc("tools/list"), {"user": "instance:gw", "roles": set()}, R())["result"]["tools"]
-ok("tools/list für die Erkundung (Maschine): genau die vier Werkzeuge",
-   [t["name"] for t in tl] == ["lage_heute", "lage_woche", "instanz_lage", "kampagnen"], tl)
+ok("tools/list für die Erkundung (Maschine): die vier Werkzeuge, dazu gast_stacks (RFC-0122 Stufe 5)",
+   [t["name"] for t in tl] == ["lage_heute", "lage_woche", "instanz_lage", "kampagnen",
+                               "gast_stacks"], tl)
 ok("… alle nur lesend, nichts zerstörend, nichts nach außen",
    all(t["annotations"]["readOnlyHint"] is True and t["annotations"]["destructiveHint"] is False
        and t["annotations"]["openWorldHint"] is False for t in tl))
@@ -449,7 +450,7 @@ if flask is not None:
     ok("GET: 405", r.status_code == 405)
     r = door("instance:gw", "user", body=rpc("tools/list"))
     ok("die Erkundung (Maschine) bekommt den Katalog",
-       r.status_code == 200 and len(r.get_json()["result"]["tools"]) == 4, r.data)
+       r.status_code == 200 and len(r.get_json()["result"]["tools"]) == 5, r.data)
     res, w = tool("instance:gw", "user")
     ok("… aber keine Lage", res is None and "Person" in w, w)
 

@@ -276,7 +276,7 @@ def portainer_summary(api_stacks, endpoint_id=None):
 # paths of an adopted stack; the definition is always in. What may be
 # ticked is decided here, from Docker's report and the record alone.
 
-MODES = ("stop", "live")
+MODES = ("stop", "live", "hook")      # hook: stage 5 (§6.3), check_hook
 # Places a bind path may never be, nor contain (§6.1): copying `/var`
 # would copy Docker's own data and the platform's, so an ANCESTOR of a
 # refused place is refused as well.
@@ -317,7 +317,7 @@ def check_backup_set(found_stack, volumes, paths, mode, data_dir="/var/lib/oaap"
         raise StackRefused("Der Stack ist gerade nicht da -- die Auswahl braucht "
                            "seine Volumes, wie Docker sie meldet")
     if mode not in MODES:
-        raise StackRefused("Modus ist stop oder live")
+        raise StackRefused("Modus ist stop, live oder hook")
     vols = sorted({str(v) for v in volumes or [] if str(v)})
     pths = sorted({norm_path(str(p)) for p in paths or [] if str(p)})
     for v in vols:
@@ -846,3 +846,100 @@ def switch_refusal(npm_names, holders, other_listeners, gateway_ports, proposals
                 + " -- übernehmen oder bewusst zurücklassen (--leave <nr>); "
                   "was zurückbleibt, antwortet nach dem Wechsel nicht mehr")
     return ""
+
+
+# ------------------------------------------------- stage 5 (RFC-0122 §9)
+#
+# oaap.apps.stacks §12. Mode `hook`: a command the server_admin declares
+# runs in one running container of the stack before the copy (a dump);
+# its standard output goes into the archive beside the definition, the
+# stack keeps running. Private networks: a remote access (RFC-0044) into
+# ONE network of an adopted stack, instead of a public name.
+
+HOOK_SECONDS = 900          # s a hook may run; then it counts as failed
+HOOK_CMD_MAX = 400          # characters of the declared command
+_HOOK_BAD = re.compile(r"[\r\n\x00]")
+_SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
+
+
+def check_hook(found_stack, service, command):
+    """{"service", "command": argv} for mode `hook`, or StackRefused.
+
+    The command is split like a shell would split it (shlex) but never
+    given to a shell: whoever wants pipes writes `sh -c '...'` and sees
+    that they did. The service must be one of the stack's own."""
+    import shlex
+    service = str(service or "").strip()
+    command = str(command or "").strip()
+    if not found_stack:
+        raise StackRefused("Der Stack ist gerade nicht da -- der Hook braucht seine Dienste")
+    if not service or not _SERVICE_RE.match(service):
+        raise StackRefused("Modus hook braucht den Dienst, in dem der Befehl läuft "
+                           "(--hook-service)")
+    if service not in (found_stack.get("services") or {}):
+        raise StackRefused(f"Dienst '{service}' gehört nicht zu diesem Stack")
+    if not command:
+        raise StackRefused("Modus hook braucht den Befehl (--hook), z. B. "
+                           "pg_dump -U app app")
+    if len(command) > HOOK_CMD_MAX or _HOOK_BAD.search(command):
+        raise StackRefused(f"Befehl höchstens {HOOK_CMD_MAX} Zeichen, eine Zeile")
+    try:
+        argv = shlex.split(command)
+    except ValueError as e:
+        raise StackRefused(f"Befehl nicht lesbar: {e}")
+    if not argv:
+        raise StackRefused("Modus hook braucht den Befehl (--hook)")
+    return {"service": service, "command": argv, "text": shlex.join(argv)}
+
+
+def hook_file(service):
+    """The archive's file name of a hook's output (service checked above)."""
+    return f"{service}.out"
+
+
+ACCESS_PREFIX = "stack."    # an access's `instance` for a guest stack; instance
+                            # names carry no dot, so the two never meet
+
+
+def access_key(project):
+    return ACCESS_PREFIX + project
+
+
+def access_project(key):
+    """The project of a stack access key, '' for an instance's."""
+    key = str(key or "")
+    if key.startswith(ACCESS_PREFIX) and PROJECT_RE.match(key[len(ACCESS_PREFIX):]):
+        return key[len(ACCESS_PREFIX):]
+    return ""
+
+
+def access_network(found_stack, service=""):
+    """The ONE network an access reaches: the service's own network, or --
+    without a service -- the stack's only network. Docker's shared
+    networks never; several networks need the service to choose."""
+    if not found_stack:
+        raise StackRefused("Der Stack ist gerade nicht da -- der Zugang braucht sein Netz")
+    svcs = found_stack.get("services") or {}
+    if service:
+        if service not in svcs:
+            raise StackRefused(f"Dienst '{service}' gehört nicht zu diesem Stack")
+        net = stack_network(found_stack, service)
+        if not net:
+            raise StackRefused(f"Dienst '{service}' hängt in keinem eigenen Netz")
+        return net
+    nets = sorted({n for s in svcs.values() for n in s.get("networks") or []
+                   if n not in ("bridge", "host", "none")})
+    if not nets:
+        raise StackRefused("Der Stack hat kein eigenes Netz")
+    if len(nets) > 1:
+        raise StackRefused("Der Stack hat mehrere Netze (" + ", ".join(nets)
+                           + ") -- --service wählt das des Dienstes")
+    return nets[0]
+
+
+def foreign_members(members, stack_containers, allowed=()):
+    """Containers on a stack's network that are neither the stack's own nor
+    allowed (the gateway, the connect service): a WireGuard peer reaches
+    the whole network, so a foreign one there refuses the tunnel."""
+    own = set(stack_containers) | set(allowed)
+    return sorted(m for m in members if m and m not in own)

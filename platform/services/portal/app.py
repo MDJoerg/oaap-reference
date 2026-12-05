@@ -11594,8 +11594,14 @@ STACKS_BODY = """
             {% if p.refused %}<span class="muted">({{ p.refused }})</span>{% endif %}</label>
           {% endfor %}
           <label>Modus <select name="mode">
-            <option value="stop" {% if b.mode != 'live' %}selected{% endif %}>stop — für die Kopie angehalten (für Datenbanken)</option>
-            <option value="live" {% if b.mode == 'live' %}selected{% endif %}>live — Kopie im Lauf, bewusst gewählt</option></select></label>
+            <option value="stop" {% if b.mode not in ('live', 'hook') %}selected{% endif %}>stop — für die Kopie angehalten (für Datenbanken)</option>
+            <option value="live" {% if b.mode == 'live' %}selected{% endif %}>live — Kopie im Lauf, bewusst gewählt</option>
+            <option value="hook" {% if b.mode == 'hook' %}selected{% endif %}>hook — erst ein Befehl (Dump), der Stack läuft weiter</option></select></label>
+          <label>Hook: Dienst <select name="hook_service">
+            {% for sv in (a.services or {}).keys() %}<option value="{{ sv }}" {% if (b.hook or {}).service == sv %}selected{% endif %}>{{ sv }}</option>{% endfor %}</select></label>
+          <label>Befehl <input name="hook" size="40" maxlength="400" placeholder="pg_dump -U app app"
+            value="{{ (b.hook or {}).text or '' }}"></label>
+          <span class="muted">nur bei Modus hook; ohne Shell — für eine Pipe <code>sh -c '…'</code></span>
           <button>Sicherung festlegen</button></form>
         <p class="muted">Die Definition (Compose-Datei und Variablen) ist immer dabei. Zurück
           kommt ein Stack an der Maschine: <code>sudo oaap stacks restore {{ a.project }}</code>;
@@ -11667,6 +11673,8 @@ def stacks_act():
     args["identity"] = bool(f.get("identity"))
     args["confirm_public"] = bool(f.get("confirm_public"))
     args["mode"] = str(f.get("mode", "")).strip()[:6]
+    args["hook_service"] = str(f.get("hook_service", "")).strip()[:64]
+    args["hook"] = str(f.get("hook", "")).strip()[:401]
     args["volumes"] = [str(v).strip()[:200] for v in f.getlist("volumes")][:50]
     args["paths"] = [str(v).strip()[:400] for v in f.getlist("paths")][:50]
     res = _queue_and_wait("", {"action": "stacks", "op": op, "args": args},
@@ -21563,6 +21571,26 @@ class _LageReader:
         if refusal:
             return {"ok": False, "error": refusal}
         return _mobile_campaigns(scope, keys)
+
+    state_de = STATE_DE
+
+    def stacks(self):
+        """(role, rows, refusal): the adopted guest stacks of the place's
+        tenant (RFC-0122 §9) -- the stacks view the page reads, cut to the
+        door's tenant; a bound person and a node without the profile read
+        none."""
+        role, scope, keys, _view, refusal = self._reader()
+        if refusal:
+            return role, [], refusal
+        if keys is not None:
+            return "", [], ("Gast-Stacks liest der Administrator (server_admin oder "
+                            "tenant_admin) -- RFC-0122 §10.2.")
+        if "stacks" not in node_profiles():
+            return role, [], "Dieser Knoten hat kein Profil stacks -- keine Gast-Stacks."
+        tid = self.place_tid
+        rows = [a for a in _stacks_json(STACKS_VIEW_FILE).get("adopted") or []
+                if isinstance(a, dict) and (resolve_tenant(a.get("tenant")) or "") == tid]
+        return role, rows, None
 
 
 @app.post(lage_door.LAGE_PATH)

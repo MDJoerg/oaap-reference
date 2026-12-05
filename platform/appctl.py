@@ -46,6 +46,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import socket
@@ -22661,7 +22662,7 @@ def twin_mcp_source(me, taken):
 LAGE_MCP_SOURCE = "lage"
 LAGE_MCP_PATH = "/situation/mcp"           # portal lage_door.LAGE_PATH
 LAGE_MCP_TARGET = "portal:8000"
-LAGE_MCP_VERSION = "0.1"
+LAGE_MCP_VERSION = "0.2"
 LAGE_MCP_ROLES = ["admin", "keyuser", "server_admin", "tenant_admin", "user"]
 LAGE_TENANT_HEADER = "X-OAAP-Lage-Tenant"  # portal lage_door.TENANT_HEADER
 
@@ -26358,6 +26359,11 @@ def stack_retire(project, who="root", role="root"):
     save_stacks(st)
     for e in rec.get("exposures") or []:
         _gateway_leave(e.get("network"), st)
+    # stage 5: a stack no longer adopted keeps no way into its network
+    for aid, a_ in list(load_access().items()):
+        if a_.get("instance") == stacks.access_key(project):
+            with contextlib.suppress(AccessRefused):
+                access_close(aid, who=who, role=role)
     write_stacks_caddy()
     reload_gateway()
     write_stacks_view()
@@ -27303,8 +27309,11 @@ def write_stacks_view():
 STACK_RESTORE_DIR = os.path.join(STACKS_SECRETS_DIR, "restore")
 
 
-def stack_backup_set(project, volumes=None, paths=None, mode=None, who="root", role="root"):
-    """Tick volumes and paths, choose the mode. None keeps what is there."""
+def stack_backup_set(project, volumes=None, paths=None, mode=None, who="root", role="root",
+                     hook_service=None, hook_command=None):
+    """Tick volumes and paths, choose the mode. None keeps what is there.
+    Mode `hook` (stage 5) needs a service and a command; a hook already
+    declared is kept when neither is given again."""
     _stacks_need(role)
     st = load_stacks()
     rec = st.get(project)
@@ -27317,7 +27326,19 @@ def stack_backup_set(project, volumes=None, paths=None, mode=None, who="root", r
         fs, cur.get("volumes", []) if volumes is None else volumes,
         cur.get("paths", []) if paths is None else paths,
         mode or cur.get("mode") or "stop", DATA_DIR)
+    hook = None
+    if md == "hook":
+        old = cur.get("hook") or {}
+        if hook_service is None and hook_command is None and old:
+            hook = stacks.check_hook(fs, old.get("service"),
+                                     shlex.join(old.get("command") or []))
+        else:
+            hook = stacks.check_hook(fs, hook_service if hook_service is not None
+                                     else old.get("service"),
+                                     hook_command if hook_command is not None
+                                     else shlex.join(old.get("command") or []))
     rec["backup"] = {"mode": md, "volumes": vols, "paths": pths,
+                     **({"hook": hook} if hook else {}),
                      # what was on offer when this was decided: a volume
                      # appearing later is reported, not ticked (D11)
                      "seen": sorted(set(fs["volumes"])
@@ -27327,7 +27348,9 @@ def stack_backup_set(project, volumes=None, paths=None, mode=None, who="root", r
     write_stacks_view()
     audit_tenant("stack.backup-set", rec["tenant"], subject=project, who=who, role=role,
                  detail=f"mode {md}; volumes: {', '.join(vols) or 'none'}; "
-                        f"paths: {', '.join(pths) or 'none'}")
+                        f"paths: {', '.join(pths) or 'none'}"
+                        + (f"; hook in {hook['service']}: {shlex.join(hook['command'])}"
+                           if hook else ""))
     return rec["backup"]
 
 
@@ -27495,6 +27518,8 @@ class StackCopy:
         for m in ent["missing"]:
             self.notes.append(f"guest stack '{key}': ticked '{m}' is not there -- "
                               "NOT in this archive")
+        if ent["mode"] == "hook":
+            ent["hook"] = self._hook(sdir, key, tid, b.get("hook") or {}, conts)
         ent["definition"] = _stack_definition(key, conts, os.path.join(sdir, "definition"))
         if not ent["definition"]["source"]:
             self.notes.append(f"guest stack '{key}': definition "
@@ -27505,10 +27530,68 @@ class StackCopy:
             json.dump(ent, f, indent=2)
         self.entries[key] = ent
 
+    def _hook(self, sdir, key, tid, hook, conts):
+        """Mode `hook` (stage 5, §6.3): the declared command in a RUNNING
+        container of the declared service, its standard output into
+        hook/<service>.out (0600) -- never through a shell, never shown.
+        The stack keeps running. A hook that fails, times out or finds no
+        container leaves no file: a half dump is no dump. The second and
+        last thing OAAP ever does inside a guest stack, logged with times
+        (§10.6)."""
+        svc, argv = hook.get("service") or "", list(hook.get("command") or [])
+        out = {"service": svc, "command": argv, "ok": False, "bytes": 0, "seconds": 0.0}
+        cont = next((stacks._name(c) for c in sorted(conts, key=stacks._name)
+                     if stacks._labels(c).get(stacks.SERVICE_LABEL) == svc
+                     and (c.get("State") or {}).get("Running")), "")
+        if not svc or not argv:
+            out["why"] = "kein Hook festgelegt"
+        elif not cont:
+            out["why"] = f"kein laufender Container des Dienstes '{svc}'"
+        else:
+            hdir = os.path.join(sdir, "hook")
+            os.makedirs(hdir, exist_ok=True)
+            os.chmod(hdir, 0o700)
+            path = os.path.join(hdir, stacks.hook_file(svc))
+            t0, at = time.monotonic(), _iso_now()
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    r = subprocess.run(["docker", "exec", "-i", cont, *argv], stdout=f,
+                                       stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                       timeout=stacks.HOOK_SECONDS)
+                code = r.returncode
+            except subprocess.TimeoutExpired:
+                code = None
+            out["seconds"] = round(time.monotonic() - t0, 1)
+            out["container"] = cont
+            if code == 0:
+                out["ok"], out["bytes"] = True, os.path.getsize(path)
+                out["file"] = f"hook/{stacks.hook_file(svc)}"
+                self.bytes += out["bytes"]
+            else:
+                # the command's own error text is foreign content and may
+                # carry secrets: only the exit code is said
+                out["why"] = (f"nach {stacks.HOOK_SECONDS} s abgebrochen" if code is None
+                              else f"Exit-Code {code}")
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+            audit_tenant("stack.hook", tid, subject=key, who="backup", role="server_admin",
+                         result="ok" if out["ok"] else "failed",
+                         detail=f"{shlex.join(argv)} in {cont} at {at}, "
+                                f"{out['seconds']:.0f}s"
+                                + (f", {out['bytes']} bytes" if out["ok"]
+                                   else f", {out['why']}"))
+        if not out["ok"]:
+            self.notes.append(f"guest stack '{key}': hook NOT in this archive -- "
+                              f"{out.get('why')}")
+        return out
+
     def manifest(self):
         return {k: {"tenant": e["tenant"], "mode": e["mode"],
                     "volumes": sorted(e["volumes"]), "paths": sorted(e["paths"].values()),
-                    "missing": e["missing"], "definition": e["definition"]["source"]}
+                    "missing": e["missing"], "definition": e["definition"]["source"],
+                    **({"hook": bool((e.get("hook") or {}).get("ok"))}
+                       if e["mode"] == "hook" else {})}
                 for k, e in self.entries.items()}
 
     def stage_members(self):
@@ -27570,7 +27653,9 @@ class StackCopy:
         for k, e in sorted(self.entries.items()):
             print(f"Guest stack '{k}': {len(e['volumes'])} volume(s), {len(e['paths'])} "
                   f"path(s), mode {e['mode']}, definition "
-                  f"{e['definition']['source'] or 'missing'}")
+                  f"{e['definition']['source'] or 'missing'}"
+                  + (f", hook {e['hook']['bytes']} bytes in {e['hook']['seconds']:.0f}s"
+                     if (e.get("hook") or {}).get("ok") else ""))
         for n in self.notes:
             print(f"NOTE: {n}")
 
@@ -27629,6 +27714,7 @@ def stack_restore_plan(project, archive):
     return {"project": project, "archive": archive, "entry": ent, "rel": rel,
             "volumes": vols, "paths": paths, "bytes": need,
             "definition": (ent.get("definition") or {}),
+            "hook": (ent.get("hook") or {}) if (ent.get("hook") or {}).get("ok") else {},
             "dest": os.path.join(STACK_RESTORE_DIR, project)}
 
 
@@ -27657,6 +27743,20 @@ def stack_restore(plan, who="root"):
              f"--strip-components={depth}", f"{plan['rel']}/definition"])
         for n in os.listdir(dest):
             os.chmod(os.path.join(dest, n), 0o600)
+    if plan.get("hook"):
+        # stage 5: the dump beside the definition -- playing it back is
+        # the admin's act, like deploying (D14)
+        hdir = os.path.join(dest, "hook")
+        shutil.rmtree(hdir, ignore_errors=True)
+        os.makedirs(hdir, exist_ok=True)
+        os.chmod(STACKS_SECRETS_DIR, 0o700)
+        os.chmod(dest, 0o700)
+        os.chmod(hdir, 0o700)
+        depth = len(plan["rel"].split("/")) + 1
+        run(["tar", "-xzf", arch, "-C", hdir, "--no-same-owner",
+             f"--strip-components={depth}", f"{plan['rel']}/hook"])
+        for n in os.listdir(hdir):
+            os.chmod(os.path.join(hdir, n), 0o600)
     tid = plan["entry"]["tenant"]
     if tid not in load_tenants():
         tid = ensure_default_tenant()
@@ -27715,8 +27815,12 @@ def stacks_job(req, actor, role):
         if op == "backup":
             vols = [str(v)[:200] for v in (a.get("volumes") or []) if str(v)][:50]
             pths = [str(v)[:400] for v in (a.get("paths") or []) if str(v)][:50]
-            b = stack_backup_set(txt("project"), vols, pths, txt("mode", 6) or "stop",
-                                 who=who, role=role)
+            md = txt("mode", 6) or "stop"
+            b = stack_backup_set(txt("project"), vols, pths, md, who=who, role=role,
+                                 hook_service=txt("hook_service", 64) if md == "hook"
+                                 else None,
+                                 hook_command=txt("hook", stacks.HOOK_CMD_MAX + 1)
+                                 if md == "hook" else None)
             return True, (f"Sicherung von '{txt('project')}': {len(b['volumes'])} Volume(s), "
                           f"{len(b['paths'])} Pfad(e), Modus {b['mode']}.")
         if op == "retire":
@@ -27725,6 +27829,65 @@ def stacks_job(req, actor, role):
     except stacks.StackRefused as e:
         return False, str(e)
     return False, "Unbekannte Aktion."
+
+
+def _stacks_access_cli(args, who):
+    """`oaap stacks access <project> [list|open|close]` -- RFC-0122 stage 5:
+    a remote access (RFC-0044) into one network of an adopted stack,
+    instead of a public name. Same shapes, same fence, same record as an
+    instance's; close also works with `oaap app access close <id>`."""
+    if os.geteuid() != 0:
+        raise stacks.StackRefused("nur als root (sudo)")
+    key = stacks.access_key(args.project)
+    sub_ = args.instance or "list"
+    if sub_ == "list":
+        rows = access_list(instance=key)
+        if not rows:
+            print(f"No open access into '{args.project}'.")
+        for r in rows:
+            t_ = r.get("target") or {}
+            print(f"{r['id']}  {r['shape']:<10} {r['holder']:<16} until {r['expires']}  "
+                  + (f"{t_.get('service')}:{t_.get('port')}" if r["shape"] == "forward"
+                     else f"network {t_.get('net')}"))
+        return
+    try:
+        if sub_ == "close":
+            rec = access_close(args.access_id, who=who, role="root")
+            if rec.get("instance") != key:
+                print(f"(access {rec['id']} belonged to {rec.get('instance')})")
+            print(f"Access {rec['id']} closed.")
+            return
+        if sub_ != "open":
+            raise stacks.StackRefused("access: list | open | close")
+        if args.shape == "forward":
+            target = {"service": args.service, "port": args.port}
+        else:
+            if not args.endpoint:
+                raise stacks.StackRefused("--shape wireguard needs --endpoint (the address "
+                                          "the peer will dial)")
+            target = {"endpoint": args.endpoint, "service": args.service}
+        rec = access_open(key, args.shape, args.holder or who, hours=args.hours,
+                          target=target, who=who, role="root")
+    except AccessRefused as e:
+        raise stacks.StackRefused(str(e))
+    except ValueError:
+        raise stacks.StackRefused("--port ist eine Zahl")
+    t_ = rec.get("target") or {}
+    print(f"Access {rec['id']} into guest stack '{args.project}' open until "
+          f"{rec['expires']} for '{rec['holder']}' -- {rec['shape']}"
+          + (f" to {t_.get('service')}:{t_.get('port')}" if rec["shape"] == "forward"
+             else f", network {t_.get('net')}") + ".")
+    if rec["shape"] == "forward":
+        print(f"'{rec['holder']}' reaches it with: oaap-expose.py forward "
+              f"--access {rec['id']} --server <this node> --local-port <free>")
+    else:
+        print("")
+        print("This is the ONLY time the .conf is shown. It is not stored;")
+        print("lost it? Close this access and open a new one.")
+        print("")
+        print(rec["conf"])
+        print("It grants exactly this stack's network -- hand it only to the person "
+              "it was opened for.")
 
 
 def cmd_stacks(args):
@@ -27825,14 +27988,19 @@ def cmd_stacks(args):
         if args.action == "backup":
             who = os.environ.get("SUDO_USER") or "root"
             if args.tick_none or args.volume is not None or args.path is not None \
-                    or args.mode:
+                    or args.mode or args.hook_service or args.hook:
                 b = stack_backup_set(args.project,
                                      [] if args.tick_none else args.volume,
                                      [] if args.tick_none else args.path,
-                                     args.mode or None, who=who)
+                                     args.mode or None, who=who,
+                                     hook_service=args.hook_service or None,
+                                     hook_command=args.hook or None)
                 print(f"Backup set of '{args.project}': mode {b['mode']}; volumes "
                       f"{', '.join(b['volumes']) or 'none'}; paths "
-                      f"{', '.join(b['paths']) or 'none'}. The definition is always in.")
+                      f"{', '.join(b['paths']) or 'none'}. The definition is always in."
+                      + (f" Before each copy: {shlex.join(b['hook']['command'])} in "
+                         f"'{b['hook']['service']}', its output into the archive; the "
+                         "stack keeps running." if b.get("hook") else ""))
                 return
             rec = load_stacks().get(args.project)
             if rec is None:
@@ -27843,7 +28011,9 @@ def cmd_stacks(args):
             print(f"'{args.project}' (tenant "
                   f"{(load_tenants().get(rec['tenant']) or {}).get('label', '?')}): "
                   + (f"mode {b.get('mode')}" if b else "no backup set chosen yet "
-                     "-- only its definition goes into the archive"))
+                     "-- only its definition goes into the archive")
+                  + (f"; hook in '{b['hook']['service']}': {shlex.join(b['hook']['command'])}"
+                     if b.get("hook") else ""))
             for v in (fs or {}).get("volumes", []):
                 print(f"  [{'x' if v in (b.get('volumes') or []) else ' '}] volume {v}")
             for p in (fs or {}).get("binds", []):
@@ -27878,6 +28048,10 @@ def cmd_stacks(args):
             d = plan["definition"]
             print(f"  definition ({d.get('source') or 'none'}) -> {plan['dest']}"
                   if d.get("files") else "  no definition in the archive")
+            hk = plan.get("hook") or {}
+            if hk:
+                print(f"  hook output of {hk.get('service')} ({hk.get('bytes', 0) / 1e6:.1f} MB, "
+                      f"from: {shlex.join(hk.get('command') or [])}) -> {plan['dest']}/hook/")
             for sv, x in sorted((ent.get("services") or {}).items()):
                 print(f"  ran: {sv} {x.get('image')} {x.get('digest') or ''}")
             if not args.yes:
@@ -27891,6 +28065,10 @@ def cmd_stacks(args):
                   + f", under the name '{args.project}' -- Compose takes the volumes made "
                   "here. Then adopt it again if this node does not know it: "
                   f"sudo oaap stacks adopt {args.project} --tenant <label>")
+            if hk:
+                print(f"The hook's output lies in {plan['dest']}/hook/"
+                      f"{stacks.hook_file(hk.get('service') or '')} -- playing it back into "
+                      f"'{hk.get('service')}' once the stack runs is YOUR act as well.")
             return
         if args.action == "definition":
             hit, text = portainer_definition(args.project)
@@ -27966,6 +28144,8 @@ def cmd_stacks(args):
         elif args.action == "unexpose":
             stack_unexpose(args.project, args.expose_name, who=who)
             print(f"Exposure '{args.expose_name}' removed.")
+        elif args.action == "access":
+            _stacks_access_cli(args, who)
         elif args.action == "retire":
             stack_retire(args.project, who=who)
             print(f"'{args.project}' retired; the stack itself was not touched.")
@@ -31877,7 +32057,7 @@ def wg_free_bridge_ip(net, instance_subnet, gateway_ip):
     """A free host address on this instance's own subnet for the
     bridge-side veth -- scanned from the high end down, since
     containers are normally handed out low addresses first."""
-    used = docker_network_used_ips(net) | {gateway_ip}
+    used = docker_network_used_ips(net) | ({gateway_ip} if gateway_ip else set())
     for addr in reversed(list(instance_subnet.hosts())):
         if str(addr) not in used:
             return addr
@@ -32109,7 +32289,7 @@ def wg_next_tunnel_ip(instance):
     """The lowest free /32 in WG_SUBNET for THIS instance's own
     namespace, never the namespace's own wg0 address -- tracked by
     scanning open 'wireguard' accesses for this instance, the same way
-    _forward_instances() tracks connect's network membership: no
+    _forward_nets() tracks connect's network membership: no
     separate counter to drift from the truth."""
     used = wg_used_tunnel_ips(instance)
     for addr in WG_SUBNET.hosts():
@@ -32162,8 +32342,10 @@ def _wg_fence_rules(peer_ip, instance_subnet, gateway_ip):
     DOCKER-USER (br_netfilter's bridge-nf-call-iptables), so a peer
     arriving via the bridge port is fenced exactly as a routed one
     would have been."""
-    return [
-        ["-s", f"{peer_ip}/32", "-d", f"{gateway_ip}/32", "-j", "DROP"],
+    # A guest stack's network (RFC-0122 stage 5) may hold no gateway at
+    # all -- one without an exposure: then there is nothing to exclude.
+    return ([["-s", f"{peer_ip}/32", "-d", f"{gateway_ip}/32", "-j", "DROP"]]
+            if gateway_ip else []) + [
         ["-s", f"{peer_ip}/32", "-d", str(instance_subnet), "-j", "ACCEPT"],
         ["-s", f"{peer_ip}/32", "-j", "DROP"],
     ]
@@ -32274,11 +32456,55 @@ def connect_leave_network(net):
                    capture_output=True, text=True)
 
 
-def _forward_instances(accesses):
-    """Which instances still have an open, unexpired 'forward' access --
-    decides whether the connect service still needs that network."""
-    return {r["instance"] for r in accesses.values()
+def _access_net(rec):
+    """The Docker network an access reaches: a guest stack's is recorded
+    in the access (RFC-0122 stage 5), an instance's follows its name."""
+    return ((rec.get("target") or {}).get("net")
+            or app_network(rec.get("instance") or ""))
+
+
+def _forward_nets(accesses):
+    """The networks an open, unexpired 'forward' access still needs the
+    connect service in -- an instance's and a guest stack's alike."""
+    return {_access_net(r) for r in accesses.values()
             if r.get("shape") == "forward" and access_alive(r)}
+
+
+def _stack_access_subject(project, shape, service, port):
+    """A remote access into ONE network of an adopted guest stack
+    (RFC-0122 §9, stage 5) -> {net, tenant, container, gateway_ip}.
+    A 'forward' dials one container of the stack; a 'wireguard' peer
+    reaches the whole network, so it is refused while a container that
+    is not the stack's own hangs in it (Nginx Proxy Manager, say)."""
+    if not has_profile("stacks"):
+        raise AccessRefused("this node has no profile 'stacks'")
+    rec = load_stacks().get(project)
+    if rec is None:
+        raise AccessRefused(f"guest stack '{project}' is not adopted")
+    found, _ = found_stacks()
+    fs = found.get(project)
+    try:
+        net = stacks.access_network(fs, service or "")
+    except stacks.StackRefused as e:
+        raise AccessRefused(str(e))
+    container = ""
+    if shape == "forward":
+        if not service or not port:
+            raise AccessRefused("a port forward needs a service and a port")
+        container = ((fs.get("services") or {}).get(service) or {}).get("container", "")
+        if not container:
+            raise AccessRefused(f"no service '{service}' in this stack")
+    gateway_ip = container_ip(GATEWAY_CONTAINER, net)
+    if shape == "wireguard":
+        alien = stacks.foreign_members(
+            network_members(net), [stacks._name(c) for c in _stack_containers(project)],
+            (GATEWAY_CONTAINER, CONNECT_CONTAINER))
+        if alien:
+            raise AccessRefused(f"{net} also holds {', '.join(alien)} -- a WireGuard peer "
+                                "would reach it too; take it out of the network or "
+                                "use a port forward")
+    return {"net": net, "tenant": rec["tenant"], "container": container,
+            "gateway_ip": gateway_ip}
 
 
 def _wg_instances_with_open_access(accesses):
@@ -32310,23 +32536,34 @@ def access_open(instance, shape, holder, hours=ACCESS_DEFAULT_HOURS,
         raise AccessRefused(
             f"an access lasts {', '.join(str(h) for h in ACCESS_HOURS)} "
             f"hours, not {hours}")
-    reg = load_registry()
-    inst = (reg.get("instances") or {}).get(instance)
-    if not inst:
-        raise AccessRefused("unknown instance")
+    target = target or {}
+    project = stacks.access_project(instance)
+    subj = None
+    if project:
+        # RFC-0122 stage 5: a guest stack's network instead of an
+        # instance's -- the same shapes, fence and record
+        subj = _stack_access_subject(project, shape, target.get("service") or "",
+                                     target.get("port"))
+        inst = {"tenant": subj["tenant"]}
+    else:
+        reg = load_registry()
+        inst = (reg.get("instances") or {}).get(instance)
+        if not inst:
+            raise AccessRefused("unknown instance")
     holder = (holder or who or "").strip()
     if not holder:
         raise AccessRefused("an access needs a named holder")
-    target = target or {}
+    net = subj["net"] if subj else app_network(instance)
     conf_text = None
     if shape == "forward":
         if not target.get("port"):
             raise AccessRefused("a port forward needs a service and a port")
-        container = _service_container(inst, target.get("service") or "")
+        container = (subj["container"] if subj
+                     else _service_container(inst, target.get("service") or ""))
         if not container:
             raise AccessRefused(f"no service '{target.get('service')}' on this instance")
         target = {"service": target.get("service") or "", "port": int(target["port"]),
-                  "container": container}
+                  "container": container, **({"net": net} if subj else {})}
     elif shape == "wireguard":
         # RFC-0044 §5: the mechanics, CLI-only (spec §9) -- nothing
         # here is reachable from the portal worker, on purpose.
@@ -32337,9 +32574,8 @@ def access_open(instance, shape, holder, hours=ACCESS_DEFAULT_HOURS,
         if not endpoint:
             raise AccessRefused("a WireGuard access needs an endpoint -- the "
                                 "address the peer will actually dial")
-        net = app_network(instance)
-        gateway_ip = container_ip(GATEWAY_CONTAINER, net)
-        if not gateway_ip:
+        gateway_ip = subj["gateway_ip"] if subj else container_ip(GATEWAY_CONTAINER, net)
+        if not gateway_ip and not subj:
             raise AccessRefused("could not find the gateway's address on "
                                 "this instance's network")
         # Brings up this instance's OWN namespace/interface/bridge-veth
@@ -32363,8 +32599,9 @@ def access_open(instance, shape, holder, hours=ACCESS_DEFAULT_HOURS,
         conf_text = wg_conf_render(privkey, tunnel_ip, server_pub, endpoint,
                                    wg_state["external_port"], instance_subnet)
         target = {"peer_pubkey": pubkey, "tunnel_ip": str(tunnel_ip),
-                  "instance_subnet": str(instance_subnet), "gateway_ip": gateway_ip}
-    if shape == "forward" and not connect_join_network(app_network(instance)):
+                  "instance_subnet": str(instance_subnet), "gateway_ip": gateway_ip,
+                  **({"net": net} if subj else {})}
+    if shape == "forward" and not connect_join_network(net):
         raise AccessRefused("the connect service could not join this instance's "
                             "network -- the access was not opened, try again")
     tenant = resolve_tenant(inst.get("tenant")) or ensure_default_tenant()
@@ -32400,8 +32637,8 @@ def access_close(access_id, who="root", role="root", expired=False):
         raise AccessRefused(f"no access '{access_id}'")
     accesses.pop(access_id, None)
     save_access(accesses)
-    if rec.get("shape") == "forward" and rec["instance"] not in _forward_instances(accesses):
-        connect_leave_network(app_network(rec["instance"]))
+    if rec.get("shape") == "forward" and _access_net(rec) not in _forward_nets(accesses):
+        connect_leave_network(_access_net(rec))
     if rec.get("shape") == "wireguard":
         t = rec.get("target") or {}
         if t.get("peer_pubkey"):
@@ -32421,7 +32658,7 @@ def access_close(access_id, who="root", role="root", expired=False):
             # the gateway-DROP rule (only that one -- the other two
             # don't name the gateway) survives forever as an orphan
             # nothing will ever try to remove again.
-            gateway_ip = (container_ip(GATEWAY_CONTAINER, app_network(rec["instance"]))
+            gateway_ip = (container_ip(GATEWAY_CONTAINER, _access_net(rec))
                           or t.get("gateway_ip", ""))
             firewall_fence_remove(t["tunnel_ip"], t.get("instance_subnet", ""),
                                   gateway_ip)
@@ -32479,10 +32716,13 @@ def wg_heal(accesses=None):
             continue
         if not wg_available():
             return rebuilt
-        net = app_network(instance)
+        rec0 = next((r for r in accesses.values() if r.get("instance") == instance), {})
+        net = _access_net(rec0) if rec0 else app_network(instance)
         gateway_ip = container_ip(GATEWAY_CONTAINER, net)
-        if not gateway_ip:
+        if not gateway_ip and not stacks.access_project(instance):
             continue            # the gateway is not up yet after the boot: next minute
+        if stacks.access_project(instance) and not _network_exists(net):
+            continue            # the stack's network is not there (yet): next minute
         try:
             wg_instance_up(instance, net, gateway_ip)
         except WireguardRefused as exc:
@@ -51931,13 +52171,14 @@ def build_parser():
                               "tenant, names at the gateway (RFC-0122; profile 'stacks')")
     pgs.add_argument("action", choices=["list", "show", "adopt", "expose", "unexpose",
                                         "retire", "sweep", "definition", "portainer",
-                                        "backup", "restore", "npm"])
+                                        "backup", "restore", "npm", "access"])
     pgs.add_argument("project", nargs="?", default="",
                      help="the Compose project name, as 'oaap stacks list' shows it; "
                           "for 'portainer': connect | register | status | password | "
                           "disconnect; for 'npm': show | switch | back")
     pgs.add_argument("instance", nargs="?", default="",
-                     help="for 'portainer connect|password': the Portainer instance; "
+                     help="for 'access <project>': list | open | close; "
+                          "for 'portainer connect|password': the Portainer instance; "
                           "for 'portainer register': its address, e.g. "
                           "https://127.0.0.1:9443 (the token is read from stdin)")
     pgs.add_argument("--endpoint", default="",
@@ -51968,13 +52209,30 @@ def build_parser():
                      help="for 'backup': a volume to tick (repeat; replaces the ticked volumes)")
     pgs.add_argument("--path", action="append", default=None,
                      help="for 'backup': an absolute bind path to tick (repeat)")
-    pgs.add_argument("--mode", default="", choices=["", "stop", "live"],
-                     help="for 'backup': stop (default: stopped for the copy) or live")
+    pgs.add_argument("--mode", default="", choices=["", "stop", "live", "hook"],
+                     help="for 'backup': stop (default: stopped for the copy), live, or "
+                          "hook (a dump first, the stack keeps running)")
+    pgs.add_argument("--hook-service", dest="hook_service", default="",
+                     help="for 'backup --mode hook': the service the command runs in")
+    pgs.add_argument("--hook", default="",
+                     help="for 'backup --mode hook': the command, e.g. "
+                          "'pg_dump -U app app' (no shell; write sh -c '...' for one)")
     pgs.add_argument("--none", dest="tick_none", action="store_true",
                      help="for 'backup': tick nothing (the definition stays in)")
     pgs.add_argument("--from", dest="from_", default="",
                      help="for 'restore': the archive (node or tenant)")
     pgs.add_argument("--yes", action="store_true", help="for 'restore': do it")
+    pgs.add_argument("--shape", default="forward", choices=["forward", "wireguard"],
+                     help="for 'access <project> open': a port forward to one service "
+                          "(default) or a WireGuard peer into the stack's network")
+    pgs.add_argument("--holder", default="", help="for 'access open': who holds it "
+                                                  "(default: you)")
+    pgs.add_argument("--hours", type=int, default=8, choices=[1, 8, 24],
+                     help="for 'access open': how long (default 8)")
+    pgs.add_argument("--endpoint", default="",
+                     help="for 'access open --shape wireguard': the address the peer dials")
+    pgs.add_argument("--id", dest="access_id", default="",
+                     help="for 'access <project> close': the access id")
     pgs.set_defaults(fn=cmd_stacks)
     pmg = sub.add_parser("migrate-guard", help="internal: the secret-file guard into old "
                                                 "instance sites (RFC-0084, called by update)")
