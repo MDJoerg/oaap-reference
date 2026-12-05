@@ -18488,6 +18488,8 @@ def validate_manifest(m):
     errs.extend(validate_authorization_section(m))
     if errs:
         die("manifest invalid:\n  - " + "\n  - ".join(errs))
+    for w in manifest_warnings(m):
+        print(f"WARNING: {w}", file=sys.stderr)
     if manifest_wants_socket(m):
         # runtime 2.46 (RFC-0122 §5.3): a socket-holding app's routes are
         # the server_admin's -- rewritten HERE, the one door every way in
@@ -18495,6 +18497,33 @@ def validate_manifest(m):
         # tile all read the same routes (measured 05.12.: the comparison
         # read the manifest's `admin` against the stored `server_admin`).
         m["routes"] = socket_routes(m.get("routes"))
+
+
+def manifest_warnings(m):
+    """What a valid manifest asks for that this node will not do as written
+    -> [sentence]. Today one thing: a storage or endpoint entry naming its
+    `service:` in an app with ONE service. The runtime gives a single service
+    the empty name, so `(st.get("service") or primary) != s["service"]`
+    skips the mount -- the data land in the container's anonymous volume and
+    are gone with the next new container (measured 05.12. with portainer
+    0.1.0: `/data` was not mounted). Warned, not refused and not reinterpreted:
+    an instance installed that way has its data in that volume now, and a
+    node that suddenly mounted the empty storage over it would hide them."""
+    services = m.get("services") or {}
+    if not isinstance(services, dict) or len(services) != 1:
+        return []
+    only = next(iter(services))
+    out = []
+    for kind, rows in (("storage", m.get("storage")), ("endpoint", m.get("endpoints"))):
+        for s in rows or []:
+            if isinstance(s, dict) and s.get("service") is not None:
+                out.append(f"{kind} {s.get('name')}: 'service: {s.get('service')}' in an app "
+                           f"with one service ('{only}') is not honoured -- "
+                           + ("the mount is skipped and the data land in the container's "
+                              "anonymous volume" if kind == "storage"
+                              else "the endpoint is not published")
+                           + "; leave 'service' out")
+    return out
 
 
 def validate_destination_needs(m):
@@ -27826,7 +27855,37 @@ def stacks_job(req, actor, role):
         if op == "retire":
             stack_retire(txt("project"), who=who, role=role)
             return True, f"'{txt('project')}' nicht mehr übernommen; der Stack läuft weiter."
+        if op == "access_open":
+            # RFC-0122 stage 5 from the page: a port forward only. WireGuard
+            # stays at the machine (RFC-0044 spec §9), whatever the request
+            # says -- there is no shape field to ask with.
+            try:
+                hours = int(txt("hours", 3) or ACCESS_DEFAULT_HOURS)
+                port = int(txt("port", 6) or 0)
+            except ValueError:
+                return False, "Port und Dauer sind Zahlen."
+            rec = access_open(stacks.access_key(txt("project")), "forward",
+                              txt("holder", 60) or who, hours=hours,
+                              target={"service": txt("service", 64), "port": port},
+                              who=who, role=role)
+            t_ = rec.get("target") or {}
+            return True, (f"Zugang {rec['id']} in '{txt('project')}' offen bis "
+                          f"{rec['expires'][:16].replace('T', ' ')} UTC für "
+                          f"'{rec['holder']}' -- Weiterleitung zu "
+                          f"{t_.get('service')}:{t_.get('port')}. Der/die Inhaber:in "
+                          f"erreicht ihn mit oaap-expose.py forward --access {rec['id']} "
+                          "--server <dieser Knoten> --local-port <frei>, mit dem "
+                          "eigenen API-Schlüssel.")
+        if op == "access_close":
+            ref = txt("ref", 16)
+            row = load_access().get(ref)
+            if not row or row.get("instance") != stacks.access_key(txt("project")):
+                return False, f"Kein offener Zugang '{ref}' in '{txt('project')}'."
+            rec = access_close(ref, who=who, role=role)
+            return True, f"Zugang {rec['id']} geschlossen."
     except stacks.StackRefused as e:
+        return False, str(e)
+    except AccessRefused as e:
         return False, str(e)
     return False, "Unbekannte Aktion."
 
@@ -43275,7 +43334,7 @@ def sideload_review(reg, zip_path, tenant, target_name, path=""):
         refusal = retained_data_refusal(key, tenant)
         if refusal:
             raise SideloadRefused(refusal)
-        return m, sideload_envelope(m), key, None, sha, size
+        return m, sideload_envelope(m) + manifest_warnings(m), key, None, sha, size
 
     if is_rehearsal(existing):
         raise SideloadRefused(
@@ -43323,7 +43382,7 @@ def sideload_review(reg, zip_path, tenant, target_name, path=""):
     # and a person is standing in front of it.
     notes = confirm + [h for h in hard
                        if "version" not in h and "belongs to one app" not in h]
-    return m, notes, key, existing, sha, size
+    return m, notes + manifest_warnings(m), key, existing, sha, size
 
 
 def _same_package_test_instance(reg, tenant, app_id, sha):

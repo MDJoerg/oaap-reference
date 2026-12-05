@@ -353,8 +353,9 @@ flat = " ".join(frag.split())
 ok("die Seite sagt, dass Portweiterleitung Verkehr traegt und wie der Client "
    "aufgerufen wird",
    "trägt Verkehr" in flat and "oaap-expose.py forward" in flat, frag[:600])
-ok("... und dass WireGuard weiterhin nicht gebaut ist",
-   "WireGuard ist noch nicht gebaut" in flat, frag[:600])
+ok("... und dass WireGuard an der Maschine geöffnet wird, nicht hier (spec §9)",
+   "WireGuard gibt es an der Maschine" in flat and "--shape wireguard" in flat
+   and 'value="wireguard"' not in flat, frag[:600])
 CARD = Environment(autoescape=True).from_string(frag)
 
 

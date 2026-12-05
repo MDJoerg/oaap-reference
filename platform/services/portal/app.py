@@ -5332,10 +5332,10 @@ INSTANCE_EDIT_BODY = """
      Öffnen läuft beim Inhaber:in <code>oaap-expose.py forward --access
      &lt;Id&gt; --server &lt;dieser Knoten&gt; --local-port &lt;frei
      wählbar&gt;</code> mit dem <strong>eigenen</strong> API-Schlüssel — nicht
-     dem der Person, die den Zugang geöffnet hat. <strong>WireGuard ist noch
-     nicht gebaut</strong> — die Firewall-Regel dafür wird zuerst an einem
-     echten Knoten gemessen, bevor irgendwo eine WireGuard-Datei ausgegeben
-     wird.</p>
+     dem der Person, die den Zugang geöffnet hat. <strong>WireGuard gibt es
+     an der Maschine</strong> (<code>sudo oaap app access open {{ i.key }}
+     --shape wireguard --endpoint &lt;Adresse&gt;</code>): die Datei für den
+     Partner wird genau einmal gezeigt und gehört nicht in einen Browser.</p>
 </div>
 
 {% if i.access %}
@@ -5372,7 +5372,6 @@ INSTANCE_EDIT_BODY = """
     <label>Form
       <select name="shape">
         <option value="forward">Portweiterleitung (ein Dienst, ein Port)</option>
-        <option value="wireguard">WireGuard (ganzes Netz) — noch nicht gebaut</option>
       </select></label>
     <label>Dienst
       <input name="service" list="access-services" placeholder="{{ i.access.services[0] if i.access.services else 'db' }}"></label>
@@ -11605,7 +11604,34 @@ STACKS_BODY = """
           <button>Sicherung festlegen</button></form>
         <p class="muted">Die Definition (Compose-Datei und Variablen) ist immer dabei. Zurück
           kommt ein Stack an der Maschine: <code>sudo oaap stacks restore {{ a.project }}</code>;
-          neu ausrollen ist dann Ihr Schritt in Portainer.</p></details></td></tr>
+          neu ausrollen ist dann Ihr Schritt in Portainer.</p></details>
+        {% set ac = accesses.get(a.project) or [] %}
+        <details{% if ac %} open{% endif %}><summary>Fernzugang:
+          {% if ac %}{{ ac|length }} offen{% else %}keiner offen{% endif %}</summary>
+        {% for x in ac %}
+        <form method="post" action="/stacks/act" style="margin:.2rem 0">
+          <input type="hidden" name="op" value="access_close"><input type="hidden" name="project" value="{{ a.project }}">
+          <input type="hidden" name="ref" value="{{ x.id }}">
+          <code>{{ x.id }}</code> {{ x.holder }} —
+          {% if x.shape == "forward" %}Weiterleitung zu <code>{{ (x.target or {}).service }}:{{ (x.target or {}).port }}</code>
+          {% else %}WireGuard ins Netz <code>{{ (x.target or {}).net }}</code>{% endif %}
+          bis {{ x.expires[:16].replace("T", " ") }} UTC <button class="secondary">Schließen</button></form>
+        {% endfor %}
+        {% if a.services %}
+        <form method="post" action="/stacks/act">
+          <input type="hidden" name="op" value="access_open"><input type="hidden" name="project" value="{{ a.project }}">
+          <label>Dienst <select name="service">{% for n in a.services %}<option>{{ n }}</option>{% endfor %}</select></label>
+          <label>Port im Stack <input name="port" required inputmode="numeric" size="6" placeholder="5432"></label>
+          <label>Für wen <input name="holder" size="14" placeholder="leer = du selbst"></label>
+          <label>Wie lange <select name="hours">{% for h in access_hours %}<option value="{{ h }}"
+            {% if h == access_default %}selected{% endif %}>{{ h }} Stunden</option>{% endfor %}</select></label>
+          <button>Weiterleitung öffnen</button></form>
+        {% endif %}
+        <p class="muted">Ein Zugang reicht in genau ein Netz dieses Stacks, ohne öffentlichen
+          Namen (RFC-0044). Die Weiterleitung nutzt der/die Inhaber:in mit
+          <code>oaap-expose.py forward</code> und dem eigenen API-Schlüssel. WireGuard gibt es
+          an der Maschine: <code>sudo oaap stacks access {{ a.project }} open --shape wireguard
+          --endpoint &lt;Adresse&gt;</code>.</p></details></td></tr>
   {% endfor %}
 </table>
 {% else %}<p class="muted">Noch kein Stack übernommen.</p>{% endif %}
@@ -11644,12 +11670,28 @@ def stacks_page():
         return "Zugriff verweigert: Gast-Stacks verwaltet der server_admin (RFC-0122).", 403
     return page(STACKS_BODY, "Gast-Stacks", "store", on="stacks" in node_profiles(),
                 view=_stacks_json(STACKS_VIEW_FILE), mark=stacks.MARK, state_de=STATE_DE,
+                accesses=_stack_accesses(), access_hours=ACCESS_HOURS,
+                access_default=ACCESS_DEFAULT_HOURS,
                 tenants=sorted(t.get("label") for t in load_tenants().values()
                                if t.get("label")),
                 msg=request.args.get("ok", ""), err=request.args.get("err", ""))
 
 
-STACKS_OPS = ("adopt", "expose", "unexpose", "retire", "backup")
+STACKS_OPS = ("adopt", "expose", "unexpose", "retire", "backup", "access_open",
+              "access_close")
+
+
+def _stack_accesses():
+    """Open accesses into adopted stacks, by project, newest first
+    (RFC-0122 stage 5). Read from the same file the instance page reads."""
+    out = {}
+    for r in ((_read_json(ACCESS_FILE) or {}).get("accesses") or {}).values():
+        project = stacks.access_project(str(r.get("instance") or ""))
+        if project and _access_alive(r):
+            out.setdefault(project, []).append(r)
+    for rows in out.values():
+        rows.sort(key=lambda r: r.get("opened", ""), reverse=True)
+    return out
 STACKS_WAIT_SECONDS = 60
 
 
@@ -11669,7 +11711,7 @@ def stacks_act():
         return redirect("/stacks?err=" + quote("Bitte „wirklich“ ankreuzen."), code=303)
     args = {k: str(f.get(k, "")).strip()[:300] for k in
             ("project", "tenant", "title", "description", "name", "service", "port",
-             "access", "roles")}
+             "access", "roles", "holder", "hours", "ref")}
     args["identity"] = bool(f.get("identity"))
     args["confirm_public"] = bool(f.get("confirm_public"))
     args["mode"] = str(f.get("mode", "")).strip()[:6]
@@ -13635,8 +13677,7 @@ def instance_access(name):
     hint = (" Der/die Inhaber:in erreicht ihn mit oaap-expose.py forward "
             "--access <Id> --server <dieser Knoten> --local-port <frei "
             "wählbar>, mit dem eigenen API-Schlüssel." if shape == "forward"
-            else " Noch ohne Verkehr — WireGuard ist noch nicht gebaut "
-                 "(RFC-0044 §5).")
+            else "")
     return _inst_back(name, msg=res.get("message", "Zugang geöffnet.") + hint)
 
 

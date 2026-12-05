@@ -407,6 +407,74 @@ ok("Leser der Tür: nur der Mandant der Tür, gebundene Personen nicht",
    and "if keys is not None:" in portal_src)
 ok("Version der Quelle lage angehoben", a.LAGE_MCP_VERSION == ld.VERSION == "0.2")
 
+print("\n=== K. Fernzugang von der Seite (Portal → stacks_job) ===")
+a.found_stacks = lambda: (FOUND, [])
+a.save_access({})
+a.save_profiles(["stacks", "remote-access"])
+a.save_stacks({"gast": {"project": "gast", "tenant": "t-k", "title": "Gast",
+                        "adapter": "docker", "exposures": []}})
+JOINS.clear()
+LEAVES.clear()
+okk, msg = a.stacks_job({"op": "access_open", "args": {
+    "project": "gast", "service": "db", "port": "5432", "hours": "8"}}, "anna", "tenant_admin")
+ok("nur der server_admin", not okk and "server_admin" in msg, msg)
+okk, msg = a.stacks_job({"op": "access_open", "args": {
+    "project": "gast", "service": "db", "port": "5432", "hours": "8",
+    "shape": "wireguard", "endpoint": "1.2.3.4"}}, "anna", "server_admin")
+rows = [r for r in a.load_access().values() if r["instance"] == "stack.gast"]
+ok("öffnet eine Weiterleitung für die Person selbst, auch wenn wireguard verlangt wird",
+   okk and len(rows) == 1 and rows[0]["shape"] == "forward"
+   and rows[0]["holder"] == "anna" and rows[0]["target"]["container"] == "gast-db-1"
+   and JOINS == ["gast_default"], (msg, rows))
+ok("die Antwort nennt Id und den Weg mit oaap-expose.py",
+   okk and rows and rows[0]["id"] in msg and "oaap-expose.py forward" in msg, msg)
+okk2, msg2 = a.stacks_job({"op": "access_open", "args": {
+    "project": "gast", "service": "db", "port": "5432", "hours": "5"}}, "anna", "server_admin")
+ok("eine Dauer, die es nicht gibt, abgewiesen (Wirt prüft)", not okk2 and "hours" in msg2, msg2)
+okk2, msg2 = a.stacks_job({"op": "access_open", "args": {
+    "project": "gast", "service": "keiner", "port": "1", "hours": "1"}}, "anna", "server_admin")
+ok("ein fremder Dienst abgewiesen", not okk2 and "keiner" in msg2, msg2)
+acc = a.load_access()
+acc["fremd01"] = {"id": "fremd01", "instance": "wiki", "tenant": "t-k", "shape": "forward",
+                  "target": {}, "holder": "x", "opened": "2026-12-05T00:00:00+00:00",
+                  "expires": "2999-01-01T00:00:00+00:00", "hours": 8, "state": "open"}
+a.save_access(acc)
+okk2, msg2 = a.stacks_job({"op": "access_close", "args": {"project": "gast", "ref": "fremd01"}},
+                          "anna", "server_admin")
+ok("Schließen nur für Zugänge DIESES Stacks", not okk2 and "fremd01" in a.load_access(), msg2)
+okk2, msg2 = a.stacks_job({"op": "access_close", "args": {"project": "gast",
+                                                          "ref": rows[0]["id"]}},
+                          "anna", "server_admin") if rows else (False, "")
+ok("Schließen: Zugang weg, Connect verlässt das Netz",
+   okk2 and rows[0]["id"] not in a.load_access() and LEAVES == ["gast_default"], msg2)
+ok("Seite: Liste, Weiterleitung öffnen, Schließen, WireGuard an der Maschine",
+   'value="access_open"' in portal_src and 'value="access_close"' in portal_src
+   and '"access_open",' in portal_src and "def _stack_accesses" in portal_src
+   and "stacks access {{ a.project }} open --shape wireguard" in portal_src)
+ok("das Portal reicht holder, hours und ref weiter, keine Form",
+   '"roles", "holder", "hours", "ref")' in portal_src)
+ok("Instanzseite sagt nicht mehr, WireGuard sei nicht gebaut",
+   "WireGuard ist noch\n     nicht gebaut" not in portal_src
+   and "noch nicht gebaut</option>" not in portal_src)
+
+print("\n=== L. Warnung: service: in einer App mit einem Dienst ===")
+one = {"services": {"portainer": {}},
+       "storage": [{"name": "data", "mount": "/data", "service": "portainer"},
+                   {"name": "conf", "mount": "/conf"}],
+       "endpoints": [{"name": "edge", "service": "portainer"}]}
+w = a.manifest_warnings(one)
+ok("Speicher und Endpunkt mit service: gewarnt, ohne service: nicht",
+   len(w) == 2 and "storage data" in w[0] and "anonymous volume" in w[0]
+   and "endpoint edge" in w[1] and not any("conf" in x for x in w), w)
+ok("zwei Dienste: keine Warnung", a.manifest_warnings(
+    {"services": {"a": {}, "b": {}}, "storage": [{"name": "d", "service": "a"}]}) == [])
+ok("ohne service: keine Warnung", a.manifest_warnings(
+    {"services": {"a": {}}, "storage": [{"name": "d", "mount": "/d"}]}) == [])
+appctl_src = open(os.path.join(HERE, "..", "platform", "appctl.py"), encoding="utf-8").read()
+ok("die Prüfung gibt sie aus, die Prüfung beim Hochladen zeigt sie als Hinweis",
+   'for w in manifest_warnings(m):' in appctl_src
+   and appctl_src.count("+ manifest_warnings(m)") == 2)
+
 print()
 print("ALLE GRÜN" if not fails else f"{fails} ROT")
 sys.exit(1 if fails else 0)
