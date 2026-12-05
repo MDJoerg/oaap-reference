@@ -27201,6 +27201,10 @@ def npm_switch(leave=(), who="root", role="root"):
             "left": sorted(int(x) for x in leave or ())}
     _write_json_private(NPM_SWITCH_FILE, back)
     out = []
+    # the clock starts with NPM's stop: from then on port 80 has no answer
+    # (measured 05.12.2026: started after the stop, it said 12.3 s where a
+    # probe saw 15.5 s)
+    t0 = time.time()
     for n in npm_names:
         # `always` would bring NPM back on the next start of Docker, onto
         # the ports the gateway now holds
@@ -27209,7 +27213,6 @@ def npm_switch(leave=(), who="root", role="root"):
         out.append(f"NPM-Container {n} angehalten (Neustart-Regel war "
                    f"'{next(x['policy'] for x in back['npm'] if x['name'] == n) or 'no'}', "
                    "jetzt 'no').")
-    t0 = time.time()
     taken = [d for p in v.get("proposals") or [] if p["state"] == "taken"
              for d in p["domains"]]
     ok = False
@@ -27957,7 +27960,9 @@ def cmd_stacks(args):
             hosts += e.get("addresses") or []
             print(f"Exposure '{e['name']}' -> {e['service']}:{e['port']} ({e['access']}), "
                   f"gateway joined {e['network']}.")
-            print("  " + (hosts[0] if hosts else "no external name on this node"))
+            # the own names too -- they are why NPM's hosts were taken over
+            print("  " + (", ".join(hosts[:1] + (e.get("addresses") or []))
+                          if hosts else "no external name on this node"))
         elif args.action == "unexpose":
             stack_unexpose(args.project, args.expose_name, who=who)
             print(f"Exposure '{args.expose_name}' removed.")

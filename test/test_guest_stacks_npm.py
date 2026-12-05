@@ -387,6 +387,9 @@ ok("zurück von Hand: Gateway auf 8080/8443, NPM gestartet",
 ok("zweimal zurück: nichts zurückzunehmen", "nichts" in refused(a.npm_back))
 a.subprocess.run = _run
 ok("der Wechsel steht im Prüfprotokoll", src.count('"stack.npm-switch"') >= 3)
+_sw = src[src.index("def npm_switch("):src.index("def npm_back(")]
+ok("die Zeit ohne Antwort zählt ab dem Anhalten von NPM (gemessen: sonst 3 s zu wenig)",
+   _sw.index("t0 = time.time()") < _sw.index('["docker", "stop", n]'))
 
 print("\n=== H. Compose, Seite ===")
 ok("Compose: 443 nur ohne OAAP_HTTPS_PORT", '"${OAAP_HTTPS_PORT:-443}:443"' in compose)
