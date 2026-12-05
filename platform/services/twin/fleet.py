@@ -145,6 +145,13 @@ def _alive(key, name, via, payload, now):
     if isinstance(acc, list):
         # RFC-0089 §2.4: the verbs this node accepts
         n["alive"]["commands"] = [str(v)[:40] for v in acc[:20]]
+    ten = payload.get("command_tenants")
+    if isinstance(ten, dict):
+        # RFC-0089 stage 4: per tenant label, the tenant verbs its owner may
+        # ask through the hub -- only labels the node's operator opened
+        n["alive"]["command_tenants"] = {
+            str(k)[:31]: [str(v)[:40] for v in vs[:10]]
+            for k, vs in list(ten.items())[:200] if isinstance(vs, list)}
     cls = payload.get("classes")
     if isinstance(cls, list):
         # RFC-0085 §4.4 / A3: what the node offers -- a class it does not

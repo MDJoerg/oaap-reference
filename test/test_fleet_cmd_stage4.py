@@ -302,6 +302,18 @@ rows = a.fleet_command_rows()
 ok("Zeilen tragen for und role", rows[-2].get("for") == "t-k" and rows[-2].get("role") == "tenant_admin",
    rows[-2])
 
+FLEET_PY = os.path.join(HERE, "..", "platform", "services", "twin", "fleet.py")
+ftree = ast.parse(io.open(FLEET_PY, encoding="utf-8").read())
+fns = {"state": {"nodes": {}}}
+exec(compile(ast.Module(body=[n for n in ftree.body if isinstance(n, ast.FunctionDef)
+                              and n.name == "_alive"], type_ignores=[]), FLEET_PY, "exec"), fns)
+fns["_alive"]("oaap-test", "oaap-test", "", {"t": "x", "seq": 1, "commands": ["ping"],
+                                              "command_tenants": {"vuebung": ["instance.restart"]}},
+              NOW)
+ok("Flottendienst der Zentrale behält command_tenants (Befund der Messung)",
+   fns["state"]["nodes"]["oaap-test"]["alive"].get("command_tenants")
+   == {"vuebung": ["instance.restart"]}, fns["state"])
+
 print("\n=== E: die Seite ===")
 APP_PY = os.path.join(HERE, "..", "platform", "services", "portal", "app.py")
 src = io.open(APP_PY, encoding="utf-8").read()
