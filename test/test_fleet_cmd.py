@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kommandos von der Zentrale zum Knoten (RFC-0089 Stufe 1), ohne Broker.
+"""Kommandos von der Zentrale zum Knoten (RFC-0089 Stufen 1 und 2), ohne Broker.
 
 Geprueft wird, was die RFC verspricht und was am ehesten still schiefginge:
 nur signierte, frische, eigene, angenommene Kommandos laufen; eine
@@ -96,8 +96,29 @@ for label, cmd, tp, node, sec, now, acc, word in cases:
 ok("innerhalb der Uhrtoleranz (2 min nach Ablauf) noch gut",
    fc.judge(c, topic(c), "oaap-test", SECRET, NOW + 900 + 100, {}, ACC)[0] == "accepted")
 st2 = fc.make("oaap-test", "status.send", {}, "j", SECRET, NOW)
-ok("angenommenes, aber noch nicht gebautes Verb: abgelehnt mit Stufe",
-   fc.judge(st2, topic(st2), "oaap-test", SECRET, NOW, {}, ACC)[1].endswith("Stufe 2)"))
+ok("Stufe 2: status.send angenommen",
+   fc.judge(st2, topic(st2), "oaap-test", SECRET, NOW, {}, ACC) == ("accepted", ""))
+ALL = list(fc.VERBS)
+rp = fc.make("oaap-test", "reboot.plan", {"at": "2026-12-07 03:00", "reason": "Kernel"}, "j",
+             SECRET, NOW)
+ok("reboot.plan mit Zeit und Grund angenommen",
+   fc.judge(rp, topic(rp), "oaap-test", SECRET, NOW, {}, ALL) == ("accepted", ""))
+for args, word in (({"at": "morgen", "reason": "x"}, "JJJJ"), ({"at": "2026-12-07 03:00",
+                                                               "reason": "  "}, "Grund"),
+                   ({"at": "2026-12-07 03:00", "reason": "x" * 201}, "200")):
+    try:
+        fc.make("oaap-test", "reboot.plan", args, "j", SECRET, NOW)
+        ok(f"Zentrale: reboot.plan {str(args)[:40]} abgelehnt", False)
+    except fc.Refusal as e:
+        ok(f"Zentrale: reboot.plan {str(args)[:40]} abgelehnt", word in str(e), e)
+forged_rp = dict(rp, args={"at": "jetzt", "reason": "x"})
+forged_rp["sig"] = fc.signature(forged_rp, SECRET)
+ok("Knoten prüft die Angaben selbst (signiert, aber 'jetzt'): abgelehnt",
+   fc.judge(forged_rp, topic(rp), "oaap-test", SECRET, NOW, {}, ALL)[0] == "refused")
+num = dict(rp, args={"at": 5, "reason": "x"})
+num["sig"] = fc.signature(num, SECRET)
+ok("Angabe kein Text: abgelehnt",
+   fc.judge(num, topic(rp), "oaap-test", SECRET, NOW, {}, ALL)[0] == "refused")
 ok("schon gesehene Nummer: keine Antwort",
    fc.judge(c, topic(c), "oaap-test", SECRET, NOW, {c["id"]: NOW}, ACC)[0] is None)
 ok("Muell ohne Nummer: keine Antwort",
@@ -227,6 +248,100 @@ with tempfile.TemporaryDirectory() as tmp:
         ok("unbekanntes Verb freischalten abgelehnt", True)
     ok("Abschalten loescht Schluessel; danach wieder saubere Sitzung",
        s.disable_command(cdir) and s.load_command(cdir) is None)
+
+print("\n=== Stufe 2 im Sender: status.send, spätes Ergebnis, Aktionen des Wirts ===")
+with tempfile.TemporaryDirectory() as tmp:
+    mdir, cdir = os.path.join(tmp, "m"), os.path.join(tmp, "c")
+    os.makedirs(mdir)
+    s.configure(cdir, "mqtts://hub.example.org", "u", "geheim", node="oaap-test")
+    have, _ = s.enable_command(cdir, NOW)
+    for v in ("backup.run", "reboot.plan", "reboot.cancel"):
+        s.set_accept(cdir, v, True)
+    have = s.load_command(cdir)
+    with open(os.path.join(mdir, s.STATUS_OUT), "w") as f:
+        json.dump({"digest": "d1", "document": {"x": 1}}, f)
+    FakeClient.published, FakeClient.queue = [], []
+    s.run(mdir, cdir, now=NOW, client_factory=FakeClient, version="v")
+    ok("Status geht einmal (Änderung)",
+       sum(p[0].endswith("/status") for p in FakeClient.published) == 1)
+    FakeClient.published = []
+    s.run(mdir, cdir, now=NOW + 60, client_factory=FakeClient, version="v")
+    ok("ohne Änderung kein zweites Mal",
+       not any(p[0].endswith("/status") for p in FakeClient.published))
+    calls, backup = [], {"state": "running"}
+
+    def act_backup(args, cmd, now):
+        calls.append(("backup", cmd["id"]))
+        return s.Later("Sicherung gestartet; das Ergebnis folgt", {"kind": "backup"}, within=600)
+
+    def act_plan(args, cmd, now):
+        calls.append(("plan", args))
+        return f"Neustart geplant: {args['at']}", {"at": args["at"]}
+
+    def follow(verb, wait, now):
+        if backup["state"] == "running":
+            return None
+        return ("done", "Sicherung fertig: 1.0 GB", {"bytes": 10 ** 9})
+
+    ACTS = {"backup.run": act_backup, "reboot.plan": act_plan, "follow": follow}
+
+    def send(*cmds, now):
+        FakeClient.queue = [(topic(c), json.dumps(c).encode()) for c in cmds]
+        FakeClient.published = []
+        s.run(mdir, cdir, now=now, client_factory=FakeClient, version="v", actions=ACTS)
+        return {p[1]["id"]: p[1] for p in FakeClient.published if "/cmd/" in p[0]}
+
+    c_st = fc.make("oaap-test", "status.send", {}, "j", have["secret"], NOW + 100)
+    ans = send(c_st, now=NOW + 120)
+    ok("status.send: erledigt, und der Status geht im selben Lauf noch einmal",
+       ans[c_st["id"]]["state"] == "done"
+       and sum(p[0].endswith("/status") for p in FakeClient.published) == 1, FakeClient.published)
+    c_b = fc.make("oaap-test", "backup.run", {}, "j", have["secret"], NOW + 200)
+    c_p = fc.make("oaap-test", "reboot.plan", {"at": "2026-12-07 03:00", "reason": "Kernel 6.18"},
+                  "j", have["secret"], NOW + 200)
+    c_x = fc.make("oaap-test", "reboot.cancel", {"reason": ""}, "j", have["secret"], NOW + 200)
+    ans = send(c_b, c_p, c_x, now=NOW + 220)
+    ok("backup.run: sofort 'angenommen' mit Satz, Auftrag gemerkt",
+       ans[c_b["id"]]["state"] == "accepted" and "folgt" in ans[c_b["id"]]["text"]
+       and c_b["id"] in s.load_pending(cdir), ans)
+    ok("reboot.plan: erledigt, die Aktion bekam Zeit und Grund",
+       ans[c_p["id"]]["state"] == "done" and ("plan", {"at": "2026-12-07 03:00",
+                                                       "reason": "Kernel 6.18"}) in calls, calls)
+    ok("Verb ohne Aktion des Wirts: fehlgeschlagen, nicht still",
+       ans[c_x["id"]]["state"] == "failed" and "kann dieser Knoten nicht" in ans[c_x["id"]]["text"],
+       ans[c_x["id"]])
+    ans = send(now=NOW + 280)
+    ok("läuft noch: keine zweite Antwort", ans == {} and c_b["id"] in s.load_pending(cdir), ans)
+    backup["state"] = "ok"
+    ans = send(now=NOW + 340)
+    ok("fertig: zweite Antwort 'erledigt' mit Zahlen, Auftrag weg",
+       ans.get(c_b["id"], {}).get("state") == "done" and ans[c_b["id"]]["data"]["bytes"] == 10 ** 9
+       and not s.load_pending(cdir), ans)
+    ok("die Zentrale zeigt den letzten Stand (erledigt)",
+       fc.view([dict(c_b, entry="x")], {c_b["id"]: ans[c_b["id"]]}, NOW + 400)[0]["state"] == "done")
+    ans = send(now=NOW + 400)
+    ok("nie ein drittes Mal", ans == {}, ans)
+    backup["state"] = "running"
+    c_b2 = fc.make("oaap-test", "backup.run", {}, "j", have["secret"], NOW + 500)
+    send(c_b2, now=NOW + 510)
+    ans = send(now=NOW + 510 + 601)
+    ok("kein Ergebnis in der Frist: fehlgeschlagen mit Satz",
+       ans.get(c_b2["id"], {}).get("state") == "failed"
+       and "erwarteten Zeit" in ans[c_b2["id"]]["text"], ans)
+    log = s.command_log(cdir)
+    ok("das Knotenprotokoll führt die nachgereichte Antwort",
+       any(r.get("later") and r["answer"] == "done" for r in log), log[-4:])
+
+    def boom(args, cmd, now):
+        raise RuntimeError("auf diesem Knoten ist keine nächtliche Sicherung eingerichtet")
+    ACTS["backup.run"] = boom
+    c_b3 = fc.make("oaap-test", "backup.run", {}, "j", have["secret"], NOW + 2000)
+    ans = send(c_b3, now=NOW + 2010)
+    ok("Aktion wirft: fehlgeschlagen mit dem Satz (ohne Typnamen)",
+       ans[c_b3["id"]]["text"].startswith("auf diesem Knoten"), ans)
+    s.disable_command(cdir)
+    ok("Abschalten nimmt auch offene Aufträge mit",
+       not os.path.exists(os.path.join(cdir, s.COMMAND_PENDING)))
 
 print("\n=== CONNECT-Paket ===")
 p0 = s.connect_packet("id", "u", "p")

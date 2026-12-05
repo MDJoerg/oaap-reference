@@ -10542,7 +10542,7 @@ def cmd_metrics(args):
             metrics_sender.run(METRICS_DIR, METRICS_SENDER_DIR,
                                version=cli_reference.read_version(
                                    os.path.dirname(os.path.abspath(__file__))),
-                               audit=audit_fleet)
+                               audit=audit_fleet, actions=fleet_cmd_actions())
         except Exception as exc:  # noqa: BLE001
             print(f"metrics: sender skipped ({type(exc).__name__}: {exc})",
                   file=sys.stderr)
@@ -12036,7 +12036,7 @@ def job_result_fill(req, rid, ok, msg):
             "cohort", "tenant-build", "tenant-recipe", "tenant-request",
             "tenant-request-submit",
             "tenant-profile", "disk", "space", "fleet-disclose", "fleet-pair",
-            "fleet-pair-public", "assets-set"):
+            "fleet-pair-public", "assets-set", "fleet-command"):
         return
     if not JOB_ID_RE.match(str(rid or "")):
         return
@@ -30400,7 +30400,9 @@ def access_list(instance=None, tenant=None):
 
 def access_sweep(who="root", role="root"):
     """Close every access whose time is up (RFC-0044 §3). Runs every
-    minute from oaap-instance-watch.service, beside diagnose_sweep()."""
+    minute from oaap-instance-watch.service, beside diagnose_sweep().
+    Then brings back what a reboot took (§5.1c): an instance with open
+    WireGuard accesses whose apparatus is gone."""
     closed = []
     for access_id, rec in load_access().items():
         if not access_alive(rec):
@@ -30409,7 +30411,44 @@ def access_sweep(who="root", role="root"):
                 closed.append(access_id)
             except AccessRefused:
                 pass
+    try:
+        wg_heal()
+    except Exception as exc:  # noqa: BLE001 -- the sweep never fails on it
+        print(f"access: wireguard heal skipped ({type(exc).__name__}: {exc})", file=sys.stderr)
     return closed
+
+
+def wg_heal(accesses=None):
+    """RFC-0044 §5.1c, measured 27.09.: after a reboot the kernel holds no
+    namespace, no interface, no fence -- the records and the state file
+    survive. Until 0.1.435 the apparatus came back only with the next
+    `access open`; a peer already connected got no answer. Now the minute
+    sweep rebuilds it from the state file (same port, same addresses, every
+    open peer, fenced against TODAY's gateway address). Only an instance
+    that HAS a state file: without one a rebuild would hand out a new port
+    and silently invalidate every .conf already given out. -> rebuilt names."""
+    accesses = load_access() if accesses is None else accesses
+    rebuilt = []
+    for instance in sorted(_wg_instances_with_open_access(accesses)):
+        if not wg_instance_state(instance) or netns_exists(wg_netns(instance)):
+            continue
+        if not wg_available():
+            return rebuilt
+        net = app_network(instance)
+        gateway_ip = container_ip(GATEWAY_CONTAINER, net)
+        if not gateway_ip:
+            continue            # the gateway is not up yet after the boot: next minute
+        try:
+            wg_instance_up(instance, net, gateway_ip)
+        except WireguardRefused as exc:
+            print(f"access: {instance}: wireguard not rebuilt ({exc})", file=sys.stderr)
+            continue
+        rebuilt.append(instance)
+        rec = next((r for r in accesses.values() if r.get("instance") == instance), {})
+        audit_tenant("access.rebuilt", rec.get("tenant") or "", subject=instance,
+                     who="root", role="root",
+                     detail="WireGuard after a reboot, every open peer back")
+    return rebuilt
 
 
 def cmd_diagnose(args):
@@ -37456,6 +37495,10 @@ def fleet_conditions(now):
         _pair_view_write()
     except Exception as exc:  # noqa: BLE001 -- never fails the minute job
         print(f"fleet pair: view skipped ({type(exc).__name__}: {exc})", file=sys.stderr)
+    try:
+        fleet_command_view_write()      # RFC-0089 stage 2: the card "Kommandos"
+    except Exception as exc:  # noqa: BLE001 -- never fails the minute job
+        print(f"fleet command: view skipped ({type(exc).__name__}: {exc})", file=sys.stderr)
     return out
 
 
@@ -37728,7 +37771,109 @@ def _fleet_cmd_entry(node):
     return best[1] if best else None
 
 
-def fleet_command_send(node, verb, ttl, now=None, via=""):
+# The node's verbs of stage 2 (RFC-0089 §2.3). The sender (metrics_sender)
+# runs ping and status.send itself; these it is handed, as plain callables.
+
+def _fleet_cmd_backup_run(_args, cmd, now):
+    """backup.run: the nightly unit, now -- the same archive, the same
+    lock, the same record (backup-last.json). Answered `accepted` at
+    once; the result follows when the record says so."""
+    import metrics_sender as ms
+    if not backup_timer_installed():
+        raise RuntimeError("auf diesem Knoten ist keine nächtliche Sicherung eingerichtet "
+                           "(ops/install-backup-timer.sh)")
+    last = last_backup_run() or {}
+    if last.get("state") == "running":
+        return ms.Later(f"eine Sicherung läuft schon seit {str(last.get('started'))[:16]}; "
+                        "ihr Ergebnis folgt", {"kind": "backup", "after": last.get("started")})
+    r = _systemctl("start", "--no-block", BACKUP_SERVICE)
+    if r.returncode != 0:
+        raise RuntimeError("systemd startet die Sicherung nicht: "
+                           + ((r.stderr or r.stdout or "").strip()[:200] or f"exit {r.returncode}"))
+    audit_fleet({"event": "command.backup.run", "id": cmd.get("id"), "by": cmd.get("by")})
+    return ms.Later("Sicherung gestartet; das Ergebnis folgt",
+                    {"kind": "backup", "after": _iso_now()}, within=4 * 3600)
+
+
+def _fleet_cmd_follow(verb, wait, _now):
+    """The second answer of backup.run: None while it runs."""
+    import datetime
+    if verb != "backup.run":
+        return ("failed", f"für {verb} gibt es kein nachgereichtes Ergebnis", None)
+    last = last_backup_run() or {}
+
+    def _t(x):
+        try:
+            return datetime.datetime.fromisoformat(str(x))
+        except ValueError:
+            return None
+    after, started = _t(wait.get("after")), _t(last.get("started"))
+    if last.get("state") == "running" or not started or not after             or started < after - datetime.timedelta(seconds=5):
+        return None
+    if last.get("state") == "ok":
+        gb = int(last.get("bytes") or 0) / 1e9
+        return ("done", f"Sicherung fertig: {gb:.1f} GB, {last.get('instances', '?')} "
+                        f"Instanzen, Apps {last.get('downtime_seconds', '?')} s angehalten, "
+                        f"gesamt {last.get('total_seconds', '?')} s",
+                {"bytes": int(last.get("bytes") or 0),
+                 "downtime_seconds": last.get("downtime_seconds"),
+                 "total_seconds": last.get("total_seconds"),
+                 "finished": last.get("finished", "")})
+    return ("failed", "Sicherung fehlgeschlagen: " + str(last.get("message") or "ohne Grund")[:240],
+            None)
+
+
+def _fleet_cmd_reboot_plan(args, cmd, now):
+    """reboot.plan (D4): a hand-made plan as `oaap node care reboot at`,
+    never sooner than the lead (a shorter one is the act of a person on
+    the node), never critical; announced like one made by hand, naming
+    the hub and the person."""
+    import datetime
+    tz = host_care.local_tz()
+    plan = host_care.manual_plan(args.get("at", ""), args.get("reason", ""),
+                                 str(cmd.get("by") or "hub"), critical=False, tz=tz)
+    if plan.get("shortened"):
+        raise RuntimeError("ein Neustart per Kommando braucht mindestens 24 h Vorlauf -- "
+                           "früher entscheidet ein Mensch am Knoten")
+    plan["via"] = f"command {cmd.get('id')}"
+    before = host_care.load_plan(APPS_DIR)
+    if before and before.get("state") == "rebooting":
+        raise RuntimeError("der Knoten startet gerade neu")
+    _care_announce([("reboot.planned", "manual",
+                     f"{plan['at_local']} ({plan['urgency']}, by command from the hub): "
+                     f"{plan['reason']}")], who=plan["by"], role="server_admin", plan=plan)
+    # Saved, not measured: the minute's care run evaluates it with the
+    # protections (a measurement here would outlast the sender's budget).
+    host_care.save_plan(plan, APPS_DIR)
+    return (f"Neustart geplant: {plan['at_local']}; Schutz und Dringlichkeit gelten"
+            + (f"; ersetzt den Plan für {before.get('at_local')}" if before else ""),
+            {"at": plan["at"], "at_local": plan["at_local"]})
+
+
+def _fleet_cmd_reboot_cancel(args, cmd, _now):
+    stored = host_care.load_plan(APPS_DIR)
+    if not stored:
+        return "Kein gespeicherter Plan.", {"cancelled": False}
+    if stored.get("state") == "rebooting":
+        raise RuntimeError("der Knoten startet gerade neu")
+    reason = str(args.get("reason") or "").strip()
+    host_care.clear_plan(APPS_DIR)
+    _care_announce([("reboot.cancelled", stored.get("source", ""),
+                     f"{stored.get('at_local')} cancelled by command from the hub"
+                     + (": " + reason if reason else ""))],
+                   who=str(cmd.get("by") or "hub"), role="server_admin", stored=stored)
+    return (f"Plan für {stored.get('at_local')} abgesagt"
+            + (" -- ein berechneter Plan kommt mit neuem Vorlauf zurück, solange der Kernel "
+               "wartet" if stored.get("source") == "kernel" else ""),
+            {"cancelled": True, "source": stored.get("source", "")})
+
+
+def fleet_cmd_actions():
+    return {"backup.run": _fleet_cmd_backup_run, "reboot.plan": _fleet_cmd_reboot_plan,
+            "reboot.cancel": _fleet_cmd_reboot_cancel, "follow": _fleet_cmd_follow}
+
+
+def fleet_command_send(node, verb, ttl, now=None, via="", args=None):
     import fleet_cmd
     now = int(now or time.time())
     keys = _read_json_file(FLEET_CMD_KEYS) or {}
@@ -37743,7 +37888,7 @@ def fleet_command_send(node, verb, ttl, now=None, via=""):
             "--via <entry> names the way")
     me = fleet_node_name()
     try:
-        cmd = fleet_cmd.make(node, verb, {}, f"{_dest_who()} (server_admin, hub {me})",
+        cmd = fleet_cmd.make(node, verb, args or {}, f"{_dest_who()} (server_admin, hub {me})",
                              secret, now, ttl)
     except fleet_cmd.Refusal as exc:
         die(str(exc))
@@ -37771,12 +37916,108 @@ def fleet_command_send(node, verb, ttl, now=None, via=""):
     return cmd, entry
 
 
+def fleet_command_args(verb, at="", reason=""):
+    """The arguments of a verb from the command line or a form: exactly
+    what the closed list names (fleet_cmd.VERBS), nothing else."""
+    import fleet_cmd
+    want = fleet_cmd.VERBS.get(verb, ())
+    given = {"at": (at or "").strip(), "reason": (reason or "").strip()}
+    extra = [k for k, v in given.items() if v and k not in want]
+    if extra:
+        die(f"{verb} takes no --{extra[0]}")
+    return {k: given[k] for k in want}
+
+
 def fleet_command_rows(node="", now=None):
     import fleet_cmd
     sent = [c for c in (_read_json_file(FLEET_CMD_SENT) or [])
             if not node or c.get("node") == node]
     answers = (_read_json_file(FLEET_STATE) or {}).get("commands") or {}
     return fleet_cmd.view(sent, answers, int(now or time.time()))
+
+
+FLEET_CMD_VIEW = os.path.join(APPS_DIR, "fleet-command-view.json")   # read by /flotte
+
+
+def fleet_command_view_write(now=None):
+    """What the page "Flotte" shows of commands (RFC-0089 stage 2) -- no
+    secret: the node's own accepted list and log, and, on a hub, the nodes
+    it holds a key for with the verbs they accept and the last commands."""
+    import fleet_cmd
+    now = int(now or time.time())
+    have = metrics_sender.load_command(METRICS_SENDER_DIR)
+    node = {"on": bool(have), "since": (have or {}).get("since", ""),
+            "accept": (have or {}).get("accept", []),
+            "log": [{k: r.get(k, "") for k in ("at", "id", "verb", "by", "verdict", "why",
+                                                 "answer", "text")}
+                    for r in metrics_sender.command_log(METRICS_SENDER_DIR, 8)][::-1],
+            "pending": len(metrics_sender.load_pending(METRICS_SENDER_DIR))}
+    keys = _read_json_file(FLEET_CMD_KEYS) or {}
+    hub = None
+    if keys:
+        st = _read_json_file(FLEET_STATE) or {}
+        seen = {}
+        for n in (st.get("nodes") or {}).values():
+            n = n or {}
+            if n.get("name") in keys and int(n.get("rx") or 0) >= seen.get(
+                    n.get("name"), {}).get("rx", -1):
+                seen[n["name"]] = {"rx": int(n.get("rx") or 0), "via": n.get("via") or "",
+                                   "accepts": (n.get("alive") or {}).get("commands")}
+        hub = {"nodes": [{"name": name, "added": (k or {}).get("added", ""),
+                          "via": (seen.get(name) or {}).get("via", ""),
+                          "seen": fleet_cmd.iso(seen[name]["rx"]) if seen.get(name, {}).get("rx")
+                          else "",
+                          "accepts": (seen.get(name) or {}).get("accepts")}
+                         for name, k in sorted(keys.items())],
+               "rows": fleet_command_rows(now=now)[-30:][::-1]}
+    view = {"written": fleet_cmd.iso(now), "me": fleet_node_name(),
+            "verbs": {v: list(a) for v, a in fleet_cmd.VERBS.items()},
+            "default": list(fleet_cmd.DEFAULT_ACCEPT), "node": node, "hub": hub}
+    os.makedirs(APPS_DIR, exist_ok=True)
+    tmp = FLEET_CMD_VIEW + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(view, f, indent=1, ensure_ascii=False)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, FLEET_CMD_VIEW)
+    return view
+
+
+def fleet_command_job(req, role, actor):
+    """The page "Flotte", card "Kommandos" (server_admin only) -> (ok, sentence).
+    Hub: send a verb to a node. Node: accept or refuse a verb (§2.4).
+    Enabling and carrying the key stay at the command line: the key text
+    holds the secret and is never on a page."""
+    import fleet_cmd
+    if role != "server_admin":
+        return False, "Kommandos sind Sache des Server-Admins."
+    op = str(req.get("op") or "")
+    a = req.get("args") if isinstance(req.get("args"), dict) else {}
+    try:
+        if op == "send":
+            node, verb = str(a.get("node") or ""), str(a.get("verb") or "")
+            if verb not in fleet_cmd.VERBS:
+                return False, f"Unbekanntes Verb „{verb}“."
+            cargs = fleet_command_args(verb, str(a.get("at") or ""), str(a.get("reason") or ""))
+            cmd, entry = fleet_command_send(node, verb, fleet_cmd.TTL_DEFAULT, args=cargs)
+            way = "direkt" if entry == fleet_node_name() else f"über {entry}"
+            return True, (f"{verb} an {node} gesendet ({way}), Nummer {cmd['id']}; "
+                          "die Antwort steht in der Liste, sobald sie kommt (meist binnen "
+                          "einer Minute).")
+        if op in ("accept", "refuse"):
+            verb = str(a.get("verb") or "")
+            acc = metrics_sender.set_accept(METRICS_SENDER_DIR, verb, op == "accept")
+            audit_fleet({"event": f"command.{op}", "verb": verb, "accept": acc, "by": actor})
+            return True, ("Angenommen werden jetzt: " + (", ".join(acc) or "(nichts)") + ".")
+    except SystemExit:
+        return False, LAST_DIE or "abgelehnt"
+    except metrics_sender.ConfigError as exc:
+        return False, str(exc)
+    finally:
+        try:
+            fleet_command_view_write()
+        except Exception:  # noqa: BLE001 -- the next minute writes it
+            pass
+    return False, "Diesen Schritt gibt es nicht."
 
 
 _CMD_STATE_DE = {"done": "erledigt", "failed": "fehlgeschlagen", "refused": "abgelehnt",
@@ -37855,18 +38096,24 @@ def cmd_fleet_command(args):
             ttl = fleet_cmd.parse_ttl(args.ttl or "15m")
         except fleet_cmd.Refusal as exc:
             die(str(exc))
-        cmd, entry = fleet_command_send(label, extra, ttl, now, (args.via or "").strip())
+        cargs = fleet_command_args(extra, getattr(args, "cmd_at", ""),
+                                   getattr(args, "cmd_reason", ""))
+        cmd, entry = fleet_command_send(label, extra, ttl, now, (args.via or "").strip(), cargs)
         way = "direkt" if entry == fleet_node_name() else f"über {entry}"
         print(f"Sent {cmd['id']} ({extra} to {label}, {way}), expires {cmd['expires']}.")
         wait = int(args.wait or 0)
         end = time.time() + wait
+        said = ""
         while wait:
             row = next((r for r in fleet_command_rows(label) if r["id"] == cmd["id"]), None)
-            if row and row["state"] in fleet_cmd.STATES:
+            if row and row["state"] in fleet_cmd.FINAL:
                 _fleet_command_print([row])
                 return
+            if row and row["state"] == "accepted" and said != row.get("at"):
+                _fleet_command_print([row])      # a result follows (backup.run)
+                said = row.get("at")
             if time.time() >= end:
-                print("No answer yet -- 'oaap fleet command list' shows it when it comes.")
+                print("No final answer yet -- 'oaap fleet command list' shows it when it comes.")
                 return
             time.sleep(3)
         return
@@ -44586,6 +44833,17 @@ def cmd_process_deploys(_args):
                 audit_tenant("assets.set", act_tenant or ensure_default_tenant(),
                              result="denied", who=actor or "portal",
                              role=act_role or "-", detail=msg)
+        elif action == "fleet-command":
+            # RFC-0089 stage 2: the card "Kommandos" on the page "Flotte";
+            # the role from the ACTOR's record.
+            ok, msg = fleet_command_job(req, act_role, actor)
+            _jd = os.path.join(JOBS_DIR, rid) if JOB_ID_RE.match(rid or "") else ""
+            if _jd and os.path.isdir(_jd):
+                with open(os.path.join(_jd, "result.json.tmp"), "w", encoding="utf-8") as f:
+                    json.dump({"id": rid, "op": req.get("op", ""), "ok": ok,
+                               "message": msg, "finished": _iso_now()}, f)
+                os.replace(os.path.join(_jd, "result.json.tmp"),
+                           os.path.join(_jd, "result.json"))
         elif action in ("fleet-pair", "fleet-pair-public"):
             # RFC-0085 stage 3: pairing. "fleet-pair" is the page "Flotte"
             # (role from the ACTOR's record); "fleet-pair-public" a call at
@@ -44788,7 +45046,7 @@ def cmd_process_deploys(_args):
                "envelope": "portal", "rollback": "portal",
                "artifact-remove": "portal",
                "tenant-request": "portal", "tenant-profile": "portal",
-               "disk": "portal", "space": "portal", "egress": "portal", "fleet-disclose": "portal", "assets-set": "portal", "fleet-pair": "portal", "fleet-pair-public": "pairing", "care": "portal", "rebuild": "portal", "bulk": "portal",
+               "disk": "portal", "space": "portal", "egress": "portal", "fleet-disclose": "portal", "assets-set": "portal", "fleet-pair": "portal", "fleet-command": "portal", "fleet-pair-public": "pairing", "care": "portal", "rebuild": "portal", "bulk": "portal",
                "tenant-request-submit": "invitation",
                "grant": "portal", "promote": "portal", "catalog-put": "portal",
                "sideload": "portal", "sideload-review": "portal"}.get(
@@ -49125,6 +49383,12 @@ def build_parser():
                     help="for 'command send': expiry, e.g. 15m (default), at most 24h")
     pf.add_argument("--wait", default="0",
                     help="for 'command send': seconds to wait for the answer")
+    pf.add_argument("--at", dest="cmd_at", default="",
+                    help="for 'command send <node> reboot.plan': 'YYYY-MM-DD HH:MM' on the "
+                         "node's clock, at least 24 h ahead")
+    pf.add_argument("--reason", dest="cmd_reason", default="",
+                    help="for 'command send <node> reboot.plan|reboot.cancel': why, in "
+                         "words every tenant can read")
     pf.add_argument("--via", default="",
                     help="for 'pair code': the entry the node sends through (default: "
                          "this hub directly, RFC-0085 stage 3); for 'command send': the "

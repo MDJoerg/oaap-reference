@@ -19494,6 +19494,7 @@ def fleet_page():
                 is_server_admin=role == "server_admin",
                 job=_build_job_note(mine, role, request.args.get("job", "")),
                 error=request.args.get("err"),
+                **_cmd_page_ctx(role == "server_admin"),
                 **_pair_page_ctx(request.args.get("job", "") if role == "server_admin" else ""))
 
 
@@ -20057,9 +20058,155 @@ def fleet_pair_file(rid):
     return resp
 
 
+# RFC-0089 stage 2: the card "Kommandos". The host writes the view (no
+# secret); a step goes through the spool and the host judges it again.
+FLEET_CMD_VIEW = "/apps-registry/fleet-command-view.json"
+CMD_VERB_TEXT = {"ping": "Ping", "status.send": "Status jetzt senden",
+                 "backup.run": "Sicherung jetzt", "reboot.plan": "Neustart planen",
+                 "reboot.cancel": "Neustartplan absagen"}
+CMD_VERB_HELP = {"ping": "antwortet mit Version, Laufzeit und Uhr",
+                 "status.send": "schickt den Status sofort statt bei der nächsten Änderung",
+                 "backup.run": "die nächtliche Sicherung jetzt; das Ergebnis folgt",
+                 "reboot.plan": "ein Plan wie von Hand, mindestens 24 h voraus; Schutz gilt",
+                 "reboot.cancel": "sagt den gespeicherten Plan ab"}
+CMD_STATE_TEXT = {"wartet": "wartet", "keine Antwort": "keine Antwort",
+                  "accepted": "angenommen", "done": "erledigt", "failed": "fehlgeschlagen",
+                  "refused": "abgelehnt", "ignored": "übergangen"}
+
+FLEET_CMD_BODY = """
+{% if is_server_admin and cv %}
+<div class="card" id="kommandos">
+  <h2>Kommandos</h2>
+  {% if cv.hub %}
+  <h3>An Knoten senden</h3>
+  <table class="list">
+    <thead><tr><th>Knoten</th><th>zuletzt gesehen</th><th>nimmt an</th><th></th></tr></thead>
+    <tbody>
+    {% for n in cv.hub.nodes %}
+    <tr>
+      <td><strong>{{ n.name }}</strong>{% if n.via and n.via != cv.me %}<br><span class="muted">über {{ n.via }}</span>{% endif %}</td>
+      <td>{{ n.seen or "noch nie" }}</td>
+      <td>{% if n.accepts is none %}<span class="muted">unbekannt</span>{% else %}{{ n.accepts | join(", ") or "nichts" }}{% endif %}</td>
+      <td>
+      {% for v in ["ping", "status.send", "backup.run", "reboot.cancel"] %}
+        {% if n.accepts is not none and v in n.accepts %}
+        <form method="post" action="/flotte/kommando" style="display:inline"
+          {% if v != "ping" and v != "status.send" %}onsubmit="return confirm('{{ cmd_text[v] }} auf {{ n.name }}?');"{% endif %}>
+          <input type="hidden" name="op" value="send"><input type="hidden" name="node" value="{{ n.name }}">
+          <input type="hidden" name="verb" value="{{ v }}">
+          <button title="{{ cmd_help[v] }}">{{ cmd_text[v] }}</button>
+        </form>
+        {% endif %}
+      {% endfor %}
+      {% if n.accepts is not none and "reboot.plan" in n.accepts %}
+        <details><summary>Neustart planen</summary>
+        <form method="post" action="/flotte/kommando" onsubmit="return confirm('Neustart auf {{ n.name }} planen?');">
+          <input type="hidden" name="op" value="send"><input type="hidden" name="node" value="{{ n.name }}">
+          <input type="hidden" name="verb" value="reboot.plan">
+          <p><label>Wann (Uhr des Knotens) <input type="datetime-local" name="at" required></label></p>
+          <p><label>Grund, für jeden Mandanten lesbar <input name="reason" maxlength="200" required style="width:100%"></label></p>
+          <p class="muted">Mindestens 24 Stunden voraus. Ein Schutz einer Instanz verschiebt den Plan, wie bei einem Plan von Hand.</p>
+          <button>Planen</button>
+        </form></details>
+      {% endif %}
+      {% if n.accepts is not none and n.accepts | length < cmd_verbs | length %}
+        <p class="muted">Nicht angenommen: {% for v in cmd_verbs if v not in n.accepts %}{{ cmd_text[v] }}{{ ", " if not loop.last }}{% endfor %}
+        — freischalten kann nur der Knoten selbst.</p>
+      {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if cv.hub.rows %}
+  <h3>Zuletzt gesendet</h3>
+  <table class="list">
+    <thead><tr><th>gesendet</th><th>Knoten</th><th>Kommando</th><th>Stand</th><th>Antwort</th></tr></thead>
+    <tbody>
+    {% for r in cv.hub.rows %}
+    <tr><td>{{ r.issued }}</td><td>{{ r.node }}</td><td>{{ cmd_text.get(r.verb, r.verb) }}</td>
+      <td class="{{ 'ok' if r.state == 'done' else 'err' if r.state in ['failed', 'refused', 'keine Antwort'] else 'muted' }}">{{ cmd_state.get(r.state, r.state) }}</td>
+      <td>{{ r.text }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p class="muted">„keine Antwort“ heißt: bis zum Ablauf kam nichts zurück — das ist keine Ablehnung.
+  Die Seite zeigt den Stand der letzten Minute; neu laden zeigt Neues.</p>
+  {% endif %}
+  {% endif %}
+
+  <h3>Was dieser Knoten von seiner Zentrale annimmt</h3>
+  {% if cv.node.on %}
+  <p>Kommandos an seit {{ cv.node.since }}.</p>
+  <table class="list"><tbody>
+  {% for v in cmd_verbs %}
+  <tr><td>{{ cmd_text[v] }}</td><td class="muted">{{ cmd_help[v] }}</td>
+    <td>{% if v in cv.node.accept %}<strong>angenommen</strong>{% else %}<span class="muted">nicht angenommen</span>{% endif %}</td>
+    <td><form method="post" action="/flotte/kommando">
+      <input type="hidden" name="op" value="{{ 'refuse' if v in cv.node.accept else 'accept' }}">
+      <input type="hidden" name="verb" value="{{ v }}">
+      <button>{{ "nicht mehr annehmen" if v in cv.node.accept else "annehmen" }}</button></form></td></tr>
+  {% endfor %}
+  </tbody></table>
+  {% if cv.node.log %}
+  <details><summary>Zuletzt empfangen</summary>
+  <table class="list"><tbody>
+  {% for r in cv.node.log %}
+  <tr><td>{{ r.at }}</td><td>{{ cmd_text.get(r.verb, r.verb) }}</td>
+    <td>{{ cmd_state.get(r.answer or r.verdict, r.answer or r.verdict) }}</td>
+    <td class="muted">{{ r.why or r.text }}</td></tr>
+  {% endfor %}
+  </tbody></table></details>
+  {% endif %}
+  {% else %}
+  <p class="muted">Dieser Knoten nimmt keine Kommandos an. Einschalten am Knoten:
+  <code>sudo oaap fleet command enable</code>, dann den Schlüssel zur Zentrale tragen
+  (<code>sudo oaap fleet command key</code> hier, <code>sudo oaap fleet command add</code> dort).
+  Der Schlüssel erscheint nie auf einer Seite.</p>
+  {% endif %}
+</div>
+{% endif %}
+"""
+
+
+def _cmd_page_ctx(is_server_admin):
+    cv = _read_json(FLEET_CMD_VIEW) if is_server_admin else None
+    return {"cv": cv if isinstance(cv, dict) else None, "cmd_text": CMD_VERB_TEXT,
+            "cmd_help": CMD_VERB_HELP, "cmd_state": CMD_STATE_TEXT,
+            "cmd_verbs": list(CMD_VERB_TEXT)}
+
+
+@app.post("/flotte/kommando")
+def fleet_command_act():
+    denied = require_user_admin()
+    if denied:
+        return denied
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    role, mine = caller_scope()
+    if role != "server_admin":
+        return "Zugriff verweigert: Kommandos sind Sache des Server-Admins.", 403
+    op = request.form.get("op", "")
+    verb = (request.form.get("verb") or "").strip()[:40]
+    if verb not in CMD_VERB_TEXT:
+        return redirect("/flotte?err=" + quote("Dieses Kommando gibt es nicht."), code=303)
+    if op == "send":
+        args = {"node": (request.form.get("node") or "").strip().lower()[:40], "verb": verb}
+        if verb == "reboot.plan":
+            args["at"] = (request.form.get("at") or "").strip().replace("T", " ")[:16]
+        if verb in ("reboot.plan", "reboot.cancel"):
+            args["reason"] = (request.form.get("reason") or "").strip()[:200]
+    elif op in ("accept", "refuse"):
+        args = {"verb": verb}
+    else:
+        return redirect("/flotte?err=" + quote("Diesen Schritt gibt es nicht."), code=303)
+    rid = management_api.enqueue(mine, role, op, args, action="fleet-command")
+    return redirect(f"/flotte?job={rid}#kommandos", code=303)
+
+
 _FLEET_FIRST_CARD = '<div class="card">\n  <h2>Was der Knoten über'
 assert FLEET_BODY.count(_FLEET_FIRST_CARD) == 1
-FLEET_BODY = FLEET_BODY.replace(_FLEET_FIRST_CARD, FLEET_PAIR_BODY + _FLEET_FIRST_CARD)
+FLEET_BODY = FLEET_BODY.replace(_FLEET_FIRST_CARD, FLEET_PAIR_BODY + FLEET_CMD_BODY + _FLEET_FIRST_CARD)
 
 
 @app.get("/tenant/egress")

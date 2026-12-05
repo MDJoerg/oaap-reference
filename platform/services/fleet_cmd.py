@@ -30,7 +30,10 @@ KEY_PREFIX = "OAAP-CMD1."
 # RFC-0089 §2.3 -- the closed list. A verb not here is not a command.
 VERBS = {"ping": (), "status.send": (), "backup.run": (),
          "reboot.plan": ("at", "reason"), "reboot.cancel": ("reason",)}
-BUILT = ("ping",)                           # stage 1
+BUILT = ("ping", "status.send", "backup.run", "reboot.plan", "reboot.cancel")   # stages 1+2
+FINAL = ("refused", "done", "failed")       # `accepted` may be followed by one of these
+AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")   # reboot.plan: the node's clock
+REASON_MAX = 200
 DEFAULT_ACCEPT = ("ping", "status.send")    # D3
 TTL_DEFAULT = 15 * 60                       # D6
 TTL_MAX = 24 * 3600
@@ -120,9 +123,12 @@ def make(node, verb, args, by, secret, now, ttl=TTL_DEFAULT, scope="node"):
         raise Refusal("Name des Knotens ungültig.")
     if verb not in VERBS:
         raise Refusal(f"Unbekanntes Verb „{verb}“ (bekannt: {', '.join(VERBS)}).")
-    args = dict(args or {})
+    args = {k: str(v) for k, v in dict(args or {}).items()}
     if set(args) != set(VERBS[verb]):
         raise Refusal(f"„{verb}“ nimmt genau: {', '.join(VERBS[verb]) or 'keine Angaben'}.")
+    bad = args_problem(verb, args)
+    if bad:
+        raise Refusal(bad)
     if not 60 <= int(ttl) <= TTL_MAX:
         raise Refusal("Ablauf: mindestens 1 Minute, höchstens 24 Stunden (D6).")
     cmd = {"id": new_id(now), "verb": verb, "args": args, "scope": scope, "node": node,
@@ -130,6 +136,21 @@ def make(node, verb, args, by, secret, now, ttl=TTL_DEFAULT, scope="node"):
            "nonce": secrets.token_hex(8)}
     cmd["sig"] = signature(cmd, secret)
     return cmd
+
+
+def args_problem(verb, args):
+    """What is wrong with the arguments of a known verb, or ''. The same
+    check on the hub (make) and on the node (judge): the node never
+    trusts that the hub checked."""
+    if verb == "reboot.plan":
+        if not AT_RE.match(str(args.get("at", ""))):
+            return "reboot.plan: Zeitpunkt als 'JJJJ-MM-TT HH:MM' auf der Uhr des Knotens."
+        if not str(args.get("reason", "")).strip():
+            return "reboot.plan: ein Grund in Worten, die jeder Mandant lesen kann."
+    for k in ("reason",):
+        if len(str(args.get(k, ""))) > REASON_MAX:
+            return f"{verb}: Grund höchstens {REASON_MAX} Zeichen."
+    return ""
 
 
 def cmd_topic(entry, node, cid):
@@ -180,8 +201,11 @@ def judge(cmd, topic, node, secret, now, seen, accept):
     if verb not in (accept or ()):
         return "refused", f"Verb {verb} wird hier nicht angenommen"
     args = cmd.get("args")
-    if not isinstance(args, dict) or set(args) != set(VERBS[verb]):
+    if not isinstance(args, dict) or set(args) != set(VERBS[verb])             or not all(isinstance(v, str) for v in args.values()):
         return "refused", "Angaben passen nicht zum Verb"
+    bad = args_problem(verb, args)
+    if bad:
+        return "refused", bad
     if cmd.get("scope") != "node":
         return "refused", "Geltungsbereich nicht erlaubt"
     if verb not in BUILT:

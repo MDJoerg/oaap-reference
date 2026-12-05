@@ -71,6 +71,8 @@ COMMAND_SECRET = "command.secret"    # the HMAC secret the hub shares, 0600
 COMMAND_SEEN = "command-seen.json"   # the journal: ids of the last 7 days
 COMMAND_LOG = "command-log.jsonl"    # what came and the verdict, newest last
 COMMAND_LOG_KEEP = 500
+COMMAND_PENDING = "command-pending.json"   # {id: {verb, wait, until}}: a result still to come
+PENDING_MAX = 6 * 3600               # a result that has not come by then is a failure
 COMMAND_WAIT = 2                     # seconds to gather what waits after CONNECT
 SESSION_EXPIRY = 7 * 86400           # = the brokers' persistent_client_expiration
 
@@ -353,7 +355,7 @@ def set_accept(cfg_dir, verb, on):
 
 def disable_command(cfg_dir):
     gone = False
-    for name in (COMMAND_FILE, COMMAND_SECRET):
+    for name in (COMMAND_FILE, COMMAND_SECRET, COMMAND_PENDING):
         try:
             os.remove(_path(cfg_dir, name))
             gone = True
@@ -404,13 +406,55 @@ def _uptime():
         return 0
 
 
-def _execute(verb, version, now):
+class Later:
+    """What an action returns when its result comes later (RFC-0089
+    stage 2, `backup.run`): the node answers `accepted` now with `text`,
+    keeps `wait` and asks `actions["follow"](verb, wait, now)` on every
+    run until it says done or failed."""
+
+    def __init__(self, text, wait, within=PENDING_MAX):
+        self.text, self.wait, self.within = text, dict(wait or {}), int(within)
+
+
+def _execute(verb, args, cmd, cfg, st, version, now, actions):
+    """-> (text, data) for done, a Later, or raises for failed.
+    ping and status.send are the sender's own; the rest are the host's
+    (appctl hands them in) -- the sender knows no backup and no reboot."""
     if verb == "ping":
         return fleet_cmd.ping(version, _uptime(), now)
-    raise RuntimeError(f"{verb} is not built on this node")
+    if verb == "status.send":
+        if not sends(cfg, "status"):
+            raise RuntimeError("dieser Knoten bietet die Klasse status nicht an")
+        if st is not None:
+            st["status_sent"] = ""      # the next publish sends it, changed or not
+        return "Status wird jetzt gesendet", None
+    fn = (actions or {}).get(verb)
+    if fn is None:
+        raise RuntimeError(f"{verb} kann dieser Knoten nicht")
+    return fn(args, cmd, now)
 
 
-def handle_commands(client, cfg, cfg_dir, have, msgs, now, version, audit=None):
+def _publish_answer(client, cfg, cid, ans):
+    client.publish(fleet_cmd.answer_topic(cfg["root"], cfg["node"], cid),
+                   json.dumps(ans, ensure_ascii=False, separators=(",", ":"))
+                   .encode("utf-8"), retain=False)
+
+
+def _audit(audit, rec):
+    if audit:
+        try:
+            audit({"event": "command", **rec})
+        except Exception:  # noqa: BLE001 -- the log line holds it
+            pass
+
+
+def load_pending(cfg_dir):
+    d = _read_json(_path(cfg_dir, COMMAND_PENDING))
+    return d if isinstance(d, dict) else {}
+
+
+def handle_commands(client, cfg, cfg_dir, have, msgs, now, version, audit=None,
+                    actions=None, st=None):
     """Judge, run and answer what arrived. -> how many answers went out."""
     seen = _read_json(_path(cfg_dir, COMMAND_SEEN))
     seen = seen if isinstance(seen, dict) else {}
@@ -435,23 +479,68 @@ def handle_commands(client, cfg, cfg_dir, have, msgs, now, version, audit=None):
         _write_private(_path(cfg_dir, COMMAND_SEEN), json.dumps(seen))
         if state == "accepted":
             try:
-                text, data = _execute(c["verb"], version, now)
-                ans = fleet_cmd.answer(cid, "done", now, text, data)
+                res = _execute(c["verb"], dict(c.get("args") or {}), c, cfg, st, version,
+                               now, actions)
+                if isinstance(res, Later):
+                    pend = load_pending(cfg_dir)
+                    pend[cid] = {"verb": c["verb"], "wait": res.wait, "since": now,
+                                 "until": now + res.within, "by": rec["by"]}
+                    _write_private(_path(cfg_dir, COMMAND_PENDING), json.dumps(pend))
+                    ans = fleet_cmd.answer(cid, "accepted", now, res.text)
+                else:
+                    text, data = res
+                    ans = fleet_cmd.answer(cid, "done", now, text, data)
             except Exception as exc:  # noqa: BLE001 -- the answer says it
-                ans = fleet_cmd.answer(cid, "failed", now, f"{type(exc).__name__}: {exc}")
+                msg = str(exc) if isinstance(exc, (RuntimeError, ValueError)) \
+                    else f"{type(exc).__name__}: {exc}"
+                ans = fleet_cmd.answer(cid, "failed", now, msg)
         else:
             ans = fleet_cmd.answer(cid, "refused", now, why)
-        client.publish(fleet_cmd.answer_topic(cfg["root"], cfg["node"], cid),
-                       json.dumps(ans, ensure_ascii=False, separators=(",", ":"))
-                       .encode("utf-8"), retain=False)
+        _publish_answer(client, cfg, cid, ans)
         n += 1
         rec.update({"answer": ans["state"], "text": ans.get("text", "")})
         _log_command(cfg_dir, rec)
-        if audit:
-            try:
-                audit({"event": "command", **rec})
-            except Exception:  # noqa: BLE001 -- the log line above holds it
-                pass
+        _audit(audit, rec)
+    return n
+
+
+def follow_pending(client, cfg, cfg_dir, now, actions=None, audit=None):
+    """The second answer of a command answered `accepted` (§2.5: the last
+    state counts on the hub). -> how many answers went out."""
+    pend = load_pending(cfg_dir)
+    if not pend:
+        return 0
+    follow = (actions or {}).get("follow")
+    n, keep = 0, {}
+    for cid, p in pend.items():
+        res = None
+        try:
+            if follow is not None:
+                res = follow(p.get("verb", ""), p.get("wait") or {}, now)
+        except Exception as exc:  # noqa: BLE001 -- the answer says it
+            res = ("failed", f"{type(exc).__name__}: {exc}", None)
+        if res is None and now > int(p.get("until") or 0):
+            res = ("failed", "kein Ergebnis in der erwarteten Zeit", None)
+        if res is None:
+            keep[cid] = p
+            continue
+        state, text, data = res
+        ans = fleet_cmd.answer(cid, state if state in ("done", "failed") else "failed",
+                               now, text, data)
+        _publish_answer(client, cfg, cid, ans)
+        n += 1
+        rec = {"at": fleet_cmd.iso(now), "id": cid, "verb": p.get("verb", ""),
+               "by": p.get("by", ""), "verdict": "accepted", "why": "",
+               "answer": ans["state"], "text": ans.get("text", ""), "later": True}
+        _log_command(cfg_dir, rec)
+        _audit(audit, rec)
+    if keep:
+        _write_private(_path(cfg_dir, COMMAND_PENDING), json.dumps(keep))
+    else:
+        try:
+            os.remove(_path(cfg_dir, COMMAND_PENDING))
+        except OSError:
+            pass
     return n
 
 
@@ -870,7 +959,8 @@ def _publish_classes(client, cfg, metrics_dir, st, now, version, accept=None):
     return n
 
 
-def run(metrics_dir, cfg_dir, now=None, client_factory=Client, version="", audit=None):
+def run(metrics_dir, cfg_dir, now=None, client_factory=Client, version="", audit=None,
+        actions=None):
     """Send `alive`, the class files and what is waiting. Never raises;
     returns what happened:
     {"status": "unconfigured"|"backoff"|"ok"|"error", "sent": n}."""
@@ -905,7 +995,9 @@ def run(metrics_dir, cfg_dir, now=None, client_factory=Client, version="", audit
             client.connect(secret, persistent=True)
             msgs = client.receive([fleet_cmd.cmd_filter(cfg["node"])], COMMAND_WAIT)
             st["commands_answered"] = int(st.get("commands_answered", 0)) + \
-                handle_commands(client, cfg, cfg_dir, have, msgs, now, version, audit)
+                handle_commands(client, cfg, cfg_dir, have, msgs, now, version, audit,
+                                actions, st) + \
+                follow_pending(client, cfg, cfg_dir, now, actions, audit)
         else:
             client.connect(secret)
         # RFC-0085 stage 2: alive on every run -- a node with nothing
@@ -928,7 +1020,8 @@ def run(metrics_dir, cfg_dir, now=None, client_factory=Client, version="", audit
         if have and getattr(client, "inbox", None):
             msgs, client.inbox = client.inbox, []
             st["commands_answered"] = int(st.get("commands_answered", 0)) + \
-                handle_commands(client, cfg, cfg_dir, have, msgs, now, version, audit)
+                handle_commands(client, cfg, cfg_dir, have, msgs, now, version, audit,
+                                actions, st)
         client.close()
         client = None
     except SenderError as exc:
