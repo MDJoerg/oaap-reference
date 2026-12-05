@@ -245,3 +245,138 @@ def portainer_summary(api_stacks, endpoint_id=None):
             "updated": s.get("UpdateDate") or s.get("CreationDate") or 0,
         }
     return out
+
+
+# ------------------------------------------------ the backup set (stage 2)
+#
+# RFC-0122 §6, oaap.apps.stacks §9: the server_admin ticks volumes and
+# paths of an adopted stack; the definition is always in. What may be
+# ticked is decided here, from Docker's report and the record alone.
+
+MODES = ("stop", "live")
+# Places a bind path may never be, nor contain (§6.1): copying `/var`
+# would copy Docker's own data and the platform's, so an ANCESTOR of a
+# refused place is refused as well.
+REFUSED_PLACES = ("/etc", "/var/lib/docker", "/proc", "/sys", "/dev", "/boot",
+                  "/usr", "/bin", "/sbin", "/lib", "/run", "/var/run")
+# Characters the archive's path rewriting cannot carry safely.
+_BAD_PATH = re.compile(r"[,\n\r\\&\x00]")
+DEPENDS_LABEL = "com.docker.compose.depends_on"
+
+
+def norm_path(path):
+    import posixpath
+    p = posixpath.normpath(path or "")
+    return "/" if p in ("/", "//") else p
+
+
+def path_refused(path, data_dir="/var/lib/oaap"):
+    """'' when a bind path may be ticked, else the reason (for people)."""
+    if not isinstance(path, str) or not path.startswith("/"):
+        return "nur absolute Pfade"
+    if _BAD_PATH.search(path):
+        return "Pfad mit Zeichen, die die Sicherung nicht tragen kann"
+    p = norm_path(path)
+    if p == "/":
+        return "das ganze Dateisystem"
+    if p in SOCKET_PATHS:
+        return "der Docker-Socket"
+    for place in REFUSED_PLACES + (norm_path(data_dir),):
+        if p == place or p.startswith(place + "/") or place.startswith(p + "/"):
+            return f"{place} gehört nicht in die Sicherung eines Gast-Stacks"
+    return ""
+
+
+def check_backup_set(found_stack, volumes, paths, mode, data_dir="/var/lib/oaap"):
+    """(volumes, paths, mode) checked against the stack as Docker reports
+    it, or StackRefused. Only what the stack itself mounts can be ticked."""
+    if not found_stack:
+        raise StackRefused("Der Stack ist gerade nicht da -- die Auswahl braucht "
+                           "seine Volumes, wie Docker sie meldet")
+    if mode not in MODES:
+        raise StackRefused("Modus ist stop oder live")
+    vols = sorted({str(v) for v in volumes or [] if str(v)})
+    pths = sorted({norm_path(str(p)) for p in paths or [] if str(p)})
+    for v in vols:
+        if v not in found_stack.get("volumes", []):
+            raise StackRefused(f"Volume '{v}' gehört nicht zu diesem Stack")
+    binds = {norm_path(b) for b in found_stack.get("binds", [])}
+    for p in pths:
+        why = path_refused(p, data_dir)
+        if why:
+            raise StackRefused(f"{p}: {why}")
+        if p not in binds:
+            raise StackRefused(f"Pfad '{p}' bindet dieser Stack nicht ein")
+    return vols, pths, mode
+
+
+def backup_news(rec, found_stack):
+    """What the page reports about the backup set (D11): volumes and paths
+    that appeared since the last decision -- not ticked by themselves --
+    and ticked ones Docker no longer reports."""
+    b = (rec or {}).get("backup") or {}
+    fs = found_stack or {}
+    seen = set(b.get("seen") or [])
+    vols, binds = fs.get("volumes", []), [norm_path(x) for x in fs.get("binds", [])]
+    return {"decided": bool(b),
+            "new": [v for v in vols if v not in seen] + [p for p in binds if p not in seen],
+            "missing": ([v for v in b.get("volumes") or [] if v not in vols]
+                        + [p for p in b.get("paths") or [] if p not in binds])
+                       if fs else []}
+
+
+def parse_depends(label):
+    """Service names from `com.docker.compose.depends_on`
+    ("db:service_healthy:false,cache:service_started:true")."""
+    out = []
+    for part in str(label or "").split(","):
+        name = part.split(":", 1)[0].strip()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def start_order(services):
+    """Containers in start order from {service: {"containers": [...],
+    "depends": [service...]}} -- dependencies first; a cycle or an unknown
+    name does not stop the list, the rest follows by name. Stopping goes
+    the other way round (§1.5 M10)."""
+    done, order = set(), []
+
+    def visit(svc, path):
+        if svc in done or svc not in services or svc in path:
+            return
+        for d in services[svc].get("depends") or []:
+            visit(d, path | {svc})
+        done.add(svc)
+        order.extend(sorted(services[svc].get("containers") or []))
+
+    for svc in sorted(services):
+        visit(svc, frozenset())
+    return order
+
+
+def archive_dir(tenant_id, project):
+    """Where a stack lies in an archive (§6.2)."""
+    return f"tenants/{tenant_id}/stacks/{project}"
+
+
+def _ere(text):
+    return re.sub(r"([.\[\]()*+?{}|^$])", r"\\\1", text)
+
+
+def tar_rewrite(member, target, dot=True):
+    """A GNU tar --transform that files `./<member>` under `target` in the
+    archive. The `./` keeps it apart from the platform's own members
+    (`data/...`, `tenants/...`): a stack binding `/data` must not carry
+    the platform's `data/identity` away. `S`: symlink targets stay as
+    they are; `x`: extended regex. With dot=False the other way round,
+    for a restore: an archive member back to its place."""
+    m = member.strip("/")
+    if _BAD_PATH.search(m) or _BAD_PATH.search(target):
+        raise StackRefused("Pfad mit Zeichen, die die Sicherung nicht tragen kann")
+    lead = "\\./" if dot else ""
+    return f"s,^{lead}{_ere(m)}(/|$),{target}\\1,xS"
+
+
+PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")

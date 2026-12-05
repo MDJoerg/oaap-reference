@@ -11539,7 +11539,30 @@ STACKS_BODY = """
           <label class="checkline"><input type="checkbox" name="confirm_public" value="1">
             Ja, öffentlich — jeder im Internet erreicht den Dienst</label>
           <button>Freigeben</button></form></details>
-        {% endif %}</td></tr>
+        {% endif %}
+        {% set b = a.backup or {} %}{% set nw = a.news or {} %}
+        <details{% if nw.decided and nw.new %} open{% endif %}><summary>Sicherung:
+          {% if b %}{{ (b.volumes or [])|length }} Volume(s), {{ (b.paths or [])|length }} Pfad(e),
+          Modus {{ b.mode }}{% else %}noch nicht gewählt — nur die Definition{% endif %}
+          {% if nw.decided and nw.new %}<span class="badge err">neues Volume, nicht in der Sicherung</span>{% endif %}
+          {% if nw.missing %}<span class="badge err">angekreuzt, aber nicht mehr da</span>{% endif %}</summary>
+        <form method="post" action="/stacks/act">
+          <input type="hidden" name="op" value="backup"><input type="hidden" name="project" value="{{ a.project }}">
+          {% for v in a.volumes %}<label class="checkline"><input type="checkbox" name="volumes" value="{{ v }}"
+            {% if v in (b.volumes or []) %}checked{% endif %}> Volume {{ v }}
+            {% if nw.decided and v in (nw.new or []) %}<span class="badge err">neu</span>{% endif %}</label>
+          {% endfor %}
+          {% for p in a.binds %}<label class="checkline"><input type="checkbox" name="paths" value="{{ p.path }}"
+            {% if p.refused %}disabled{% elif p.path in (b.paths or []) %}checked{% endif %}> Pfad {{ p.path }}
+            {% if p.refused %}<span class="muted">({{ p.refused }})</span>{% endif %}</label>
+          {% endfor %}
+          <label>Modus <select name="mode">
+            <option value="stop" {% if b.mode != 'live' %}selected{% endif %}>stop — für die Kopie angehalten (für Datenbanken)</option>
+            <option value="live" {% if b.mode == 'live' %}selected{% endif %}>live — Kopie im Lauf, bewusst gewählt</option></select></label>
+          <button>Sicherung festlegen</button></form>
+        <p class="muted">Die Definition (Compose-Datei und Variablen) ist immer dabei. Zurück
+          kommt ein Stack an der Maschine: <code>sudo oaap stacks restore {{ a.project }}</code>;
+          neu ausrollen ist dann Ihr Schritt in Portainer.</p></details></td></tr>
   {% endfor %}
 </table>
 {% else %}<p class="muted">Noch kein Stack übernommen.</p>{% endif %}
@@ -11583,7 +11606,7 @@ def stacks_page():
                 msg=request.args.get("ok", ""), err=request.args.get("err", ""))
 
 
-STACKS_OPS = ("adopt", "expose", "unexpose", "retire")
+STACKS_OPS = ("adopt", "expose", "unexpose", "retire", "backup")
 STACKS_WAIT_SECONDS = 60
 
 
@@ -11606,6 +11629,9 @@ def stacks_act():
              "access", "roles")}
     args["identity"] = bool(f.get("identity"))
     args["confirm_public"] = bool(f.get("confirm_public"))
+    args["mode"] = str(f.get("mode", "")).strip()[:6]
+    args["volumes"] = [str(v).strip()[:200] for v in f.getlist("volumes")][:50]
+    args["paths"] = [str(v).strip()[:400] for v in f.getlist("paths")][:50]
     res = _queue_and_wait("", {"action": "stacks", "op": op, "args": args},
                           STACKS_WAIT_SECONDS)
     if res is None:

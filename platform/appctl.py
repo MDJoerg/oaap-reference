@@ -10011,8 +10011,11 @@ def _tenant_adopt(args):
     subtrees = [m for m in (f"tenants/{tid}", f"files/{tid}")
                 if archive_holds(path, m)]
     if subtrees:
+        # a guest stack's volumes are not platform data: they stay in the
+        # archive for `oaap stacks restore` (RFC-0122 §6.4)
         run(["tar", "-xzf", path, "-C", DATA_DIR, "--no-same-owner",
-             *subtrees])
+             "--anchored", "--no-wildcards-match-slash",
+             "--exclude=tenants/*/stacks", *subtrees])
     print(f"Data unpacked: {len(subtrees)} subtree(s).")
 
     # --- the registry ---------------------------------------------------
@@ -26390,6 +26393,11 @@ def stacks_view():
                         "tenant_label": t.get("label", "?"),
                         "services": (fs or {}).get("services", {}),
                         "volumes": (fs or {}).get("volumes", []),
+                        "binds": [{"path": stacks.norm_path(b),
+                                   "refused": stacks.path_refused(b, DATA_DIR)}
+                                  for b in (fs or {}).get("binds", [])],
+                        "backup": rec.get("backup") or {},
+                        "news": stacks.backup_news(rec, fs),
                         "open": (fs or {}).get("open", []),
                         "hosts": {e["name"]: instance_auto_hosts(
                             e["name"], {"tenant": rec.get("tenant"), "name": e["name"]})[:1]
@@ -26605,6 +26613,376 @@ def write_stacks_view():
     _write_json_private(STACKS_VIEW_FILE, {"at": _iso_now(), **stacks_view()}, mode=0o644)
 
 
+# ------------------------------------------------ the backup (stage 2)
+#
+# RFC-0122 §6, oaap.apps.stacks §9. The server_admin ticks volumes and
+# paths of an adopted stack; the definition is always in. Both archives
+# (node and tenant) carry a stack under tenants/<tid>/stacks/<project>/:
+# the ticked volumes go from Docker's volume directory straight into the
+# archive (tar --transform), with no copy in between and so no second
+# disk's worth of room needed. Mode `stop` stops exactly the stack's
+# running containers for the copy and starts exactly those again, also
+# when the copy fails -- the only change OAAP ever makes to a guest stack
+# (§10.6), written to the owning tenant's audit log with its times.
+STACK_RESTORE_DIR = os.path.join(STACKS_SECRETS_DIR, "restore")
+
+
+def stack_backup_set(project, volumes=None, paths=None, mode=None, who="root", role="root"):
+    """Tick volumes and paths, choose the mode. None keeps what is there."""
+    _stacks_need(role)
+    st = load_stacks()
+    rec = st.get(project)
+    if rec is None:
+        raise stacks.StackRefused(f"'{project}' ist nicht übernommen")
+    found, _ = found_stacks()
+    fs = found.get(project)
+    cur = rec.get("backup") or {}
+    vols, pths, md = stacks.check_backup_set(
+        fs, cur.get("volumes", []) if volumes is None else volumes,
+        cur.get("paths", []) if paths is None else paths,
+        mode or cur.get("mode") or "stop", DATA_DIR)
+    rec["backup"] = {"mode": md, "volumes": vols, "paths": pths,
+                     # what was on offer when this was decided: a volume
+                     # appearing later is reported, not ticked (D11)
+                     "seen": sorted(set(fs["volumes"])
+                                    | {stacks.norm_path(b) for b in fs["binds"]}),
+                     "at": _iso_now(), "by": who}
+    save_stacks(st)
+    write_stacks_view()
+    audit_tenant("stack.backup-set", rec["tenant"], subject=project, who=who, role=role,
+                 detail=f"mode {md}; volumes: {', '.join(vols) or 'none'}; "
+                        f"paths: {', '.join(pths) or 'none'}")
+    return rec["backup"]
+
+
+def _stack_containers(project, containers=None):
+    own = _own_container_names()
+    allc = docker_inspect_all() if containers is None else containers
+    return [c for c in allc
+            if stacks._labels(c).get(stacks.PROJECT_LABEL) == project
+            and not stacks.is_own(c, own)]
+
+
+def _volume_mountpoint(name):
+    """The host directory of a LOCAL volume, '' when there is none."""
+    r = subprocess.run(["docker", "volume", "inspect", "-f",
+                        "{{.Driver}} {{.Mountpoint}}", name],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return ""
+    drv, _, mp = (r.stdout or "").strip().partition(" ")
+    return mp if drv == "local" and mp.startswith("/") and os.path.isdir(mp) else ""
+
+
+def _image_digest(image_id):
+    if not image_id:
+        return ""
+    r = subprocess.run(["docker", "image", "inspect", "-f", "{{json .RepoDigests}}",
+                        image_id], capture_output=True, text=True)
+    try:
+        d = json.loads(r.stdout or "[]") if r.returncode == 0 else []
+    except ValueError:
+        d = []
+    return (d or [""])[0] if isinstance(d, list) else ""
+
+
+def _container_running(name):
+    r = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", name],
+                       capture_output=True, text=True)
+    return r.returncode == 0 and r.stdout.strip() == "true"
+
+
+def _write_private(path, text):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def _stack_definition(project, conts, ddir):
+    """Write the stack's definition into ddir (§6.1: always in) and return
+    what the manifest says about it. Variables WITH their values -- a
+    restore needs them -- at 0600, protected like instance.env (§6.2)."""
+    os.makedirs(ddir, exist_ok=True)
+    os.chmod(ddir, 0o700)
+    conf = load_portainer()
+    if conf.get("token"):
+        base = _portainer_base(conf.get("instance", ""))
+        try:
+            api = _portainer_call(base, "/api/stacks", token=conf["token"],
+                                  timeout=6) if base else []
+            hit = next((x for x in api or [] if isinstance(x, dict)
+                        and str(x.get("Name", "")).lower() == project
+                        and (conf.get("endpoint") is None
+                             or x.get("EndpointId") == conf.get("endpoint"))), None)
+            if hit:
+                f = _portainer_call(base, f"/api/stacks/{hit['Id']}/file",
+                                    token=conf["token"], timeout=6)
+                _write_private(os.path.join(ddir, "compose.yaml"),
+                               str(f.get("StackFileContent") or ""))
+                env = [e for e in hit.get("Env") or []
+                       if isinstance(e, dict) and e.get("name")]
+                _write_private(os.path.join(ddir, "stack.env"),
+                               "".join(f"{e['name']}={e.get('value', '')}\n" for e in env))
+                summ = stacks.portainer_summary([hit]).get(project) or {}
+                return {"source": "portainer", "portainer_id": hit.get("Id"),
+                        "files": ["compose.yaml", "stack.env"],
+                        "env_names": summ.get("env", []), "git": summ.get("git")}
+        except (OSError, ValueError):
+            pass
+    lab = stacks._labels(conts[0]) if conts else {}
+    wd = lab.get("com.docker.compose.project.working_dir", "")
+    files = [x for x in (lab.get("com.docker.compose.project.config_files") or "").split(",")
+             if x.startswith("/")]
+    if wd.startswith("/"):
+        files.append(os.path.join(wd, ".env"))
+    got = []
+    for fp in files:
+        if not os.path.isfile(fp):
+            continue
+        name = os.path.basename(fp)
+        if name in got:
+            name = f"{len(got)}-{name}"
+        try:
+            with open(fp, encoding="utf-8", errors="replace") as src:
+                _write_private(os.path.join(ddir, name), src.read())
+            got.append(name)
+        except OSError:
+            pass
+    if got:
+        return {"source": "docker", "working_dir": wd, "files": got}
+    return {"source": None, "files": [],
+            "why": "nicht lesbar: kein Portainer verbunden, der den Stack kennt, und "
+                   "keine Compose-Datei auf dem Wirt"}
+
+
+class StackCopy:
+    """The guest stacks of one archive (§6): the staged record and
+    definition, the tar arguments for ticked volumes and paths, and the
+    stop and start of mode `stop`. Nothing at all without the profile."""
+
+    def __init__(self, stage, tids):
+        self.tar_args, self.notes, self.entries = [], [], {}
+        self.order, self.stopped, self.bytes = {}, {}, 0
+        if not has_profile("stacks"):
+            return
+        st = {k: r for k, r in load_stacks().items() if r.get("tenant") in set(tids)}
+        if not st:
+            return
+        allc = docker_inspect_all()
+        for key, rec in sorted(st.items()):
+            self._one(stage, key, rec, _stack_containers(key, allc))
+
+    def _one(self, stage, key, rec, conts):
+        tid = rec["tenant"]
+        rel = stacks.archive_dir(tid, key)
+        sdir = os.path.join(stage, rel)
+        os.makedirs(sdir, exist_ok=True)
+        b = rec.get("backup") or {}
+        ent = {"format": "stack-0.1", "project": key, "tenant": tid,
+               "title": rec.get("title", ""), "adapter": rec.get("adapter", ""),
+               "mode": b.get("mode") or "stop", "decided": bool(b),
+               "volumes": {}, "paths": {}, "missing": [], "services": {},
+               "mark": stacks.MARK}
+        svc = {}
+        for c in conts:
+            lab = stacks._labels(c)
+            name = stacks._name(c)
+            sv = lab.get(stacks.SERVICE_LABEL) or name
+            ent["services"].setdefault(sv, {
+                "image": (c.get("Config") or {}).get("Image") or "",
+                "digest": _image_digest(c.get("Image") or ""), "containers": []}
+            )["containers"].append(name)
+            if (c.get("State") or {}).get("Running"):
+                svc.setdefault(sv, {"containers": [], "depends": stacks.parse_depends(
+                    lab.get(stacks.DEPENDS_LABEL))})["containers"].append(name)
+        if not conts:
+            ent["gone"] = True
+            self.notes.append(f"guest stack '{key}': no container -- its ticked volumes "
+                              "are copied as they lie")
+        for v in b.get("volumes") or []:
+            mp = _volume_mountpoint(v)
+            if not mp:
+                ent["missing"].append(v)
+                continue
+            self.tar_args += ["--transform", stacks.tar_rewrite(mp, f"{rel}/volumes/{v}"),
+                              "-C", "/", "./" + mp.strip("/")]
+            ent["volumes"][v] = {"in": f"volumes/{v}"}
+            self.bytes += _du_bytes(mp)
+        for i, p in enumerate(b.get("paths") or []):
+            if stacks.path_refused(p, DATA_DIR) or not os.path.exists(p):
+                ent["missing"].append(p)
+                continue
+            self.tar_args += ["--transform", stacks.tar_rewrite(p, f"{rel}/paths/{i}"),
+                              "-C", "/", "./" + p.strip("/")]
+            ent["paths"][f"paths/{i}"] = p
+            self.bytes += _du_bytes(p)
+        for m in ent["missing"]:
+            self.notes.append(f"guest stack '{key}': ticked '{m}' is not there -- "
+                              "NOT in this archive")
+        ent["definition"] = _stack_definition(key, conts, os.path.join(sdir, "definition"))
+        if not ent["definition"]["source"]:
+            self.notes.append(f"guest stack '{key}': definition "
+                              + ent["definition"]["why"])
+        if ent["mode"] == "stop" and (ent["volumes"] or ent["paths"]) and svc:
+            self.order[key] = stacks.start_order(svc)
+        with open(os.path.join(sdir, "stack.json"), "w", encoding="utf-8") as f:
+            json.dump(ent, f, indent=2)
+        self.entries[key] = ent
+
+    def manifest(self):
+        return {k: {"tenant": e["tenant"], "mode": e["mode"],
+                    "volumes": sorted(e["volumes"]), "paths": sorted(e["paths"].values()),
+                    "missing": e["missing"], "definition": e["definition"]["source"]}
+                for k, e in self.entries.items()}
+
+    def stage_members(self):
+        return ["tenants"] if self.entries else []
+
+    def stop(self):
+        """Mode `stop`: dependents first (§1.5 M10)."""
+        for key, order in self.order.items():
+            t0, at = time.monotonic(), _iso_now()
+            for c in reversed(order):
+                subprocess.run(["docker", "stop", "-t", "30", c],
+                               capture_output=True, text=True)
+            self.stopped[key] = (order, at, t0)
+
+    def start(self):
+        """Exactly the containers stopped, in order -- also after a failed
+        copy. A stack that does not come back is said, here and in the log."""
+        for key, (order, at, t0) in self.stopped.items():
+            for c in order:
+                subprocess.run(["docker", "start", c], capture_output=True, text=True)
+            dead = [c for c in order if not _container_running(c)]
+            secs = time.monotonic() - t0
+            if dead:
+                print(f"WARNING: guest stack '{key}' did not come back after the copy: "
+                      + ", ".join(dead), flush=True)
+            audit_tenant("stack.backup", self.entries[key]["tenant"], subject=key,
+                         who="backup", role="server_admin",
+                         result="failed" if dead else "ok",
+                         detail=f"stopped {len(order)} container(s) at {at} for the copy, "
+                                f"started again after {secs:.0f}s"
+                                + (f"; NOT BACK: {', '.join(dead)}" if dead else ""))
+        self.stopped = {}
+
+    def report(self):
+        for k, e in sorted(self.entries.items()):
+            print(f"Guest stack '{k}': {len(e['volumes'])} volume(s), {len(e['paths'])} "
+                  f"path(s), mode {e['mode']}, definition "
+                  f"{e['definition']['source'] or 'missing'}")
+        for n in self.notes:
+            print(f"NOTE: {n}")
+
+
+def stack_archive_entry(archive, project):
+    if not stacks.PROJECT_RE.match(project or ""):
+        raise stacks.StackRefused("kein gültiger Projektname")
+    r = subprocess.run(["tar", "-xzOf", archive, "--wildcards", "--no-wildcards-match-slash",
+                        f"tenants/*/stacks/{project}/stack.json"], capture_output=True)
+    try:
+        ent = json.loads(r.stdout.decode("utf-8")) if r.stdout else None
+    except (ValueError, UnicodeDecodeError):
+        ent = None
+    if not isinstance(ent, dict) or ent.get("project") != project:
+        raise stacks.StackRefused(f"Das Archiv enthält keinen Gast-Stack '{project}'")
+    return ent
+
+
+def stack_restore_plan(project, archive):
+    """What `oaap stacks restore` would do -- or StackRefused with why not.
+    Onto a node where the stack does not run and its volumes are empty or
+    absent; nothing is ever overwritten (§6.4)."""
+    if not os.path.isfile(archive):
+        raise stacks.StackRefused(f"kein Archiv {archive}")
+    ent = stack_archive_entry(archive, project)
+    rel = stacks.archive_dir(ent["tenant"], project)
+    running = [stacks._name(c) for c in _stack_containers(project)
+               if (c.get("State") or {}).get("Running")]
+    if running:
+        raise stacks.StackRefused(f"'{project}' läuft hier ({', '.join(running)}) -- eine "
+                                  "Rücksicherung gehört auf einen Knoten ohne diesen Stack")
+    vols, paths, need = [], [], 0
+    for v in sorted(ent.get("volumes") or {}):
+        mp = _volume_mountpoint(v)
+        if mp and os.listdir(mp):
+            raise stacks.StackRefused(f"Volume '{v}' gibt es hier schon mit Daten -- "
+                                      "nichts wird überschrieben")
+        n, size = _archive_bytes(archive, f"{rel}/volumes/{v}")
+        vols.append({"name": v, "member": f"{rel}/volumes/{v}", "entries": n, "bytes": size})
+        need += size
+    for member, orig in sorted((ent.get("paths") or {}).items()):
+        why = stacks.path_refused(orig, DATA_DIR)
+        if why:
+            raise stacks.StackRefused(f"{orig}: {why}")
+        if os.path.isfile(orig) or (os.path.isdir(orig) and os.listdir(orig)):
+            raise stacks.StackRefused(f"'{orig}' gibt es hier schon -- nichts wird "
+                                      "überschrieben")
+        n, size = _archive_bytes(archive, f"{rel}/{member}")
+        paths.append({"path": orig, "member": f"{rel}/{member}", "entries": n, "bytes": size})
+        need += size
+    where = "/var/lib/docker" if os.path.isdir("/var/lib/docker") else "/"
+    free = shutil.disk_usage(where).free
+    if free < need + RESTORE_MARGIN:
+        raise stacks.StackRefused(f"zu wenig Platz: {need / 1e9:.1f} GB auszupacken, "
+                                  f"{free / 1e9:.1f} GB frei (und 1 GB Reserve)")
+    return {"project": project, "archive": archive, "entry": ent, "rel": rel,
+            "volumes": vols, "paths": paths, "bytes": need,
+            "definition": (ent.get("definition") or {}),
+            "dest": os.path.join(STACK_RESTORE_DIR, project)}
+
+
+def stack_restore(plan, who="root"):
+    """Volumes and paths back, the definition beside them as files.
+    Deploying is the admin's act, in Portainer (D14)."""
+    arch = plan["archive"]
+    for v in plan["volumes"]:
+        run(["docker", "volume", "create", v["name"]])
+        mp = _volume_mountpoint(v["name"])
+        if not mp:
+            raise stacks.StackRefused(f"Volume '{v['name']}' ließ sich nicht anlegen")
+        run(["tar", "--numeric-owner", "-xzpf", arch, "-C", "/", "--transform",
+             stacks.tar_rewrite(v["member"], mp.strip("/"), dot=False), v["member"]])
+    for p in plan["paths"]:
+        run(["tar", "--numeric-owner", "-xzpf", arch, "-C", "/", "--transform",
+             stacks.tar_rewrite(p["member"], p["path"].strip("/"), dot=False), p["member"]])
+    dest = plan["dest"]
+    if plan["definition"].get("files"):
+        shutil.rmtree(dest, ignore_errors=True)
+        os.makedirs(dest, exist_ok=True)
+        os.chmod(STACKS_SECRETS_DIR, 0o700)
+        os.chmod(dest, 0o700)
+        depth = len(plan["rel"].split("/")) + 1
+        run(["tar", "-xzf", arch, "-C", dest, "--no-same-owner",
+             f"--strip-components={depth}", f"{plan['rel']}/definition"])
+        for n in os.listdir(dest):
+            os.chmod(os.path.join(dest, n), 0o600)
+    tid = plan["entry"]["tenant"]
+    if tid not in load_tenants():
+        tid = ensure_default_tenant()
+    audit_tenant("stack.restored", tid, subject=plan["project"], who=who, role="server_admin",
+                 detail=f"from {os.path.basename(arch)}: {len(plan['volumes'])} volume(s), "
+                        f"{len(plan['paths'])} path(s); deploying is the operator's act")
+
+
+def stack_restore_candidates():
+    base = _backup_base()
+    out = []
+    for d in [base] + [os.path.join(base, "tenants", t) for t in
+                       (os.listdir(os.path.join(base, "tenants"))
+                        if os.path.isdir(os.path.join(base, "tenants")) else [])]:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for f in names:
+            if f.endswith(".tar.gz") and (f.startswith("oaap-backup-")
+                                          or f.startswith("oaap-tenant-")):
+                p = os.path.join(d, f)
+                out.append((os.stat(p).st_mtime, p, os.path.getsize(p)))
+    return sorted(out, reverse=True)
+
+
 def stacks_job(req, actor, role):
     """The portal's page `/stacks` (RFC-0122 stage 1) -> (ok, sentence).
     The role comes from the ACTOR's own record, never from the request;
@@ -26634,6 +27012,13 @@ def stacks_job(req, actor, role):
         if op == "unexpose":
             stack_unexpose(txt("project"), txt("name", 40), who=who, role=role)
             return True, f"Freigabe '{txt('name', 40)}' entfernt."
+        if op == "backup":
+            vols = [str(v)[:200] for v in (a.get("volumes") or []) if str(v)][:50]
+            pths = [str(v)[:400] for v in (a.get("paths") or []) if str(v)][:50]
+            b = stack_backup_set(txt("project"), vols, pths, txt("mode", 6) or "stop",
+                                 who=who, role=role)
+            return True, (f"Sicherung von '{txt('project')}': {len(b['volumes'])} Volume(s), "
+                          f"{len(b['paths'])} Pfad(e), Modus {b['mode']}.")
         if op == "retire":
             stack_retire(txt("project"), who=who, role=role)
             return True, f"'{txt('project')}' nicht mehr übernommen; der Stack läuft weiter."
@@ -26685,6 +27070,76 @@ def cmd_stacks(args):
                       "Sie es dort löschen.")
             else:
                 raise stacks.StackRefused("portainer connect|status|password|disconnect")
+            return
+        if args.action == "backup":
+            who = os.environ.get("SUDO_USER") or "root"
+            if args.tick_none or args.volume is not None or args.path is not None \
+                    or args.mode:
+                b = stack_backup_set(args.project,
+                                     [] if args.tick_none else args.volume,
+                                     [] if args.tick_none else args.path,
+                                     args.mode or None, who=who)
+                print(f"Backup set of '{args.project}': mode {b['mode']}; volumes "
+                      f"{', '.join(b['volumes']) or 'none'}; paths "
+                      f"{', '.join(b['paths']) or 'none'}. The definition is always in.")
+                return
+            rec = load_stacks().get(args.project)
+            if rec is None:
+                raise stacks.StackRefused(f"'{args.project}' ist nicht übernommen")
+            fs = found_stacks()[0].get(args.project)
+            b = rec.get("backup") or {}
+            news = stacks.backup_news(rec, fs)
+            print(f"'{args.project}' (tenant "
+                  f"{(load_tenants().get(rec['tenant']) or {}).get('label', '?')}): "
+                  + (f"mode {b.get('mode')}" if b else "no backup set chosen yet "
+                     "-- only its definition goes into the archive"))
+            for v in (fs or {}).get("volumes", []):
+                print(f"  [{'x' if v in (b.get('volumes') or []) else ' '}] volume {v}")
+            for p in (fs or {}).get("binds", []):
+                print(f"  [{'x' if stacks.norm_path(p) in (b.get('paths') or []) else ' '}] "
+                      f"path {p}" + (f"  (cannot be ticked: "
+                                     f"{stacks.path_refused(p, DATA_DIR)})"
+                                     if stacks.path_refused(p, DATA_DIR) else ""))
+            if news["decided"] and news["new"]:
+                print("  NEU, nicht in der Sicherung: " + ", ".join(news["new"]))
+            if news["missing"]:
+                print("  angekreuzt, aber nicht mehr da: " + ", ".join(news["missing"]))
+            return
+        if args.action == "restore":
+            if os.geteuid() != 0:
+                raise stacks.StackRefused("nur als root (sudo)")
+            if not args.from_:
+                print(f"Archives that may hold '{args.project}' (newest first):")
+                for mt, path, size in stack_restore_candidates()[:10]:
+                    print(f"  {time.strftime('%Y-%m-%d %H:%M', time.localtime(mt))}  "
+                          f"{size / 1e9:6.1f} GB  {path}")
+                print(f"Then: sudo oaap stacks restore {args.project} --from <archive>")
+                return
+            plan = stack_restore_plan(args.project, args.from_)
+            ent = plan["entry"]
+            print(f"Restore guest stack '{args.project}' ({ent.get('title') or ''}) from "
+                  f"{os.path.basename(args.from_)}:")
+            for v in plan["volumes"]:
+                print(f"  volume {v['name']}: {v['entries']} entries, {v['bytes'] / 1e6:.1f} MB")
+            for p_ in plan["paths"]:
+                print(f"  path {p_['path']}: {p_['entries']} entries, "
+                      f"{p_['bytes'] / 1e6:.1f} MB")
+            d = plan["definition"]
+            print(f"  definition ({d.get('source') or 'none'}) -> {plan['dest']}"
+                  if d.get("files") else "  no definition in the archive")
+            for sv, x in sorted((ent.get("services") or {}).items()):
+                print(f"  ran: {sv} {x.get('image')} {x.get('digest') or ''}")
+            if not args.yes:
+                print("Nothing done. Add --yes to do it.")
+                return
+            stack_restore(plan, who=os.environ.get("SUDO_USER") or "root")
+            print("Volumes and paths are back. Deploying the stack is YOUR act (RFC-0122 "
+                  "§6.4): create it again in Portainer"
+                  + (f" from {plan['dest']}/compose.yaml with the variables of stack.env"
+                     if d.get("files") else "")
+                  + f", under the name '{args.project}' -- Compose takes the volumes made "
+                  "here. Then adopt it again if this node does not know it: "
+                  f"sudo oaap stacks adopt {args.project} --tenant <label>")
             return
         if args.action == "definition":
             hit, text = portainer_definition(args.project)
@@ -47311,6 +47766,11 @@ def _tenant_archive(tid, label, out_dir, out_file):
     subtrees = [d for d in (os.path.join("tenants", tid),
                             os.path.join("files", tid))
                 if os.path.isdir(os.path.join(DATA_DIR, d))]
+    # The tenant's guest stacks (RFC-0122 §6.2): record and definition
+    # staged, ticked volumes and paths straight into the archive.
+    scopy = StackCopy(stage, [tid])
+    if scopy.entries:
+        manifest["stacks"] = scopy.manifest()
     with open(os.path.join(stage, "tenant-manifest.json"), "w",
               encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
@@ -47334,7 +47794,7 @@ def _tenant_archive(tid, label, out_dir, out_file):
               encoding="utf-8") as f:
         for e in log:
             f.write(json.dumps(e) + "\n")
-    parts = list(move.ARCHIVE_PARTS)
+    parts = list(move.ARCHIVE_PARTS) + scopy.stage_members()
     # The tenant's twin schema, where the node carries one (oaap.data.store
     # 0.1). One schema, not the whole cluster: the other schemas belong
     # to other customers and have no business in this file.
@@ -47409,17 +47869,19 @@ def _tenant_archive(tid, label, out_dir, out_file):
         try:
             if stop:
                 run(["docker", "stop", *stop])
+            scopy.stop()
             args_tar = ["tar", "--numeric-owner", "--warning=no-file-ignored",
                         "-cpf", tmp_tar,
                         "-C", stage, *parts]
             if subtrees:
                 args_tar += ["-C", DATA_DIR, *subtrees]
-            run(args_tar)
+            run(args_tar + scopy.tar_args)
             os.chmod(tmp_tar, 0o600)
         finally:
             if stop:
                 subprocess.run(["docker", "start", *stop],
                                capture_output=True, text=True)
+            scopy.start()
             downtime = time.monotonic() - d0
         comp = "pigz" if shutil.which("pigz") else "gzip"
         run([comp, "-f", tmp_tar])
@@ -47452,6 +47914,7 @@ def _tenant_archive(tid, label, out_dir, out_file):
           f"{len(mine)} instance(s), {len(theirs)} user(s), "
           f"app downtime {downtime:.0f}s of "
           f"{time.monotonic() - t0:.0f}s total)")
+    scopy.report()
     print("Only this tenant's apps were stopped — the rest of the node "
           "kept running.")
     print("This archive CANNOT be restored by the installer. Merging one "
@@ -47889,6 +48352,20 @@ def _node_archive(out_dir, out_file, out_path):
         for _n in sorted({_by_c[c] for c in running if c in _by_c}):
             restart_record(_n, "backup", "Sicherung des Knotens")
     stage = tempfile.mkdtemp(prefix="oaap-backup-")
+    # Guest stacks of the tenants in this archive (RFC-0122 §6.2). Their
+    # ticked volumes go into the tar as they lie -- counted against the
+    # room the copy needs, refused like the platform's own data would be.
+    scopy = StackCopy(stage, [t for t in _all_tenants if t not in _ex])
+    if scopy.bytes and need and free < (need + scopy.bytes // 1024) * 12 // 10:
+        shutil.rmtree(stage, ignore_errors=True)
+        reason = (f"not enough room in {out_dir}: the guest stacks add about "
+                  f"{scopy.bytes // 1048576} MB to the {need // 1024} MB of the platform, "
+                  f"and {free // 1024} MB is free.")
+        _record_backup_run("failed", message=reason,
+                           target=os.path.join(out_dir, out_file))
+        die(reason)
+    if scopy.entries:
+        manifest["stacks"] = scopy.manifest()
     # The managed Postgres (oaap.data.store 0.1, spec 2.4): a DUMP, not
     # a copy of its data directory -- a dump survives a Postgres
     # major-version change across a relocation (RFC-0029 "Umzug"), a
@@ -47975,12 +48452,14 @@ def _node_archive(out_dir, out_file, out_path):
         try:
             if running:
                 run(["docker", "stop", *running])
+            scopy.stop()
             with open(os.path.join(stage, "backup-manifest.json"), "w",
                       encoding="utf-8") as f:
                 json.dump(manifest, f, indent=2)
             stage_files = ["backup-manifest.json"]
             if store_dumped:
                 stage_files.append("store-dump.sql")
+            stage_files += scopy.stage_members()
             # No -z. Compression is CPU-bound and does not need the data
             # to hold still, so it happens after the apps are back.
             run(["tar", "--numeric-owner", "--warning=no-file-ignored",
@@ -47994,7 +48473,7 @@ def _node_archive(out_dir, out_file, out_path):
                  "--exclude=apps/node.json",
                  *test_excludes,
                  "-C", stage, *stage_files,
-                 "-C", DATA_DIR, *paths])
+                 "-C", DATA_DIR, *paths, *scopy.tar_args])
             os.chmod(tmp_tar, 0o600)
         finally:
             # The apps come back HERE -- before compression, and also
@@ -48003,6 +48482,7 @@ def _node_archive(out_dir, out_file, out_path):
             if running:
                 subprocess.run(["docker", "start", *running],
                                capture_output=True, text=True)
+            scopy.start()
             shutil.rmtree(stage, ignore_errors=True)
 
     written = False
@@ -48086,6 +48566,7 @@ def _node_archive(out_dir, out_file, out_path):
     print(f"Backup written: {out_path} ({size_h}, "
           f"{len(manifest['instances'])} app instance(s), "
           f"app downtime {downtime:.0f}s of {total:.0f}s total)")
+    scopy.report()
     for ent in manifest["tenants_excluded"]:
         print(f"NOTE: tenant '{ent['label']}' is NOT in this archive "
               f"({len(ent['instances'])} instance(s)) — {ent['reason']}")
@@ -50687,7 +51168,8 @@ def build_parser():
                          help="guest stacks: foreign Compose projects adopted for one "
                               "tenant, names at the gateway (RFC-0122; profile 'stacks')")
     pgs.add_argument("action", choices=["list", "show", "adopt", "expose", "unexpose",
-                                        "retire", "sweep", "definition", "portainer"])
+                                        "retire", "sweep", "definition", "portainer",
+                                        "backup", "restore"])
     pgs.add_argument("project", nargs="?", default="",
                      help="the Compose project name, as 'oaap stacks list' shows it; "
                           "for 'portainer': connect | status | password | disconnect")
@@ -50709,6 +51191,17 @@ def build_parser():
                           "service (off by default)")
     pgs.add_argument("--confirm-public", dest="confirm_public", action="store_true",
                      help="for '--access public': the second confirmation")
+    pgs.add_argument("--volume", action="append", default=None,
+                     help="for 'backup': a volume to tick (repeat; replaces the ticked volumes)")
+    pgs.add_argument("--path", action="append", default=None,
+                     help="for 'backup': an absolute bind path to tick (repeat)")
+    pgs.add_argument("--mode", default="", choices=["", "stop", "live"],
+                     help="for 'backup': stop (default: stopped for the copy) or live")
+    pgs.add_argument("--none", dest="tick_none", action="store_true",
+                     help="for 'backup': tick nothing (the definition stays in)")
+    pgs.add_argument("--from", dest="from_", default="",
+                     help="for 'restore': the archive (node or tenant)")
+    pgs.add_argument("--yes", action="store_true", help="for 'restore': do it")
     pgs.set_defaults(fn=cmd_stacks)
     pmg = sub.add_parser("migrate-guard", help="internal: the secret-file guard into old "
                                                 "instance sites (RFC-0084, called by update)")

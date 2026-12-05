@@ -606,8 +606,16 @@ if [ "$MODE" = "restore" ]; then
     say "      before the instance tree moved there, or by a version with"
     say "      the 2026-09-05 gap. Check that your app data came back."
   fi
+  # Guest stacks (RFC-0122 §6.4) stay in the archive: their volumes are
+  # not platform data and go back with `oaap stacks restore`, after the
+  # operator decided to bring the stack back.
   # shellcheck disable=SC2086 -- a deliberate word split of the path list
-  tar --numeric-owner -xzpf "$RESTORE_FILE" -C "$OAAP_DATA_DIR" $RESTORE_PATHS
+  tar --numeric-owner -xzpf "$RESTORE_FILE" -C "$OAAP_DATA_DIR" \
+    --anchored --no-wildcards-match-slash --exclude='tenants/*/stacks' $RESTORE_PATHS
+  if tar -xzOf "$RESTORE_FILE" backup-manifest.json 2>/dev/null | grep -q '"stacks"'; then
+    say "NOTE: this archive carries guest stacks (RFC-0122). They were NOT unpacked."
+    say "      Bring one back with: sudo oaap stacks restore <project> --from $RESTORE_FILE"
+  fi
   tar -xzOf "$RESTORE_FILE" backup-manifest.json > "$OAAP_DATA_DIR/last-restore-manifest.json"
   # No silent secret regeneration (oaap.data.backup §4): carry the old
   # ones over — sessions and the identity store stay consistent.
