@@ -108,6 +108,14 @@ CATALOGUE = {
     "instance.down": {"category": "health", "scope": "tenant", "matter": True,
                       "title": "Eine Produktiv-Instanz ist ausgefallen",
                       "subject": "[{mandant}] Instanz ausgefallen: {instanz}"},
+    # RFC-0122 §7 (stage 3): an adopted guest stack whose service does not
+    # run, restarts in a loop or calls itself unhealthy -- for three minutes
+    # (a redeploy is no outage) and not while its own backup stopped it.
+    # The node's: the server_admin keeps the stack (D13); one matter per
+    # stack, the text names the services and the tenant.
+    "stack.down": {"category": "health", "scope": "node", "matter": True,
+                   "title": "Ein Gast-Stack läuft nicht richtig",
+                   "subject": "[{knoten}] Gast-Stack {kurz}: Störung"},
     "login.locked": {"category": "security", "scope": "tenant", "matter": False,
                      "title": "Eine Anmeldung wurde nach Fehlversuchen gesperrt",
                      "subject": "[{mandant}] Anmeldung gesperrt: {kurz}"},

@@ -207,8 +207,8 @@ ok("ein Zugang zu einem Tor, das die Antwort nicht nennt: ohne Beziehung",
 dm = am.data_model()
 keys = {a["key"] for a in dm["attribute_types"]}
 grp = next(g for g in dm["group_types"] if g["key"] == "oaap.assetitem")
-ok("das Datenmodell 0.2.0 kennt die neuen Merkmale, auch in der Gruppe",
-   am.VERSION == "0.2.0" and {"assetsDeliveredToday", "assetsRefusedToday", "assetsLastDelivery",
+ok("das Datenmodell (ab 0.2.0) kennt die neuen Merkmale, auch in der Gruppe",
+   am.VERSION >= "0.2.0" and {"assetsDeliveredToday", "assetsRefusedToday", "assetsLastDelivery",
                               "assetsLastPing"} <= keys <= set(keys)
    and "assetsLastDelivery" in grp["attributes"], grp)
 ok("Tore bekommen eine Zeitreihe ihres Zustands", "gate" in am.SERIES_KINDS)

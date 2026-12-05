@@ -385,15 +385,18 @@ def save(apps_dir, state):
 
 def refresh(apps_dir, instances, now=None, budget=BUDGET, run=sh,
             older=advisories.dpkg_older, clock=time.monotonic, force=False,
-            include_core=True):
+            include_core=True, extra=()):
     """Read what is due inside the budget; the rest comes next minute.
-    Never raises. Returns the state."""
+    Never raises. Returns the state. `extra`: further rows of the same
+    shape -- the guest stacks' (RFC-0122 §7, stacks.eye_rows), each with
+    its `stack`."""
     now = now or datetime.now(timezone.utc)
     state = load(apps_dir)
     adv = advisories.load(apps_dir)
     list_at = adv.get("read_at", "")
     list_path = os.path.join(apps_dir, advisories.LIST_FILE)
-    rows = targets(instances, run) + (core_targets(run) if include_core else [])
+    rows = (targets(instances, run) + (core_targets(run) if include_core else [])
+            + [dict(r) for r in extra or ()])
     t0 = clock()
     up = state.setdefault("upstream", {})
     imgs = state.setdefault("images", {})
@@ -452,7 +455,7 @@ def refresh(apps_dir, instances, now=None, budget=BUDGET, run=sh,
     state["rows"] = [{k: r.get(k, "") for k in ("instance", "service", "container",
                                                 "image", "foreign", "base_ref",
                                                 "base_digest", "built", "pulled",
-                                                "image_id")}
+                                                "image_id", "stack")}
                      | {"upgrades": r.get("upgrades")} for r in rows]
     state["computed"] = now_iso(now)
     try:
@@ -469,7 +472,7 @@ def summary(state, now=None):
     if not state or "rows" not in state:
         return None
     up, imgs = state.get("upstream", {}), state.get("images", {})
-    inst, core = {}, {}
+    inst, core, guest = {}, {}, {}
     for r in state["rows"]:
         im = imgs.get(r.get("image_id")) or {}
         u = up.get(r["base_ref"]) or {}
@@ -493,7 +496,13 @@ def summary(state, now=None):
                "unknown": unknown_reason(word, open_n, im.get("why", ""), r, u)}
         svc["unknown_de"] = UNKNOWN_REASONS[svc["unknown"]][0] if svc["unknown"] else ""
         svc["unknown_en"] = UNKNOWN_REASONS[svc["unknown"]][1] if svc["unknown"] else ""
-        if r["instance"]:
+        if r.get("stack"):
+            # RFC-0122 §7: a guest stack's image -- its own block, never an
+            # instance's (no advisory.image matter, no "Neu bauen")
+            svc["digest"] = r["base_digest"]
+            svc["upstream"] = u.get("digest", "")
+            guest.setdefault(r["stack"], {"services": []})["services"].append(svc)
+        elif r["instance"]:
             e = inst.setdefault(r["instance"], {"services": []})
             e["services"].append(svc)
         else:
@@ -511,8 +520,13 @@ def summary(state, now=None):
     counts["instances"] = len(inst)
     counts["oldest"] = min(olds) if olds else ""
     counts["core_open"] = sum(1 for s in core.values() if s["state"] == "open")
+    for e in guest.values():
+        opens = [s["open"] for s in e["services"] if s["open"]]
+        e["open"] = sum(opens) if opens else (0 if all(s["open"] == 0 for s in e["services"])
+                                              else None)
+        e["newer"] = sorted({s["image"] for s in e["services"] if s["behind"]})
     return {"computed": state.get("computed", ""), "counts": counts,
-            "instances": inst, "core": core}
+            "instances": inst, "core": core, "stacks": guest}
 
 
 def names_for(state, image_id):

@@ -24,6 +24,7 @@ TEXT_MAX = 400
 _NAME = re.compile(r"^[^\x00-\x1f\x7f/]{1,80}$")
 _ISO = re.compile(r"^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$")
 _LIGHT = re.compile(r"^[a-z]{1,16}$")
+_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 # kind -> {relation short name: (answer field, kinds the target may have)}
 REL_FIELDS = {
     "model": {"uses": ("uses", ("source",))},
@@ -32,10 +33,16 @@ REL_FIELDS = {
     "signin": {"opens": ("source", ("source",))},
     "agent": {"agentUses": ("uses", ("model", "tool"))},
     "access": {"opens": ("gate", ("gate",))},
+    # 0.3.0, guest stacks (RFC-0122 §7)
+    "container": {"inStack": ("stack", ("stack",)), "runs": ("image", ("image",)),
+                  "mounts": ("volumes", ("volume",))},
 }
-REL_KEYS = ("assetOf", "uses", "mayUse", "toolOf", "opens", "agentUses")
-# who depends on whom: `a --rel--> b` means a depends on b
-DEPENDS = ("uses", "mayUse", "toolOf", "opens", "agentUses")
+REL_KEYS = ("assetOf", "uses", "mayUse", "toolOf", "opens", "agentUses",
+            "inStack", "runs", "mounts")
+# who depends on whom: `a --rel--> b` means a depends on b. `inStack` is
+# belonging, not depending: a stack is not affected by its own container's
+# image through it -- the container is.
+DEPENDS = ("uses", "mayUse", "toolOf", "opens", "agentUses", "runs", "mounts")
 
 
 def _name(v):
@@ -67,7 +74,7 @@ def _join(items, limit=TEXT_MAX):
 def _values(kind, a):
     """The whitelisted attributes of one asset, short names."""
     v = {"name": _name(a.get("name")), "kind": kind}
-    if kind in ("source", "model", "gate"):
+    if kind in ("source", "model", "gate", "stack", "container"):
         v["state"] = a.get("state") if a.get("state") in am.STATES else "unknown"
     else:
         v["state"] = "present"
@@ -94,6 +101,20 @@ def _values(kind, a):
             v["destination"] = _name(a["destination"])
         v["deliveredToday"], v["refusedToday"] = _int(a.get("delivered")), _int(a.get("refused"))
         v["lastDelivery"], v["lastPing"] = _iso(a.get("last_delivery")), _iso(a.get("last_ping"))
+    if kind == "stack":
+        if isinstance(a.get("light"), str) and _LIGHT.match(a["light"]):
+            v["light"] = a["light"]
+        if _name(a.get("destination")):
+            v["destination"] = _name(a["destination"])
+    if kind == "container" and _name(a.get("service")):
+        v["service"] = _name(a["service"])
+    if kind == "image":
+        if isinstance(a.get("digest"), str) and _DIGEST.match(a["digest"]):
+            v["digest"] = a["digest"]
+        if isinstance(a.get("newer"), bool):
+            v["newer"] = a["newer"]
+    if kind == "volume" and isinstance(a.get("backup"), bool):
+        v["inBackup"] = a["backup"]
     if kind in ("key", "cohort", "signin", "access"):
         v["expires"] = _iso(a.get("expires"))
     if kind == "key":

@@ -15,14 +15,18 @@ prefix `assets` (ak()), because attribute and relation keys are node-wide.
 
 ORIGIN = "platform:assets"
 PACKAGE = "oaap-assets"
-VERSION = "0.2.0"     # 0.2.0: gates and their accesses (RFC-0135 stage 2b)
+VERSION = "0.3.0"     # 0.2.0: gates and their accesses (RFC-0135 stage 2b)
+                      # 0.3.0: guest stacks (RFC-0122 §7, stage 3)
 
 APP, ITEM = "AssetApp", "AssetItem"
 
 # what a door may name (RFC-0088 §2); stage 1 writes every kind it is given
 # 0.2.0: `gate` and `access` are the platform's own (RFC-0135 stage 2b) -- the
 # node names them, no app's door does
-KINDS = ("source", "model", "key", "cohort", "signin", "tool", "agent", "gate", "access")
+# 0.3.0: `stack`, `container`, `image`, `volume` -- an adopted guest stack as
+# Docker reports it (RFC-0122 §7); the node names them, written from Docker
+KINDS = ("source", "model", "key", "cohort", "signin", "tool", "agent", "gate", "access",
+         "stack", "container", "image", "volume")
 STATES = ("ok", "down", "idle")
 REMOVED = "removed"
 
@@ -57,6 +61,13 @@ _ATTRS = [
     ("refusedToday", "int", _own("TenantAssets/0/1/Item/RefusedToday"), "Heute abgelehnt"),
     ("lastDelivery", "datetime", _own("TenantAssets/0/1/Item/LastDelivery"), "Zuletzt angenommen"),
     ("lastPing", "datetime", _own("TenantAssets/0/1/Item/LastPing"), "Zuletzt Ping"),
+    # 0.3.0, a guest stack (RFC-0122 §7): the service a container is, the
+    # digest an image runs, whether upstream has a newer one, whether a
+    # volume is in the backup
+    ("service", "text", _own("TenantAssets/0/1/Item/Service"), "Dienst"),
+    ("digest", "text", _own("TenantAssets/0/1/Item/Digest"), "Digest"),
+    ("newer", "bool", _own("TenantAssets/0/1/Item/Newer"), "Neuer Stand verfügbar"),
+    ("inBackup", "bool", _own("TenantAssets/0/1/Item/InBackup"), "In der Sicherung"),
 ]
 
 GROUPS = [
@@ -66,8 +77,10 @@ GROUPS = [
     ("oaap.assetitem", ITEM, _own("TenantAssets/0/1/Item"),
      ["name", "kind", "state", "light", "checked", "checkedOk", "modelCount", "upstream",
       "destination", "expires", "budget", "used", "seats", "owner",
-      "deliveredToday", "refusedToday", "lastDelivery", "lastPing"],
-     ["assetOf", "uses", "mayUse", "toolOf", "opens", "agentUses"], "Asset"),
+      "deliveredToday", "refusedToday", "lastDelivery", "lastPing",
+      "service", "digest", "newer", "inBackup"],
+     ["assetOf", "uses", "mayUse", "toolOf", "opens", "agentUses",
+      "inStack", "runs", "mounts"], "Asset"),
 ]
 
 RELATIONS = [
@@ -80,6 +93,12 @@ RELATIONS = [
     ("opens", ITEM, ITEM, _own("TenantAssets/0/1/Rel/Opens"), "öffnet", "geöffnet durch"),
     ("agentUses", ITEM, ITEM, _own("TenantAssets/0/1/Rel/AgentUses"), "arbeitet mit",
      "wird genutzt von Agent"),
+    # 0.3.0, guest stacks
+    ("inStack", ITEM, ITEM, _own("TenantAssets/0/1/Rel/InStack"), "gehört zum Stack",
+     "umfasst"),
+    ("runs", ITEM, ITEM, _own("TenantAssets/0/1/Rel/Runs"), "führt aus", "läuft in"),
+    ("mounts", ITEM, ITEM, _own("TenantAssets/0/1/Rel/Mounts"), "bindet ein",
+     "eingebunden in"),
 ]
 
 OBJECTS = [
@@ -90,7 +109,7 @@ OBJECTS = [
 # The text series of an asset's state over time (RFC-0086), one per source
 # and model name: "when was the gaming PC unreachable last week".
 TEXT_STATE = "state"
-SERIES_KINDS = ("source", "model", "gate")
+SERIES_KINDS = ("source", "model", "gate", "stack")
 
 
 def ak(name):

@@ -6312,8 +6312,11 @@ def guest_stack_tiles(user_roles, host_tenant, user_tenant, is_server_admin, ext
     gateway decides on every request)."""
     if "stacks" not in node_profiles() or not ext:
         return []
-    states = {a.get("project"): a.get("state")
-              for a in (_stacks_json(STACKS_VIEW_FILE).get("adopted") or [])}
+    adopted_v = _stacks_json(STACKS_VIEW_FILE).get("adopted") or []
+    states = {a.get("project"): a.get("state") for a in adopted_v}
+    # stage 3 (§7): a trouble the eye sees -- the state, never the images'
+    # advisories (D13: the tenant sees state and the mark)
+    trouble = {a.get("project"): bool(a.get("troubles")) for a in adopted_v}
     tenants = load_tenants()
     out = []
     for key, rec in sorted((_stacks_json(STACKS_FILE).get("stacks") or {}).items()):
@@ -6330,6 +6333,8 @@ def guest_stack_tiles(user_roles, host_tenant, user_tenant, is_server_admin, ext
             if not host:
                 continue
             state = states.get(key) or "?"
+            if state == "running" and trouble.get(key):
+                state = "trouble"
             out.append({
                 "name": rec.get("title") or key, "instance": e["name"],
                 "version": "Gast-Stack", "channel": "guest",
@@ -6342,7 +6347,7 @@ def guest_stack_tiles(user_roles, host_tenant, user_tenant, is_server_admin, ext
 
 
 STATE_DE = {"running": "läuft", "partial": "teilweise", "down": "gestoppt",
-            "gone": "nicht mehr da", "?": "unbekannt"}
+            "gone": "nicht mehr da", "trouble": "gestört", "?": "unbekannt"}
 
 
 _LAN_SUFFIXES = (".local", ".lan", ".home", ".internal", ".oaap.internal")
@@ -11511,7 +11516,15 @@ STACKS_BODY = """
           <label class="checkline"><input type="checkbox" name="confirm" value="1"> wirklich</label>
           <button>Nicht mehr übernehmen</button></form></td>
       <td>{{ a.tenant_label }}</td>
-      <td>{{ state_de.get(a.state, a.state) }}</td>
+      <td>{{ state_de.get(a.state, a.state) }}
+        {% for s, w in (a.troubles or {}).items() %}<br><span class="badge err">{% if s %}{{ s }}: {% endif %}{{ w }}</span>{% endfor %}
+        {% set im = a.images or {} %}
+        {% for sv in im.services or [] %}<br><span class="muted">{{ sv.service }}: {{ sv.image }}</span>
+          {% if sv.behind %}<span class="badge">neuer Stand verfügbar</span>{% endif %}
+          {% if sv.open %}<span class="badge err">{{ sv.open }} Sicherheitskorrektur(en) offen</span>
+          {% elif sv.open is none and sv.unknown == 'unreadable' %}<span class="muted">(Korrekturen nicht lesbar)</span>{% endif %}
+        {% endfor %}
+        {% if not im %}<br><span class="muted">Abbilder noch nicht gelesen</span>{% endif %}</td>
       <td>{% for e in a.exposures %}
           {{ e.name }} → {{ e.service }}:{{ e.port }}
           {% if e.access == 'public' %}<span class="badge err">ohne Anmeldung</span>
@@ -19760,12 +19773,16 @@ ASSET_KIND_TEXT = {
     "source": ("Bezugsquellen", "Bezugsquelle"), "model": ("Modellnamen", "Modellname"),
     "key": ("Schlüssel", "Schlüssel"), "cohort": ("Kohorten", "Kohorte"),
     "signin": ("Anmeldungen", "Anmeldung"), "tool": ("Werkzeuge", "Werkzeug"),
-    "agent": ("Agenten", "Agent"), "gate": ("Tore", "Tor"), "access": ("Zugänge", "Zugang")}
+    "agent": ("Agenten", "Agent"), "gate": ("Tore", "Tor"), "access": ("Zugänge", "Zugang"),
+    # RFC-0122 §7: an adopted guest stack, written from Docker's report
+    "stack": ("Gast-Stacks", "Gast-Stack"), "container": ("Container", "Container"),
+    "image": ("Abbilder", "Abbild"), "volume": ("Volumes", "Volume")}
 ASSET_STATE_TEXT = {"ok": "erreichbar", "down": "nicht erreichbar", "idle": "ruhig",
                     "unknown": "unbekannt", "present": "vorhanden", "removed": "entfernt",
                     "paused": "angehalten"}
 ASSET_REL_TEXT = {"uses": "nutzt", "mayUse": "darf nutzen", "toolOf": "Werkzeug von",
-                  "opens": "öffnet", "agentUses": "arbeitet mit"}
+                  "opens": "öffnet", "agentUses": "arbeitet mit",
+                  "inStack": "gehört zum Stack", "runs": "führt aus", "mounts": "bindet ein"}
 
 ASSETS_BODY = """
 <div class="pagehead"><h1>Assets</h1></div>

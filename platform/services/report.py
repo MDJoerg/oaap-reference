@@ -201,7 +201,7 @@ def _iso(t):
 
 
 def build(lines, week_days, title, scope_is_node=True, history=None, tenant_names=None,
-          links=None):
+          links=None, stacks=None):
     """The Markdown of one report. `lines` the ledger lines of the week
     (any subset of `week_days`), `history` all ledger lines for the growth
     section. Summary first, details below; an empty section says so."""
@@ -409,6 +409,9 @@ def build(lines, week_days, title, scope_is_node=True, history=None, tenant_name
     if links:
         out += links_section(links)
 
+    if stacks:
+        out += stacks_section(stacks)
+
     # --- measurements
     if scope_is_node:
         out += ["## Messwerte", ""]
@@ -450,6 +453,45 @@ def build(lines, week_days, title, scope_is_node=True, history=None, tenant_name
     out += ["--", "Diesen Bericht schreibt die OAAP-Plattform einmal pro Woche (RFC-0083). "
                   "Wer ihn bekommt, steht im Portal unter Nachrichten → Verteiler."]
     return "\n".join(out) + "\n"
+
+
+STACK_STATE_WORDS = {"running": "läuft", "partial": "teilweise", "down": "steht",
+                     "gone": "nicht mehr da"}
+
+
+def stacks_section(p):
+    """RFC-0122 §7: the section *Gast-Stacks* from appctl.stacks_report_part.
+    The node's report: state, newer upstream, advisories inside; a
+    tenant's: state and the mark only (D13). Names are foreign content:
+    written as table cells, never as markup."""
+    def _cell(t):                       # noqa: F811 -- foreign names as plain text
+        return re.sub(r"([\\`*_\[\]<>#])", r"\\\1", _cell_plain(t))
+
+    out = ["## Gast-Stacks", "", f"_{p.get('mark', '')}._", ""]
+    if p.get("node"):
+        out += ["| Stack | Mandant | Zustand | Neuer Stand verfügbar | Sicherheitskorrekturen offen |",
+                "|---|---|---|---|---|"]
+    else:
+        out += ["| Stack | Zustand |", "|---|---|"]
+    for r in p.get("rows") or []:
+        state = STACK_STATE_WORDS.get(r.get("state"), r.get("state", ""))
+        if r.get("troubles"):
+            state += " — " + "; ".join(f"{s}: {w}" if s else w
+                                       for s, w in sorted(r["troubles"].items()))
+        name = f"{_cell(r.get('title', ''))} ({_cell(r.get('project', ''))})"
+        if p.get("node"):
+            newer = ", ".join(_cell(i) for i in r.get("newer") or []) or (
+                "nein" if r.get("read") else "noch nicht gelesen")
+            op = r.get("open")
+            opn = ("nicht lesbar (kein Debian-Paketverzeichnis)" if op is None and r.get("read")
+                   else "noch nicht gelesen" if op is None else str(op))
+            out.append(f"| {name} | {_cell(r.get('tenant', ''))} | {_cell(state)} | {newer} | {opn} |")
+        else:
+            out.append(f"| {name} | {_cell(state)} |")
+    out += ["", "OAAP aktualisiert keinen Gast-Stack; das tut sein Betreiber "
+                "(Portainer oder docker)." if p.get("node") else
+            "Den Stack pflegt der Betreiber des Knotens.", ""]
+    return out
 
 
 CHANNEL_WORDS = {"web": "Webseite", "social": "Soziale Medien", "print": "Druck",
@@ -605,6 +647,9 @@ def _tenant_growth(history, last, days, names):
 
 def _cell(text):
     return (text or "").replace("|", "/").replace("\n", " ")[:160]
+
+
+_cell_plain = _cell
 
 
 def _num(v):

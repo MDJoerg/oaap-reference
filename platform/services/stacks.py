@@ -121,7 +121,15 @@ def discover(containers, own_containers=()):
         if prev is None or name < prev["container"]:
             st["services"][svc] = {"container": name, "image": image, "state": status,
                                    "health": health, "networks": nets,
-                                   "socket": socket, "open": opened}
+                                   "socket": socket, "open": opened,
+                                   # stage 3, the eye (§7): what tells a finished
+                                   # job from an outage, and a restart loop
+                                   "exit": state.get("ExitCode"),
+                                   "restarts": c.get("RestartCount") or 0,
+                                   "policy": (((c.get("HostConfig") or {}).get("RestartPolicy")
+                                               or {}).get("Name") or ""),
+                                   "image_id": c.get("Image") or "",
+                                   "mounts": sorted(set(vols))}
         for v in vols:
             if v not in st["volumes"]:
                 st["volumes"].append(v)
@@ -380,3 +388,161 @@ def tar_rewrite(member, target, dot=True):
 
 
 PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+
+
+# ------------------------------------------------------- the eye (stage 3)
+#
+# RFC-0122 §7, oaap.apps.stacks §11. What the node watches of an ADOPTED
+# stack (a found one gets nothing, §10.4): whether its services run, the
+# image each runs and whether upstream moved on, and what is open inside
+# it. Pure: appctl feeds Docker's report, the clock and the last reading.
+
+GRACE = 180          # s a trouble must hold before it is a matter: a
+                     # redeploy recreates the containers within seconds
+LOOP_WINDOW = 900    # s in which LOOP_RESTARTS restarts are a loop
+LOOP_RESTARTS = 3
+HOLD_MAX = 2 * 3600  # s a backup's hold on a stack counts at most
+TROUBLE_DE = {"down": "läuft nicht", "restarting": "startet immer wieder neu",
+              "unhealthy": "meldet sich selbst als krank (Health-Check)",
+              "gone": "keine Container mehr — der Stack ist übernommen, aber nicht mehr da"}
+# a finished job is no outage: exit 0 under a policy that does not restart
+_ONE_SHOT = ("", "no", "on-failure")
+
+
+def service_trouble(svc, grew=0):
+    """'' or one word of TROUBLE_DE for one service of Docker's report.
+    `grew`: restarts within the window (restart_history)."""
+    st = svc.get("state") or "?"
+    if st == "restarting" or grew >= LOOP_RESTARTS:
+        return "restarting"
+    if st == "running":
+        return "unhealthy" if svc.get("health") == "unhealthy" else ""
+    if st == "exited" and svc.get("exit") == 0 and (svc.get("policy") or "") in _ONE_SHOT:
+        return ""
+    return "down"
+
+
+def restart_history(prev, found, now, window=LOOP_WINDOW):
+    """prev {container: [[epoch, restarts], ...]} -> (history, {container:
+    restarts within the window}). Docker counts restarts per container;
+    a recreated container starts at 0 again, so a fall is no growth."""
+    hist, grew = {}, {}
+    for fs in (found or {}).values():
+        for s in fs.get("services", {}).values():
+            c = s.get("container") or ""
+            if not c:
+                continue
+            n = int(s.get("restarts") or 0)
+            pts = [p for p in (prev or {}).get(c, [])
+                   if isinstance(p, list) and len(p) == 2 and now - p[0] <= window]
+            pts = (pts + [[now, n]])[-30:]
+            hist[c] = pts
+            grew[c] = max(0, n - min(p[1] for p in pts))
+    return hist, grew
+
+
+def stack_troubles(found_stack, grew=None):
+    """{service: word} of one adopted stack; {"": "gone"} without any
+    container."""
+    if not found_stack or not found_stack.get("services"):
+        return {"": "gone"}
+    out = {}
+    for name, s in sorted(found_stack["services"].items()):
+        w = service_trouble(s, (grew or {}).get(s.get("container"), 0))
+        if w:
+            out[name] = w
+    return out
+
+
+def held(since, troubles, now, grace=GRACE):
+    """since {service: epoch first seen} -> (new since, troubles that held
+    for `grace`). A service that is fine again starts from zero."""
+    new = {svc: (since or {}).get(svc, now) for svc in troubles}
+    return new, {svc: w for svc, w in troubles.items() if now - new[svc] >= grace}
+
+
+def on_hold(holds, project, now, limit=HOLD_MAX):
+    """True while a backup in mode stop holds the stack (§6.3) -- its own
+    stop is no outage. A hold older than `limit` is a crashed copy and
+    counts no more."""
+    at = (holds or {}).get(project)
+    return isinstance(at, (int, float)) and 0 <= now - at <= limit
+
+
+def trouble_text(project, title, tenant_label, troubles, services):
+    """The body of the matter `stack.down` (plain text; names are foreign
+    content, §10.8 -- shown, never interpreted)."""
+    lines = [f"Gast-Stack „{title or project}“ ({project}), Mandant {tenant_label}:"]
+    for svc, w in sorted(troubles.items()):
+        if not svc:
+            lines.append(f"  - {TROUBLE_DE[w]}")
+            continue
+        s = (services or {}).get(svc) or {}
+        extra = ""
+        if w == "down" and s.get("exit") not in (None, 0):
+            extra = f" (Exit-Code {s.get('exit')})"
+        lines.append(f"  - {svc}: {TROUBLE_DE[w]}{extra}")
+    lines += ["", MARK + ". Nachsehen in Portainer oder mit docker; "
+              "OAAP startet nichts von selbst."]
+    return "\n".join(lines)
+
+
+def eye_rows(adopted, found):
+    """The image rows of the adopted stacks for images.refresh: a guest
+    image is always foreign -- it is its own base, compared with upstream
+    directly. Found but not adopted: no row (§10.4)."""
+    rows = []
+    for project in sorted(adopted or {}):
+        fs = (found or {}).get(project) or {}
+        for svc, s in sorted((fs.get("services") or {}).items()):
+            img = s.get("image") or ""
+            if not img:
+                continue
+            rows.append({"instance": "", "stack": project, "service": svc,
+                         "container": s.get("container", ""), "image": img,
+                         "foreign": True, "base_ref": img, "base_digest": "",
+                         "built": "", "pulled": "", "upgrades": None})
+    return rows
+
+
+SLASH = "∕"   # DIVISION SLASH: '/' separates the parts of a twin source key
+
+
+def asset_name(ref):
+    """An image reference as an asset name: without a pinned digest (the
+    digest is its own attribute), '/' as a look-alike, at most 80."""
+    return (ref or "").split("@", 1)[0].replace("/", SLASH)[:80]
+
+
+def stack_assets(project, rec, found_stack, image_info=None, troubles=None):
+    """The tenant reader's answer (RFC-0088 door format, assets model
+    0.3.0) for one adopted stack -> {"v": 1, "assets": [...]}: the stack,
+    its containers, the images they run, the volumes they mount (§7).
+    `image_info` {image ref: {"digest", "behind"}}. No variable, no
+    count of vulnerabilities (D13: the tenant's twin is the tenant's)."""
+    fs = found_stack or {}
+    troubles = troubles if troubles is not None else stack_troubles(fs)
+    ticked = set(((rec or {}).get("backup") or {}).get("volumes") or [])
+    good = stack_state(fs) == "running" and not troubles
+    out = [{"kind": "stack", "name": project, "state": "ok" if good else "down",
+            "light": "green" if good else "red",
+            "destination": ((rec or {}).get("title") or project)[:80]}]
+    imgs, vols = {}, set()
+    for svc, s in sorted((fs.get("services") or {}).items()):
+        c = s.get("container") or ""
+        if not c:
+            continue
+        out.append({"kind": "container", "name": c, "service": svc,
+                    "state": "down" if troubles.get(svc) else "ok",
+                    "stack": project, "image": asset_name(s.get("image")),
+                    "volumes": list(s.get("mounts") or [])})
+        if s.get("image"):
+            imgs[s["image"]] = (image_info or {}).get(s["image"]) or {}
+        vols.update(s.get("mounts") or [])
+    for ref, inf in sorted(imgs.items()):
+        out.append({"kind": "image", "name": asset_name(ref),
+                    "digest": inf.get("digest") or "",
+                    "newer": inf.get("behind")})
+    for v in sorted(vols):
+        out.append({"kind": "volume", "name": v, "backup": v in ticked})
+    return {"v": 1, "assets": out}

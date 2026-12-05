@@ -3979,6 +3979,11 @@ def notify_conditions(facts=None, now=None):
     # RFC-0084: an instance that hands out a secret file
     for tid, conds in guard_conditions().items():
         cur.setdefault(tid, {}).update(conds)
+    # RFC-0122 §7: an adopted guest stack that does not run as it should
+    try:
+        cur[dflt].update(stacks_conditions())
+    except Exception as e:                          # noqa: BLE001
+        print(f"notify: guest stacks: {type(e).__name__}: {e}", file=sys.stderr)
     # I-81 idea 5: the web sites whose people asked to hear about them
     try:
         for tid, conds in site_watch_conditions(now).items():
@@ -4063,6 +4068,9 @@ def notify_matters(facts=None, now=None):
                 if (op == "close" and rec.get("type") == "site.check"
                         and not site_check_of(reg.get(rec.get("instanz")))):
                     continue      # the check switched off: nothing was fixed
+                if (op == "close" and rec.get("type") == "stack.down"
+                        and key.split("/", 1)[-1] not in load_stacks()):
+                    continue      # retired: nobody keeps it here any more, nothing was fixed
                 if (op == "close" and rec.get("type") == "link.dead"
                         and not shortlinks_link_active(tid, key.split("/", 1)[-1])):
                     continue      # paused or gone: nobody reaches it, nothing was fixed
@@ -4661,7 +4669,8 @@ def report_write(scope, week_day):
     names = {tid: (t.get("label") or tid[:8]) for tid, t in tenants.items()}
     md = report.build([e for e in hist if e["day"] in days], days, title,
                       scope_is_node=is_node, history=hist if is_node else None,
-                      tenant_names=names, links=shortlinks_week_part(scope, days))
+                      tenant_names=names, links=shortlinks_week_part(scope, days),
+                      stacks=_safe_stacks_report(scope))
     path = report.report_path(REPORTS_DIR, scope, week)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     os.chmod(REPORTS_DIR, 0o755)
@@ -4671,6 +4680,14 @@ def report_write(scope, week_day):
     os.chmod(path, 0o644)
     _report_prune(scope)
     return week, path
+
+
+def _safe_stacks_report(scope):
+    try:
+        return stacks_report_part(scope)
+    except Exception as e:                          # noqa: BLE001 -- the report goes out
+        print(f"report: guest stacks: {type(e).__name__}: {e}", file=sys.stderr)
+        return None
 
 
 def _report_prune(scope):
@@ -16180,7 +16197,8 @@ def _care_images(read=False, force=False):
     if read and root:
         try:
             state = images.refresh(APPS_DIR, load_registry().get("instances", {}),
-                                   force=force, budget=900 if force else images.BUDGET)
+                                   force=force, budget=900 if force else images.BUDGET,
+                                   extra=stacks_image_rows())
         except Exception as e:  # noqa: BLE001 -- a reading never breaks care
             print(f"node care: images: {e}", file=sys.stderr)
             state = images.load(APPS_DIR)
@@ -26385,6 +26403,8 @@ def stacks_view():
     found, singles = found_stacks()
     st = load_stacks()
     tenants = load_tenants()
+    eye = (_read_json_file(STACK_EYE_FILE) or {}).get("stacks") or {}
+    imgs = stacks_images() if st else {}
     adopted = []
     for key, rec in sorted(st.items()):
         fs = found.get(key)
@@ -26398,6 +26418,9 @@ def stacks_view():
                                   for b in (fs or {}).get("binds", [])],
                         "backup": rec.get("backup") or {},
                         "news": stacks.backup_news(rec, fs),
+                        "troubles": {s: stacks.TROUBLE_DE[w] for s, w in
+                                     ((eye.get(key) or {}).get("troubles") or {}).items()},
+                        "images": imgs.get(key) or {},
                         "open": (fs or {}).get("open", []),
                         "hosts": {e["name"]: instance_auto_hosts(
                             e["name"], {"tenant": rec.get("tenant"), "name": e["name"]})[:1]
@@ -26410,6 +26433,176 @@ def stacks_view():
             row["portainer"] = pv[row["project"]]
     return {"adopted": adopted, "found": others, "singles": singles, "mark": stacks.MARK,
             "portainer": pstate}
+
+
+# ------------------------------------------------- the eye (stage 3)
+#
+# RFC-0122 §7, oaap.apps.stacks §11. Every minute (in the notifications'
+# step) the node reads Docker's report of the ADOPTED stacks: a service
+# that does not run, restarts in a loop or calls itself unhealthy for
+# GRACE seconds opens the matter `stack.down` -- not while a backup in
+# mode stop holds the stack. The images of the adopted stacks join the
+# images' reading (upstream digest, advisories inside, images.py); the
+# tenant's twin gets stack, containers, images and volumes (assets model
+# 0.3.0); the node's weekly report a section. Nothing is ever started,
+# stopped or pulled by the eye.
+STACK_EYE_FILE = os.path.join(APPS_DIR, "stacks-eye.json")      # the portal reads it
+STACK_HOLD_FILE = os.path.join(APPS_DIR, "stacks-hold.json")
+
+
+def stack_hold(projects, on, now=None):
+    """Mark (or unmark) stacks as stopped by their own backup."""
+    try:
+        d = _read_json_file(STACK_HOLD_FILE) or {}
+        d = d if isinstance(d, dict) else {}
+        for k in projects:
+            if on:
+                d[k] = now if now is not None else time.time()
+            else:
+                d.pop(k, None)
+        _write_json_private(STACK_HOLD_FILE, d)
+    except OSError as e:
+        print(f"stacks: hold not written: {e}", file=sys.stderr)
+
+
+def stacks_eye(now=None, found=None):
+    """One reading of the adopted stacks -> {project: {"troubles", "held",
+    "hold"}}; the state (first seen, restart counts) in STACK_EYE_FILE.
+    Nothing without the profile or without an adopted stack."""
+    if not has_profile("stacks"):
+        return {}
+    st = load_stacks()
+    if not st:
+        try:
+            os.remove(STACK_EYE_FILE)
+        except OSError:
+            pass
+        return {}
+    now = float(now if now is not None else time.time())
+    if found is None:
+        found, _ = found_stacks()
+    old = _read_json_file(STACK_EYE_FILE) or {}
+    old = old if isinstance(old, dict) else {}
+    holds = _read_json_file(STACK_HOLD_FILE) or {}
+    hist, grew = stacks.restart_history(old.get("restarts") or {},
+                                        {k: found[k] for k in st if k in found}, now)
+    since_all, out = {}, {}
+    for key, rec in sorted(st.items()):
+        hold = stacks.on_hold(holds, key, now)
+        troubles = {} if hold else stacks.stack_troubles(found.get(key), grew)
+        since, held = stacks.held((old.get("since") or {}).get(key) or {}, troubles, now)
+        if since:
+            since_all[key] = since
+        out[key] = {"troubles": troubles, "held": held, "hold": hold}
+    _write_json_private(STACK_EYE_FILE, {"at": _iso_now(), "since": since_all,
+                                         "restarts": hist, "stacks": out}, mode=0o644)
+    return out
+
+
+def stacks_conditions(now=None):
+    """{key: condition} of the node: `stack.down/<project>` per adopted
+    stack whose troubles held for GRACE (§7)."""
+    if not has_profile("stacks") or not load_stacks():
+        stacks_eye(now)          # clears the state of a node without stacks
+        return {}
+    found, _ = found_stacks()
+    eye = stacks_eye(now, found)
+    if not eye:
+        return {}
+    st, tenants = load_stacks(), load_tenants()
+    out = {}
+    for key, e in eye.items():
+        if not e["held"]:
+            continue
+        rec = st.get(key) or {}
+        t = tenants.get(rec.get("tenant") or "") or {}
+        out["stack.down/" + key] = {
+            "type": "stack.down", "kurz": key,
+            "text": stacks.trouble_text(key, rec.get("title", ""), t.get("label", "?"),
+                                        e["held"], (found.get(key) or {}).get("services"))}
+    return out
+
+
+def stacks_image_rows(found=None):
+    """The image rows of the adopted stacks for the images' reading."""
+    if not has_profile("stacks"):
+        return []
+    st = load_stacks()
+    if not st:
+        return []
+    if found is None:
+        found, _ = found_stacks()
+    return stacks.eye_rows(st, found)
+
+
+def stacks_images(summary=None):
+    """{project: images.summary's block} -- age and advisories per stack."""
+    summ = summary if summary is not None else images.summary(images.load(APPS_DIR))
+    return ((summ or {}).get("stacks") or {})
+
+
+STACKS_ASSETS_PREFIX = "stack:"   # the stack's own "instance" in the assets plan
+
+
+def stacks_assets_plan(settings):
+    """{tid: {"stack:<project>": {"app", "ask", "answer"}}} for the tenants
+    whose asset universe is on (RFC-0088 D2) -- §7: written from Docker's
+    report, nobody keeps them by hand; a found stack has none (§10.4)."""
+    if not has_profile("stacks"):
+        return {}
+    st = load_stacks()
+    if not st:
+        return {}
+    found, _ = found_stacks()
+    eye = (_read_json_file(STACK_EYE_FILE) or {}).get("stacks") or {}
+    imgs = stacks_images()
+    out = {}
+    for key, rec in sorted(st.items()):
+        tid = rec.get("tenant") or ""
+        if not tid or not assets_on(tid, settings):
+            continue
+        info = {}
+        for svc in (imgs.get(key) or {}).get("services") or []:
+            info[svc["image"]] = {"digest": svc.get("digest") or "",
+                                  "behind": svc.get("behind")}
+        ans = stacks.stack_assets(key, rec, found.get(key), info,
+                                  (eye.get(key) or {}).get("troubles"))
+        out.setdefault(tid, {})[STACKS_ASSETS_PREFIX + key] = {
+            "app": "oaap.guest-stack", "ask": False, "answer": ans}
+    return out
+
+
+def stacks_report_part(scope):
+    """The weekly report's section *Gast-Stacks* (§7): for the node every
+    adopted stack with state, images that have a newer upstream and the
+    advisories open inside; for a tenant its own stacks, state and mark
+    only (D13). None without a stack."""
+    if not has_profile("stacks"):
+        return None
+    st = load_stacks()
+    if not st:
+        return None
+    is_node = scope == default_tenant_id()
+    mine = {k: r for k, r in st.items() if is_node or r.get("tenant") == scope}
+    if not mine:
+        return None
+    found, _ = found_stacks()
+    eye = (_read_json_file(STACK_EYE_FILE) or {}).get("stacks") or {}
+    imgs = stacks_images() if is_node else {}
+    tenants = load_tenants()
+    rows = []
+    for key, rec in sorted(mine.items()):
+        e = eye.get(key) or {}
+        im = imgs.get(key) or {}
+        rows.append({"project": key, "title": rec.get("title") or key,
+                     "tenant": (tenants.get(rec.get("tenant") or "") or {}).get("label", "?"),
+                     "state": stacks.stack_state(found.get(key)),
+                     "troubles": {s: stacks.TROUBLE_DE[w] for s, w in
+                                  (e.get("troubles") or {}).items()},
+                     "newer": im.get("newer") or [] if is_node else [],
+                     "open": im.get("open") if is_node else None,
+                     "read": bool(im) if is_node else False})
+    return {"node": is_node, "rows": rows, "mark": stacks.MARK}
 
 
 # ------------------------------------- the adapter `portainer` (reading)
@@ -26839,7 +27032,10 @@ class StackCopy:
         return ["tenants"] if self.entries else []
 
     def stop(self):
-        """Mode `stop`: dependents first (§1.5 M10)."""
+        """Mode `stop`: dependents first (§1.5 M10). The eye holds still
+        meanwhile (stacks.on_hold): its own stop is no outage."""
+        if self.order:
+            stack_hold(list(self.order), True)
         for key, order in self.order.items():
             t0, at = time.monotonic(), _iso_now()
             for c in reversed(order):
@@ -26864,6 +27060,8 @@ class StackCopy:
                          detail=f"stopped {len(order)} container(s) at {at} for the copy, "
                                 f"started again after {secs:.0f}s"
                                 + (f"; NOT BACK: {', '.join(dead)}" if dead else ""))
+        if self.stopped:
+            stack_hold(list(self.stopped), False)
         self.stopped = {}
 
     def copy_into(self, tar_path):
@@ -40858,6 +41056,12 @@ def assets_collect(now=None, force=False):
             if ans:
                 plan.setdefault(tid, {})[GATES_ASSETS] = {"app": "oaap.core.gates", "ask": False,
                                                           "answer": ans}
+    # RFC-0122 §7: the adopted guest stacks, in their own tenant's twin
+    try:
+        for tid, sp in stacks_assets_plan(settings).items():
+            plan.setdefault(tid, {}).update(sp)
+    except Exception as e:                          # noqa: BLE001 -- the apps' run goes on
+        print(f"assets: guest stacks: {type(e).__name__}: {e}", file=sys.stderr)
     view = {"run": now, "at": _iso_now(), "tenants": {},
             "off": sorted(t for t, v in settings["tenants"].items() if v == "off")}
     todo = {}
