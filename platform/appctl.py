@@ -30168,9 +30168,11 @@ def _wg_host_rule(peer_ip):
     -- the bridge's gateway address of this very instance network, the
     docker0 address, the LAN address -- goes to INPUT instead and was
     never fenced. Measured 2026-12-05 from a real outside peer
-    (oaap-bernd -> oaap-test): the host's sshd answered on 192.168.16.1:22
-    and 172.17.0.1:22 through the tunnel, while forwarding to another
-    LAN machine was correctly dropped. The peer needs nothing of the
+    (oaap-bernd -> oaap-test): the host answered ping and its sshd on
+    192.168.16.1:22 through the tunnel, while forwarding to another LAN
+    machine was correctly dropped. With the rule, a client that widened
+    its own AllowedIPs reached neither that address nor another bridge's
+    host address (192.168.32.1), and its app still answered. The peer needs nothing of the
     host: its app is reached across the bridge (FORWARD), the
     WireGuard packets themselves arrive with the laptop's own address,
     never a tunnel address."""
