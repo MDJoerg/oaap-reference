@@ -221,6 +221,7 @@ case "$cmd" in
   authz)       exec python3 "$APP_DIR/appctl.py" authz "$@" ;;
   key)         exec python3 "$APP_DIR/appctl.py" key "$@" ;;
   fleet)       exec python3 "$APP_DIR/appctl.py" fleet "$@" ;;
+  stacks)      exec python3 "$APP_DIR/appctl.py" stacks "$@" ;;
   assets)      exec python3 "$APP_DIR/appctl.py" assets "$@" ;;
   tenant)      exec python3 "$APP_DIR/appctl.py" tenant "$@" ;;
   metrics)     exec python3 "$APP_DIR/appctl.py" metrics "$@" ;;

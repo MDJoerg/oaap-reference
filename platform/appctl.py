@@ -110,6 +110,8 @@ import bindings  # noqa: E402
 import docs_publish  # noqa: E402
 # RFC-0119: the assistant templates an app brings -- pure rules, tested on paper.
 import app_templates  # noqa: E402
+# RFC-0122: guest stacks -- the rules over Docker's own report.
+import stacks  # noqa: E402
 
 
 def _load_bus_model():
@@ -7570,6 +7572,9 @@ def instance_name_taken(reg, tenant, local, key=None):
         return True
     if find_instance(reg, tenant, local)[1] is not None:
         return True
+    # RFC-0122 §5.2 rule 3: one namespace per tenant with guest stacks
+    if stack_name_taken(tenant, local):
+        return True
     return label_taken_by_tenant(tenant, local)
 
 
@@ -14896,6 +14901,13 @@ PROFILES = {
                      "oaap-test 2026-09-27: a single node-wide interface "
                      "cannot get past Docker's own anti-spoofing rule, "
                      "this design works with it instead).",
+    "stacks": "guest-stacks node (RFC-0122, oaap.apps.stacks) — the "
+              "platform reads Docker's report about FOREIGN Compose "
+              "projects, lists them as found stacks, and the server_admin "
+              "may adopt one for exactly one tenant and put names at the "
+              "gateway in front of its services. Kept by the operator, "
+              "not by the platform. Without it nothing about foreign "
+              "containers is read.",
 }
 
 
@@ -17373,6 +17385,10 @@ def cmd_node(args):
                 die(f"cannot remove profile 'remote-access' — "
                     f"{len(open_wg)} wireguard access(es) still open. Close "
                     "them first: 'oaap app access close <id>'.")
+        if profile == "stacks" and load_stacks():
+            die(f"cannot remove profile 'stacks' — {len(load_stacks())} guest "
+                "stack(s) still adopted. Retire them first: 'oaap stacks retire "
+                "<project>'.")
         save_profiles([p for p in profiles if p != profile])
         print(f"Node profile '{profile}' removed.")
         if profile == "gateway-only":
@@ -26037,6 +26053,391 @@ def publish_tenant_place(label):
     return (f"Its address https://{label}.{host}/ is being published; the "
             "certificate takes a few seconds.")
 
+# ---------------------------------------------------- guest stacks (RFC-0122)
+#
+# A Compose project OAAP did not create and does not keep, adopted by the
+# server_admin for exactly one tenant (D4), with names at the gateway in
+# front of its services. The rules live in services/stacks.py; here is the
+# I/O: Docker's report, the record (stacks.json), the gateway's site file
+# and its network memberships. OAAP writes nothing into a stack (D8): no
+# label, no file, no network of its own -- the gateway JOINS the stack's
+# network, which is the only trace, and leaves it when the last exposure
+# into it goes.
+STACKS_FILE = os.path.join(APPS_DIR, "stacks.json")
+# What the portal shows -- it cannot ask Docker itself; written by the
+# minute's sweep and after every change, removed without the profile.
+STACKS_VIEW_FILE = os.path.join(APPS_DIR, "stacks-view.json")
+STACKS_SITE = "guest-stacks.caddy"
+
+
+def load_stacks():
+    try:
+        with open(STACKS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return d.get("stacks") if isinstance(d.get("stacks"), dict) else {}
+
+
+def save_stacks(st):
+    # Readable by the portal (tiles, the server_admin's page); holds no
+    # secret -- a stack's variables are never read in stage 1.
+    _write_json_private(STACKS_FILE, {"schema": "0.1", "stacks": st}, mode=0o644)
+
+
+def _own_container_names(reg=None):
+    """Container names the registry records -- OAAP's own apps, also the
+    ones created before the label `oaap.instance` existed (§1.5 M5)."""
+    reg = load_registry() if reg is None else reg
+    out = set()
+    for inst in (reg.get("instances") or {}).values():
+        if inst.get("container"):
+            out.add(inst["container"])
+        for s in inst.get("services") or []:
+            if isinstance(s, dict) and s.get("container"):
+                out.add(s["container"])
+    return out
+
+
+def docker_inspect_all():
+    """`docker inspect` of every container on the node, [] if Docker is away."""
+    r = subprocess.run(["docker", "ps", "-aq"], capture_output=True, text=True)
+    ids = (r.stdout or "").split() if r.returncode == 0 else []
+    if not ids:
+        return []
+    r = subprocess.run(["docker", "inspect", *ids], capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout or "[]") if r.returncode == 0 else []
+    except ValueError:
+        return []
+
+
+def found_stacks():
+    """(stacks, singles) as Docker reports them now -- nothing without the
+    profile (§10.1: without it the platform reads nothing about foreign
+    containers)."""
+    if not has_profile("stacks"):
+        return {}, []
+    return stacks.discover(docker_inspect_all(), _own_container_names())
+
+
+def _stacks_need(role):
+    if not has_profile("stacks"):
+        raise stacks.StackRefused("Dieser Knoten trägt das Profil 'stacks' nicht "
+                                  "(sudo oaap node add-profile stacks)")
+    if role not in ("root", "server_admin"):
+        raise stacks.StackRefused("Gast-Stacks verwaltet nur der server_admin (§10.2)")
+
+
+def stack_name_taken(tenant, local, skip=None):
+    """True when an exposure of a guest stack of this tenant carries the
+    name -- the other half of the one namespace per tenant (§5.2 rule 3)."""
+    tid = resolve_tenant(tenant)
+    for key, rec in load_stacks().items():
+        if resolve_tenant(rec.get("tenant")) != tid:
+            continue
+        for e in rec.get("exposures") or []:
+            if e.get("name") == local and (key, local) != skip:
+                return True
+    return False
+
+
+def stack_adopt(project, tenant, title="", description="", who="root", role="root"):
+    _stacks_need(role)
+    found, _singles = found_stacks()
+    if project not in found:
+        raise stacks.StackRefused(f"Kein gefundener Stack '{project}' auf diesem Knoten")
+    st = load_stacks()
+    if project in st:
+        raise stacks.StackRefused(f"'{project}' ist schon übernommen")
+    tid, _t = tenant_by_label(tenant) if tenant else (None, None)
+    tid = tid or resolve_tenant(tenant)
+    if not tid or tid not in load_tenants():
+        raise stacks.StackRefused("Unbekannter Mandant -- ein Stack gehört genau "
+                                  "einem Mandanten (D4)")
+    st[project] = {"project": project, "adapter": "docker",
+                   "title": (title or project)[:80], "description": description[:300],
+                   "tenant": tid, "adopted": _iso_now(), "by": who, "exposures": []}
+    save_stacks(st)
+    write_stacks_view()
+    audit_tenant("stack.adopted", tid, subject=project, who=who, role=role,
+                 detail=f"guest stack '{project}' adopted -- kept by the operator "
+                        "of this node, not by the platform")
+    return st[project]
+
+
+def _stack_networks_in_use(st, skip=None):
+    return {e.get("network") for k, rec in st.items() for e in rec.get("exposures") or []
+            if e.get("network") and (k, e.get("name")) != skip}
+
+
+def _gateway_leave(net, st):
+    """Leave a stack's network once no exposure needs it (§1.5 M9) --
+    never an instance network, never the platform's own."""
+    if not net or net == PLATFORM_NETWORK or net in _stack_networks_in_use(st):
+        return
+    if net.startswith("oaap-inst-") or net.startswith("oaap_"):
+        return
+    subprocess.run(["docker", "network", "disconnect", net, GATEWAY_CONTAINER],
+                   capture_output=True, text=True)
+
+
+def stack_expose(project, name, service, port, access="tenant", roles=(),
+                 identity=False, confirm_public=False, who="root", role="root"):
+    _stacks_need(role)
+    st = load_stacks()
+    rec = st.get(project)
+    if rec is None:
+        raise stacks.StackRefused(f"'{project}' ist nicht übernommen")
+    stacks.check_name(name)
+    tid = rec["tenant"]
+    if instance_name_taken(None, tid, name) or stack_name_taken(tid, name):
+        raise stacks.StackRefused(name_taken_msg(name))
+    found, _ = found_stacks()
+    service, port, access, roles = stacks.check_exposure(
+        found.get(project), service, port, access, roles, confirm_public)
+    fs = found[project]
+    net = stacks.stack_network(fs, service)
+    connect_gateway(net)
+    exp = {"name": name, "service": service, "container": fs["services"][service]["container"],
+           "port": port, "network": net, "access": access, "roles": roles,
+           "identity": bool(identity), "made": _iso_now(), "by": who}
+    rec.setdefault("exposures", []).append(exp)
+    save_stacks(st)
+    write_stacks_caddy()
+    reload_gateway()
+    write_stacks_view()
+    audit_tenant("stack.exposed", tid, subject=project, who=who, role=role,
+                 detail=f"{name} -> {service}:{port}, access {access}"
+                        + (f" ({','.join(roles)})" if roles else "")
+                        + (" -- WITHOUT LOGIN" if access == "public" else ""))
+    return exp
+
+
+def stack_unexpose(project, name, who="root", role="root"):
+    _stacks_need(role)
+    st = load_stacks()
+    rec = st.get(project)
+    if rec is None:
+        raise stacks.StackRefused(f"'{project}' ist nicht übernommen")
+    keep = [e for e in rec.get("exposures") or [] if e.get("name") != name]
+    gone = [e for e in rec.get("exposures") or [] if e.get("name") == name]
+    if not gone:
+        raise stacks.StackRefused(f"'{project}' hat keine Freigabe '{name}'")
+    rec["exposures"] = keep
+    save_stacks(st)
+    for e in gone:
+        _gateway_leave(e.get("network"), st)
+    write_stacks_caddy()
+    reload_gateway()
+    write_stacks_view()
+    audit_tenant("stack.unexposed", rec["tenant"], subject=project, who=who, role=role,
+                 detail=name)
+
+
+def stack_retire(project, who="root", role="root"):
+    """Forget an adopted stack: its names go, the gateway leaves its
+    networks; the stack itself is not touched (§4, §10.6)."""
+    _stacks_need(role)
+    st = load_stacks()
+    rec = st.pop(project, None)
+    if rec is None:
+        raise stacks.StackRefused(f"'{project}' ist nicht übernommen")
+    save_stacks(st)
+    for e in rec.get("exposures") or []:
+        _gateway_leave(e.get("network"), st)
+    write_stacks_caddy()
+    reload_gateway()
+    write_stacks_view()
+    audit_tenant("stack.retired", rec["tenant"], subject=project, who=who, role=role,
+                 detail=f"{len(rec.get('exposures') or [])} exposure(s) removed; "
+                        "the stack itself was not touched")
+
+
+def stacks_heal():
+    """The minute's healing (§1.5 M8): a stack started again after a
+    stop may have a NEW network; the gateway joins it, and the record
+    follows. Nothing else -- the route is by container name. Returns the
+    list of (project, exposure, network) joined."""
+    if not has_profile("stacks"):
+        return []
+    st = load_stacks()
+    if not any(rec.get("exposures") for rec in st.values()):
+        return []
+    found, _ = found_stacks()
+    joined, changed = [], False
+    for key, rec in st.items():
+        fs = found.get(key)
+        for e in rec.get("exposures") or []:
+            if not fs or e.get("service") not in fs["services"]:
+                continue
+            net = stacks.stack_network(fs, e["service"])
+            cont = fs["services"][e["service"]]["container"]
+            if net and GATEWAY_CONTAINER not in network_members(net):
+                connect_gateway(net)
+                joined.append((key, e["name"], net))
+            if net != e.get("network") or cont != e.get("container"):
+                e["network"], e["container"] = net, cont
+                changed = True
+    if changed:
+        save_stacks(st)
+        write_stacks_caddy()
+        reload_gateway()
+    return joined
+
+
+def _no_identity(lines):
+    """The identity headers stay out unless the exposure asks for them
+    (§5.1): software that does not expect them should not get them."""
+    out = []
+    for ln in lines:
+        out.append(ln)
+        s = ln.strip()
+        if s.startswith("reverse_proxy ") and s.endswith("{"):
+            ind = ln[:len(ln) - len(ln.lstrip("\t"))] + "\t"
+            out += [f"{ind}header_up -{h}" for h in IDENTITY_HEADERS]
+    return out
+
+
+def write_stacks_caddy():
+    """One site per name of every exposure of every adopted stack, under
+    the owning tenant's names (`<name>.<tenant place>`, RFC-0115 own
+    domain included). A service that is away answers 503, not a hang."""
+    path = os.path.join(CADDY_APPS_DIR, STACKS_SITE)
+    st = load_stacks()
+    ext, edge = load_external_conf()
+    rows = [(k, rec, e) for k, rec in sorted(st.items())
+            for e in rec.get("exposures") or []]
+    if not rows or not ext:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    scheme = "http" if edge else "https"
+    lines = ["# generated by appctl — guest stacks (RFC-0122): kept by the operator "
+             "of this node, not by the platform"]
+    for key, rec, e in rows:
+        tid = rec.get("tenant")
+        hosts = instance_auto_hosts(e["name"], {"tenant": tid, "name": e["name"]}, ext)
+        route = [{"path": "/", "roles": stacks.route_roles(e)}]
+        body = site_body(route, e["container"], e["port"], edge=edge, tenant=tid)
+        if not e.get("identity"):
+            body = _no_identity(body)
+        for host in hosts:
+            lines.append(f"# {host} -> guest stack {key}, {e['service']}:{e['port']} "
+                         f"({e['access']})")
+            lines.append(f"{scheme}://{host} {{")
+            if edge:
+                lines += _edge_guard(edge)
+            lines += _LOG_BLOCK
+            lines += body
+            lines += ["\thandle_errors {",
+                      "\t\trespond \"Dieser Gast-Stack antwortet gerade nicht.\" 503",
+                      "\t}", "}"]
+            if not edge:
+                lines += [f"http://{host} {{", "\tredir https://{host}{uri} permanent", "}"]
+    os.makedirs(CADDY_APPS_DIR, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def stacks_view():
+    """What the CLI and the portal show: adopted stacks with their state,
+    found ones, single containers."""
+    found, singles = found_stacks()
+    st = load_stacks()
+    tenants = load_tenants()
+    adopted = []
+    for key, rec in sorted(st.items()):
+        fs = found.get(key)
+        t = tenants.get(rec.get("tenant") or "") or {}
+        adopted.append({**rec, "state": stacks.stack_state(fs),
+                        "tenant_label": t.get("label", "?"),
+                        "services": (fs or {}).get("services", {}),
+                        "volumes": (fs or {}).get("volumes", []),
+                        "open": (fs or {}).get("open", []),
+                        "hosts": {e["name"]: instance_auto_hosts(
+                            e["name"], {"tenant": rec.get("tenant"), "name": e["name"]})[:1]
+                            for e in rec.get("exposures") or []}})
+    others = [{"project": k, "state": stacks.stack_state(v), **v}
+              for k, v in sorted(found.items()) if k not in st]
+    return {"adopted": adopted, "found": others, "singles": singles, "mark": stacks.MARK}
+
+
+def write_stacks_view():
+    if not has_profile("stacks"):
+        try:
+            os.remove(STACKS_VIEW_FILE)
+        except OSError:
+            pass
+        return
+    _write_json_private(STACKS_VIEW_FILE, {"at": _iso_now(), **stacks_view()}, mode=0o644)
+
+
+def cmd_stacks(args):
+    """`oaap stacks list|show|adopt|expose|unexpose|retire|sweep` (RFC-0122)."""
+    try:
+        if args.action == "sweep":
+            for k, n, net in stacks_heal():
+                print(f"{k}/{n}: gateway joined {net}")
+            write_stacks_view()
+            return
+        if args.action in ("list", "show"):
+            if not has_profile("stacks"):
+                print("Profile 'stacks' not set -- nothing is read about foreign "
+                      "containers (sudo oaap node add-profile stacks).")
+                return
+            v = stacks_view()
+            if args.action == "show":
+                hit = [a for a in v["adopted"] if a["project"] == args.project] or \
+                      [f for f in v["found"] if f["project"] == args.project]
+                if not hit:
+                    raise stacks.StackRefused(f"Kein Stack '{args.project}'")
+                print(json.dumps(hit[0], indent=2, ensure_ascii=False))
+                return
+            print(f"Adopted guest stacks ({stacks.MARK}):")
+            for a in v["adopted"] or []:
+                print(f"  {a['project']:<20} {a['state']:<8} tenant {a['tenant_label']}"
+                      f"  {a['title']}")
+                for e in a.get("exposures") or []:
+                    h = (a["hosts"].get(e["name"]) or ["(no external name)"])[0]
+                    print(f"      {e['name']} -> {e['service']}:{e['port']}  "
+                          f"{e['access']}  {h}")
+            if not v["adopted"]:
+                print("  (none)")
+            print("Found, not adopted (nothing happens to them):")
+            for f in v["found"] or []:
+                flag = "  OFFEN AM GATEWAY VORBEI: " + ", ".join(f["open"]) if f["open"] else ""
+                print(f"  {f['project']:<20} {f['state']:<8} "
+                      f"{', '.join(sorted(f['services']))}{flag}")
+            if not v["found"]:
+                print("  (none)")
+            if v["singles"]:
+                print("Single containers (not adoptable): " + ", ".join(v["singles"]))
+            return
+        who = os.environ.get("SUDO_USER") or "root"
+        if args.action == "adopt":
+            rec = stack_adopt(args.project, args.tenant, args.title or "",
+                              args.description or "", who=who)
+            print(f"Adopted '{args.project}' for tenant "
+                  f"{load_tenants()[rec['tenant']].get('label')}. {stacks.MARK}.")
+        elif args.action == "expose":
+            roles = [r.strip() for r in (args.roles or "").split(",") if r.strip()]
+            e = stack_expose(args.project, args.expose_name, args.service, args.port,
+                             args.access, roles, args.identity, args.confirm_public, who=who)
+            rec = load_stacks()[args.project]
+            hosts = instance_auto_hosts(e["name"], {"tenant": rec["tenant"], "name": e["name"]})
+            print(f"Exposure '{e['name']}' -> {e['service']}:{e['port']} ({e['access']}), "
+                  f"gateway joined {e['network']}.")
+            print("  " + (hosts[0] if hosts else "no external name on this node"))
+        elif args.action == "unexpose":
+            stack_unexpose(args.project, args.expose_name, who=who)
+            print(f"Exposure '{args.expose_name}' removed.")
+        elif args.action == "retire":
+            stack_retire(args.project, who=who)
+            print(f"'{args.project}' retired; the stack itself was not touched.")
+    except stacks.StackRefused as e:
+        sys.exit(f"Refused: {e}")
+
 
 def refresh_generated_sites():
     """Regenerate every site file derived from the registry -- and, since
@@ -26056,6 +26457,7 @@ def refresh_generated_sites():
     # binding changed) reload through refresh_destinations() themselves
     write_destinations_caddy()
     write_exposures()
+    write_stacks_caddy()
     sync_instance_names(load_registry(), recreate=False)
 
 
@@ -26807,7 +27209,11 @@ def recreate_instance_containers(name, services, storage, endpoints=None,
         # the one place every door passes, so a configuration save, a
         # redeploy or an update cannot wake it by accident.
         verb = ["create"] if stored.get("state") == "standby" else ["run", "-d"]
+        # RFC-0122 §1.5 M5: OAAP's own app containers say so by a label,
+        # so guest-stack discovery never rests on a name prefix anyone
+        # can choose (the registry's names cover containers from before).
         done = run(["docker", *verb, "--name", s["container"],
+                    "--label", f"{stacks.OWN_LABEL}={name}",
                     "--restart", "unless-stopped", "--network", net, *alias,
                     *CONTAINER_LOG_OPTS, *limits, *shm, *tun,
                     "--env-file", env_path(name, inst), *mounts, *publish,
@@ -30594,6 +31000,14 @@ def cmd_access(args):
         closed = access_sweep()
         print(f"Closed {len(closed)} expired access(es)"
               + (": " + ", ".join(closed) if closed else "") + ".")
+        # RFC-0122 §1.5 M8: the same minute rejoins a guest stack's new
+        # network; a failure here never fails the access sweep
+        try:
+            for k, n, net in stacks_heal():
+                print(f"guest stack {k}/{n}: gateway joined {net}")
+            write_stacks_view()
+        except Exception as e:  # noqa: BLE001
+            print(f"guest stacks: {e}")
         return
     if args.action == "list":
         rows = access_list(instance=args.name or None)
@@ -49858,6 +50272,31 @@ def build_parser():
     pf.add_argument("extra", nargs="?",
                     help="for 'command send <node> <verb>': the verb")
     pf.set_defaults(fn=cmd_fleet)
+
+    pgs = sub.add_parser("stacks",
+                         help="guest stacks: foreign Compose projects adopted for one "
+                              "tenant, names at the gateway (RFC-0122; profile 'stacks')")
+    pgs.add_argument("action", choices=["list", "show", "adopt", "expose", "unexpose",
+                                        "retire", "sweep"])
+    pgs.add_argument("project", nargs="?", default="",
+                     help="the Compose project name, as 'oaap stacks list' shows it")
+    pgs.add_argument("--tenant", default="", help="for 'adopt': the one tenant (label)")
+    pgs.add_argument("--title", default="", help="for 'adopt': a title for people")
+    pgs.add_argument("--description", default="", help="for 'adopt': one sentence")
+    pgs.add_argument("--name", dest="expose_name", default="",
+                     help="for 'expose'/'unexpose': the name at the gateway, "
+                          "<name>.<tenant place>")
+    pgs.add_argument("--service", default="", help="for 'expose': the stack's service")
+    pgs.add_argument("--port", default="", help="for 'expose': the port inside the stack")
+    pgs.add_argument("--access", default="tenant", choices=["tenant", "roles", "public"],
+                     help="for 'expose': who gets in (default tenant)")
+    pgs.add_argument("--roles", default="", help="for '--access roles': e.g. admin,keyuser")
+    pgs.add_argument("--identity", action="store_true",
+                     help="for 'expose': hand the platform's identity headers to the "
+                          "service (off by default)")
+    pgs.add_argument("--confirm-public", dest="confirm_public", action="store_true",
+                     help="for '--access public': the second confirmation")
+    pgs.set_defaults(fn=cmd_stacks)
     pmg = sub.add_parser("migrate-guard", help="internal: the secret-file guard into old "
                                                 "instance sites (RFC-0084, called by update)")
     pmg.set_defaults(fn=cmd_migrate_guard)
@@ -50068,7 +50507,8 @@ def cmd_help(args, parser):
 WRAPPER_GROUPS = ("store", "node", "data", "external", "edge", "backup",
                   "files", "user", "cohort", "disk", "machine", "gate", "authz", "key",
                   "fleet", "assets", "tenant", "metrics", "broker", "idp", "mail",
-                  "notify", "report", "guard", "destination", "connect", "connector", "events", "help")
+                  "notify", "report", "guard", "destination", "connect", "connector", "events", "help",
+                  "stacks")
 
 # What `bin/oaap` does by itself, without appctl.py -- argparse cannot know
 # these, so the reference names them from here (same test as above).

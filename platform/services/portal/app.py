@@ -59,6 +59,7 @@ import site_stats  # noqa: E402  (I-81: page statistics per instance)
 import site_check  # noqa: E402  (RFC-0141: the weekly site check)
 import bindings  # noqa: E402  (RFC-0143: people bound to an instance, shared with the host)
 import teams  # noqa: E402  (RFC-0131: company and teams, shared with the host)
+import stacks  # noqa: E402  (RFC-0122: guest stacks, shared with the host)
 # The host's care state (oaap.core.updates 2.6): kernel, auto-updates,
 # gateway listeners -- measured on the machine, read here. The module
 # renders the same facts for the CLI, so the two can never disagree.
@@ -6075,12 +6076,16 @@ PROFILE_LABELS = {
                     "von außen nicht erreichbar; Apps nur über Namen am "
                     "Gateway (80/443).",
     "remote-access": "Fernzugang-Knoten — trägt den WireGuard-Zugang von "
-                     "oaap.net.remote-access 0.3 (RFC-0044 D4). Startet "
-                     "einen echten Dienst auf dem Knoten, keinen "
-                     "Container. Die Firewall-Regel, auf die sich dieses "
-                     "Profil stützt, ist noch nicht an einem echten "
-                     "Knoten gemessen — dieses Profil gehört nur "
-                     "gesetzt, um genau das zu messen.",
+                     "oaap.net.remote-access (RFC-0044 D4): je Instanz eine "
+                     "eigene Apparatur, gefesselt an das Netz dieser "
+                     "Instanz und gesperrt gegen den Wirt selbst; von einem "
+                     "zweiten Rechner im LAN gemessen (0.1.439), nur an der "
+                     "Kommandozeile.",
+    "stacks": "Gast-Stacks — der Knoten liest, was Docker über FREMDE "
+              "Compose-Projekte meldet; der Server-Admin übernimmt einen "
+              "Stack für genau einen Mandanten und gibt Namen am Gateway "
+              "frei (RFC-0122). Gepflegt vom Betreiber, nicht von der "
+              "Plattform.",
 }
 
 
@@ -6281,7 +6286,60 @@ def launchpad_tiles(user_roles, user_groups, host, user_tenant=None,
             # existed.
             "group": (inst.get("launchpad") or {}).get("group") or "",
         })
+    tiles += guest_stack_tiles(user_roles, host_tenant, user_tenant, is_server_admin, ext)
     return tiles, hidden
+
+
+STACKS_FILE = "/apps-registry/stacks.json"
+STACKS_VIEW_FILE = "/apps-registry/stacks-view.json"
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def guest_stack_tiles(user_roles, host_tenant, user_tenant, is_server_admin, ext):
+    """One tile per exposure of an adopted guest stack (RFC-0122 §4), with
+    the mark -- the same scoping as an instance tile: the host's tenant
+    first, then the caller's, then the exposure's access (UX only; the
+    gateway decides on every request)."""
+    if "stacks" not in node_profiles() or not ext:
+        return []
+    states = {a.get("project"): a.get("state")
+              for a in (_read_json(STACKS_VIEW_FILE).get("adopted") or [])}
+    tenants = load_tenants()
+    out = []
+    for key, rec in sorted((_read_json(STACKS_FILE).get("stacks") or {}).items()):
+        tid = resolve_tenant(rec.get("tenant")) or ""
+        if host_tenant is not None and tid != host_tenant:
+            continue
+        if user_tenant is not None and not is_server_admin and tid != user_tenant:
+            continue
+        for e in rec.get("exposures") or []:
+            roles = set(stacks.route_roles(e)) - {"public"}
+            if roles and not is_server_admin and not set(user_roles) & roles:
+                continue
+            host = iv.auto_host(e["name"], {"tenant": tid, "name": e["name"]}, tenants, ext)
+            if not host:
+                continue
+            state = states.get(key) or "?"
+            out.append({
+                "name": rec.get("title") or key, "instance": e["name"],
+                "version": "Gast-Stack", "channel": "guest",
+                "channel_label": "Gast-Stack" + ("" if state == "running"
+                                                  else f" · {STATE_DE.get(state, state)}"),
+                "description": stacks.MARK, "url": f"https://{host}/",
+                "rehearsal": None, "group": "Gast-Stacks", "guest": True,
+            })
+    return out
+
+
+STATE_DE = {"running": "läuft", "partial": "teilweise", "down": "gestoppt",
+            "gone": "nicht mehr da", "?": "unbekannt"}
 
 
 _LAN_SUFFIXES = (".local", ".lan", ".home", ".internal", ".oaap.internal")
@@ -11414,6 +11472,68 @@ def _require_sideload_admin():
         return ("Zugriff verweigert: ein Paket in Produktion zu installieren "
                 "erfordert die Rolle server_admin (RFC-0037)."), 403
     return None
+
+
+STACKS_BODY = """
+<h1>Gast-Stacks</h1>
+<p class="muted">{{ mark }}. Der Knoten liest, was Docker über fremde
+  Compose-Projekte meldet (RFC-0122). Übernehmen und Freigeben geschieht in
+  Stufe 1 an der Maschine: <code>sudo oaap stacks adopt &lt;projekt&gt; --tenant
+  &lt;mandant&gt;</code>, <code>sudo oaap stacks expose &lt;projekt&gt; --name
+  &lt;name&gt; --service &lt;dienst&gt; --port &lt;port&gt;</code>.</p>
+{% if not on %}
+<p><span class="dot unknown"></span>Dieser Knoten trägt das Profil
+  <code>stacks</code> nicht — über fremde Container wird nichts gelesen.</p>
+{% else %}
+<p class="muted">Stand {{ view.at or "noch nie" }} (jede Minute neu).</p>
+<h2>Übernommen</h2>
+{% if view.adopted %}
+<table class="grid">
+  <tr><th>Stack</th><th>Mandant</th><th>Zustand</th><th>Freigaben</th></tr>
+  {% for a in view.adopted %}
+  <tr><td><strong>{{ a.title }}</strong><br><span class="muted">{{ a.project }}</span>
+        {% if a.description %}<br>{{ a.description }}{% endif %}</td>
+      <td>{{ a.tenant_label }}</td>
+      <td>{{ state_de.get(a.state, a.state) }}</td>
+      <td>{% for e in a.exposures %}
+          {{ e.name }} → {{ e.service }}:{{ e.port }}
+          {% if e.access == 'public' %}<span class="badge err">ohne Anmeldung</span>
+          {% elif e.access == 'roles' %}<span class="badge">{{ e.roles|join(', ') }}</span>
+          {% else %}<span class="badge">Mandant</span>{% endif %}
+          {% for h in a.hosts.get(e.name, []) %}<br><a href="https://{{ h }}/">{{ h }}</a>{% endfor %}<br>
+        {% else %}<span class="muted">keine</span>{% endfor %}</td></tr>
+  {% endfor %}
+</table>
+{% else %}<p class="muted">Noch kein Stack übernommen.</p>{% endif %}
+<h2>Gefunden, nicht übernommen</h2>
+<p class="muted">Mit ihnen geschieht nichts: kein Name, keine Sicherung.</p>
+{% if view.found %}
+<table class="grid">
+  <tr><th>Projekt</th><th>Zustand</th><th>Dienste</th><th>Volumes</th></tr>
+  {% for f in view.found %}
+  <tr><td>{{ f.project }}
+        {% if f.open %}<br><span class="badge err">offen am Gateway vorbei</span>
+        <span class="muted">{{ f.open|join(', ') }}</span>{% endif %}</td>
+      <td>{{ state_de.get(f.state, f.state) }}</td>
+      <td>{% for n, sv in f.services.items() %}{{ n }} <span class="muted">({{ sv.image }})</span><br>{% endfor %}</td>
+      <td>{{ f.volumes|join(', ') }}</td></tr>
+  {% endfor %}
+</table>
+{% else %}<p class="muted">Keine fremden Compose-Projekte.</p>{% endif %}
+{% if view.singles %}<p class="muted">Einzelne Container (nicht übernehmbar):
+  {{ view.singles|join(', ') }}</p>{% endif %}
+{% endif %}
+"""
+
+
+@app.get("/stacks")
+def stacks_page():
+    """RFC-0122 §10.2: the server_admin's list -- adopted, found, single.
+    Names and images are foreign content: shown as text (autoescape)."""
+    if "server_admin" not in caller_roles():
+        return "Zugriff verweigert: Gast-Stacks verwaltet der server_admin (RFC-0122).", 403
+    return page(STACKS_BODY, "Gast-Stacks", "store", on="stacks" in node_profiles(),
+                view=_read_json(STACKS_VIEW_FILE), mark=stacks.MARK, state_de=STATE_DE)
 
 
 @app.get("/sideload")
