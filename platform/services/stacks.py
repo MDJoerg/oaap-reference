@@ -85,6 +85,20 @@ def _mounts(c):
     return vols, binds, socket
 
 
+def ran_seconds(state):
+    """Seconds between start and finish of a container that finished, else
+    None -- Docker writes 0001-01-01 for "never"."""
+    from datetime import datetime
+    try:
+        a = datetime.strptime((state.get("StartedAt") or "")[:19], "%Y-%m-%dT%H:%M:%S")
+        b = datetime.strptime((state.get("FinishedAt") or "")[:19], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return None
+    if a.year < 2000 or b.year < 2000 or b < a:
+        return None
+    return int((b - a).total_seconds())
+
+
 def discover(containers, own_containers=()):
     """Found stacks and single containers from `docker inspect` output.
 
@@ -129,6 +143,7 @@ def discover(containers, own_containers=()):
                                    "policy": (((c.get("HostConfig") or {}).get("RestartPolicy")
                                                or {}).get("Name") or ""),
                                    "image_id": c.get("Image") or "",
+                                   "ran": ran_seconds(state),
                                    "mounts": sorted(set(vols))}
         for v in vols:
             if v not in st["volumes"]:
@@ -402,10 +417,14 @@ GRACE = 180          # s a trouble must hold before it is a matter: a
 LOOP_WINDOW = 900    # s in which LOOP_RESTARTS restarts are a loop
 LOOP_RESTARTS = 3
 HOLD_MAX = 2 * 3600  # s a backup's hold on a stack counts at most
+JOB_MAX = 600        # s: what ran longer and then ended was a service, not a job
 TROUBLE_DE = {"down": "läuft nicht", "restarting": "startet immer wieder neu",
               "unhealthy": "meldet sich selbst als krank (Health-Check)",
               "gone": "keine Container mehr — der Stack ist übernommen, aber nicht mehr da"}
-# a finished job is no outage: exit 0 under a policy that does not restart
+# a finished job is no outage: exit 0 under a policy that does not restart,
+# after a short run. A service without a policy that ran for hours ends
+# with 0 too -- at a reboot or a `docker stop` -- and stays down: that IS
+# an outage (thought through before the measurement, 05.12.).
 _ONE_SHOT = ("", "no", "on-failure")
 
 
@@ -417,7 +436,8 @@ def service_trouble(svc, grew=0):
         return "restarting"
     if st == "running":
         return "unhealthy" if svc.get("health") == "unhealthy" else ""
-    if st == "exited" and svc.get("exit") == 0 and (svc.get("policy") or "") in _ONE_SHOT:
+    if (st == "exited" and svc.get("exit") == 0 and (svc.get("policy") or "") in _ONE_SHOT
+            and svc.get("ran") is not None and svc["ran"] < JOB_MAX):
         return ""
     return "down"
 

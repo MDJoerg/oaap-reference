@@ -74,9 +74,20 @@ ok("Docker sagt restarting: restarting", T({"state": "restarting"}) == "restarti
 ok("3 Neustarts im Fenster: restarting, auch wenn er gerade läuft",
    T({"state": "running"}, grew=3) == "restarting")
 ok("2 Neustarts: noch keine Schleife", T({"state": "running"}, grew=2) == "")
-ok("Auftrag mit Exit 0 ohne Neustart-Regel: keine Störung",
-   T({"state": "exited", "exit": 0, "policy": "no"}) == "")
-ok("... auch unter on-failure", T({"state": "exited", "exit": 0, "policy": "on-failure"}) == "")
+ok("Auftrag mit Exit 0 ohne Neustart-Regel nach kurzem Lauf: keine Störung",
+   T({"state": "exited", "exit": 0, "policy": "no", "ran": 4}) == "")
+ok("... auch unter on-failure", T({"state": "exited", "exit": 0, "policy": "on-failure",
+                                   "ran": 30}) == "")
+ok("Dienst ohne Regel, der Stunden lief und mit 0 endete (Neustart, docker stop): läuft nicht",
+   T({"state": "exited", "exit": 0, "policy": "no", "ran": 7200}) == "down")
+ok("Laufzeit unbekannt: lieber gemeldet als verschwiegen",
+   T({"state": "exited", "exit": 0, "policy": "no"}) == "down")
+ok("Laufzeit aus Dockers Zeiten (Nanosekunden, 'nie' = 0001)",
+   s.ran_seconds({"StartedAt": "2026-12-05T10:00:00.123456789Z",
+                  "FinishedAt": "2026-12-05T10:00:07.9Z"}) == 7
+   and s.ran_seconds({"StartedAt": "2026-12-05T10:00:00Z",
+                      "FinishedAt": "0001-01-01T00:00:00Z"}) is None
+   and s.ran_seconds({}) is None)
 ok("Exit 0 unter always: läuft nicht (jemand hat ihn angehalten)",
    T({"state": "exited", "exit": 0, "policy": "always"}) == "down")
 ok("Exit 0 unter unless-stopped: läuft nicht",
@@ -299,6 +310,10 @@ def C(name, project, svc, status="running", exit_=0, policy="always", health="",
             "Config": {"Image": f"{svc}:1", "Labels": {s.PROJECT_LABEL: project,
                                                        s.SERVICE_LABEL: svc}},
             "State": {"Status": status, "Running": status == "running", "ExitCode": exit_,
+                      "StartedAt": "2026-12-05T10:00:00.5Z",
+                      "FinishedAt": ("2026-12-05T10:00:03Z" if svc == "mig" else
+                                     "2026-12-05T13:00:00Z" if status != "running" else
+                                     "0001-01-01T00:00:00Z"),
                       **({"Health": {"Status": health}} if health else {})},
             "NetworkSettings": {"Networks": {f"{project}_default": {}}},
             "HostConfig": {"PortBindings": {}, "RestartPolicy": {"Name": policy}},
