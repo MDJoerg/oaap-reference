@@ -308,6 +308,28 @@ else:
         r = p.stacks_act()
         ok("Portal: geht als Aktion 'stacks' an den Wirt, Bestätigung als Wahrheitswert",
            Q and Q[-1]["action"] == "stacks" and Q[-1]["args"]["confirm_public"] is True, Q)
+    p.STACKS_VIEW_FILE = a.STACKS_VIEW_FILE
+    p.node_profiles = lambda: ["stacks"]
+    p.load_tenants = a.load_tenants
+    with open(a.STACKS_VIEW_FILE, "w", encoding="utf-8") as f:
+        json.dump({"at": "jetzt", "portainer": {"connected": True, "instance": "portainer",
+                                                "version": "2.45.4"},
+                   "adopted": [{"project": "gast", "title": "<i>Gast</i>", "tenant_label": "kunde",
+                                "state": "running", "exposures": [], "hosts": {},
+                                "services": {"web": {}}, "portainer": {"id": 3, "env": ["X"],
+                                                                       "git": None}}],
+                   "found": [{"project": "neu", "state": "running", "services": {"db": {"image": "pg"}},
+                              "volumes": [], "open": [], "portainer": {"id": 5}}],
+                   "singles": []}, f)
+    with p.app.test_request_context("/stacks"):
+        p.caller_roles = lambda: {"server_admin"}
+        p.page = lambda body, title, nav, **kw: p.render_template_string(body, **kw)
+        html = p.stacks_page()
+        ok("Seite: Adapterzeile, Übernehmen mit Mandantenwahl, Freigeben mit Diensten",
+           "Portainer 2.45.4" in html and 'value="adopt"' in html and "<option>kunde</option>" in html
+           and 'value="expose"' in html and "<option>web</option>" in html
+           and 'value="retire"' in html, html[:1500])
+        ok("... Fremdinhalt bleibt Text", "&lt;i&gt;Gast&lt;/i&gt;" in html)
 
 print("")
 print("ALLE GRÜN" if not fails else f"{fails} FEHLGESCHLAGEN")
