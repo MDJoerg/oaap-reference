@@ -125,7 +125,8 @@ okv, msg = a.tenant_org_apply(TID, "team", {"slug": "vertrieb", "title": "Vertri
                               who="pxx-ta", role="tenant_admin")
 t = store["tenants"][TID]["org"]["teams"][0]
 ok("Team angelegt mit Gruppe im Realm", okv and t["slug"] == "vertrieb" and t["owner"] == "bert"
-   and t["group"] == {"path": "/Teams/vertrieb", "state": "made", "note": ""}
+   and {k: t["group"][k] for k in ("path", "state", "note")}
+   == {"path": "/Teams/vertrieb", "state": "made", "note": ""}
    and calls["groups"] == [["/Teams/vertrieb"]], msg)
 ok("im Protokoll mit Akteur", any(x[0] == "tenant.org" and k.get("who") == "pxx-ta"
                                   for x, k in calls["audit"]))
@@ -184,6 +185,104 @@ answers["post"] = ({"results": [{"result": "present", "note": "gibt es schon"}]}
 okv, msg = a.tenant_org_apply(TID, "area", {"instance": "pxx-git", "team": "lager"})
 ok("present zählt als da", okv)
 ok("unbekannte Aktion", a.tenant_org_apply(TID, "drop", {}) == (False, "unknown op 'drop'"))
+
+print("\n=== Stufe 3: Owner in die Gruppe (D9), Felder, die eine Tür will ===")
+ISS = "https://node.test/realms/pxx"
+store["tenants"][TID]["idp"] = {"issuer": ISS, "kind": "oidc"}
+users = [{"username": "pxx.erna", "tenant": TID, "idp": {"provider": f"oidc|{ISS}", "subject": "sub-erna"}},
+         {"username": "pxx.fritz", "tenant": "t-other",
+          "idp": {"provider": f"oidc|{ISS}", "subject": "sub-fremd"}},
+         {"username": "fritz", "tenant": TID},
+         {"username": "pxx.gabi", "tenant": TID,
+          "idp": {"provider": "oidc|https://anders.test/realms/x", "subject": "sub-gabi"}}]
+a._read_identity_users = lambda: copy.deepcopy(users)
+owner_calls = []
+owner_state = {"v": ("made", "the owner is now in '/Teams/x'")}
+a.realm_team_owner = lambda t, path, subject, out=print: (owner_calls.append((path, subject))
+                                                          or owner_state["v"])
+ok("Owner-Datensatz: <mandant>.<name> vor dem Namen, nie aus einem anderen Mandanten",
+   teams.owner_record(users, "pxx", "erna", lambda u: u["tenant"] == TID)["username"] == "pxx.erna"
+   and teams.owner_record(users, "pxx", "fritz", lambda u: u["tenant"] == TID)["username"] == "fritz")
+ok("owner_idp: Bindung am Anbieter des Mandanten, sonst ein Satz",
+   teams.owner_idp(users[0], f"oidc|{ISS}") == (f"{ISS} sub-erna", "")
+   and "nie über den Anmeldedienst" in teams.owner_idp(users[2], f"oidc|{ISS}")[1]
+   and "anderen Anmeldedienst" in teams.owner_idp(users[3], f"oidc|{ISS}")[1]
+   and "gibt es" in teams.owner_idp(None, f"oidc|{ISS}")[1])
+group_state["v"] = ("ok", "", {"created": ["Teams/technik"]})
+okv, msg = a.tenant_org_apply(TID, "team", {"slug": "technik", "title": "Technik", "owner": "pxx.erna"})
+t4 = [x for x in store["tenants"][TID]["org"]["teams"] if x["slug"] == "technik"][0]
+ok("Team: Owner einmal in die Gruppe, über seinen sub",
+   okv and owner_calls == [("/Teams/technik", "sub-erna")] and t4["group"]["owner"] == "made"
+   and "erna ist jetzt in der Gruppe" in msg, (msg, owner_calls))
+okv, msg = a.tenant_org_apply(TID, "team", {"slug": "fremd", "title": "Fremd", "owner": "pxx.fritz"})
+t5 = [x for x in store["tenants"][TID]["org"]["teams"] if x["slug"] == "fremd"][0]
+ok("Owner aus einem anderen Mandanten: nicht aufgenommen, Team trotzdem",
+   okv and len(owner_calls) == 1 and t5["group"]["owner"] == "none"
+   and "nicht in die Gruppe aufgenommen" in msg, msg)
+group_state["v"] = ("none", "this tenant has no provider", {})
+okv, msg = a.tenant_org_apply(TID, "team", {"slug": "ohne", "title": "Ohne", "owner": "pxx.erna"})
+ok("ohne Gruppe kein Aufnahmeversuch", okv and len(owner_calls) == 1, msg)
+owner_state["v"] = ("failed", "adding the owner answered 500")
+group_state["v"] = ("ok", "", {"present": ["/Teams/kaputt"]})
+okv, msg = a.tenant_org_apply(TID, "team", {"slug": "kaputt", "title": "Kaputt", "owner": "pxx.erna"})
+t6 = [x for x in store["tenants"][TID]["org"]["teams"] if x["slug"] == "kaputt"][0]
+ok("Aufnahme scheitert: Team bleibt, Grund steht dabei und im Protokoll",
+   okv and t6["group"]["owner"] == "failed" and "500" in t6["group"]["owner_note"]
+   and "owner in group: failed" in calls["audit"][-1][1].get("detail", ""), msg)
+
+reg["instances"]["pxx-wiki"] = {"tenant": TID, "setup": {"path": "/oaap/setup"}, "mcp_store": "bookstack",
+                                "mcp": {"path": "/oaap/mcp"}, "channel": "production"}
+real_fake = a.setup_call
+
+
+def wiki_setup_call(key, inst, method, body=None, query="", actor="root", recipe=""):
+    if key != "pxx-wiki":
+        return real_fake(key, inst, method, body, query, actor, recipe)
+    calls["setup"].append((key, method, query, copy.deepcopy(body), actor))
+    if method == "GET" and not query:
+        return {"v": 1, "kinds": ["role", "area"], "area_fields": ["group", "owner_idp", "geheim"]}, ""
+    if method == "GET":
+        return {"items": []}, ""
+    return {"results": [{"result": "made", "note": "Regal angelegt"}]}, ""
+
+
+a.setup_call = wiki_setup_call
+okv, msg = a.tenant_org_apply(TID, "area", {"instance": "pxx-wiki", "team": "technik"})
+item = [c for c in calls["setup"] if c[0] == "pxx-wiki" and c[1] == "POST"][-1][3]["items"][0]
+ok("Wiki: Gruppe und owner_idp, weil die Tür sie nennt; ein Feld außerhalb der Liste nie",
+   okv and item.get("group") == "/Teams/technik" and item.get("owner_idp") == f"{ISS} sub-erna"
+   and "geheim" not in item and item["owner"] == "erna", (msg, item))
+n = len([c for c in calls["setup"] if c[1] == "POST"])
+store["tenants"][TID]["org"]["teams"].append({"slug": "lokal", "title": "Lokal", "owner": "fritz",
+                                              "areas": {}})
+okv, msg = a.tenant_org_apply(TID, "area", {"instance": "pxx-wiki", "team": "lokal"})
+ok("Wiki: Owner ohne Anmeldung am Realm -- abgelehnt, ohne POST",
+   not okv and "nie über den Anmeldedienst" in msg
+   and len([c for c in calls["setup"] if c[1] == "POST"]) == n, msg)
+okv, msg = a.tenant_org_apply(TID, "area", {"instance": "pxx-wiki", "team": "", "owner": "pxx.erna"})
+item = [c for c in calls["setup"] if c[0] == "pxx-wiki" and c[1] == "POST"][-1][3]["items"][0]
+ok("Wiki, Unternehmen: owner_idp, aber keine Gruppe", okv and "group" not in item
+   and item["owner_idp"].endswith("sub-erna"), (msg, item))
+calls["setup"].clear()
+okv, msg = a.tenant_org_apply(TID, "area", {"instance": "pxx-git", "team": "technik"})
+item = [c for c in calls["setup"] if c[1] == "POST"][-1][3]["items"][0]
+ok("Forgejo nennt keine Felder: bekommt genau die fünf wie bisher",
+   okv and set(item) == {"kind", "id", "title", "owner", "visibility"}, item)
+a.setup_call = fake_setup_call
+reg["instances"]["pxx-wiki"] = {"tenant": TID, "channel": "production"}
+
+import idp_admin  # noqa: E402
+ok("Verb team_owner: im Vertrag, stimmig, nur /Teams/<slug>, nur ein sub",
+   idp_admin.declares("keycloak", "team_owner") and not idp_admin.kind_refusal("keycloak")
+   and idp_admin.team_owner_refusal("keycloak", "/Teams/a", "0f3c-11") == ""
+   and idp_admin.team_owner_refusal("keycloak", "/oaap-verwalter", "x")
+   and idp_admin.team_owner_refusal("keycloak", "/Teams/a/b", "x")
+   and idp_admin.team_owner_refusal("keycloak", "/Teams/a", "a b")
+   and "users" in idp_admin.connector_of("keycloak")["never"])
+src_add = inspect.getsource(idp_admin.Admin.add_team_owner)
+ok("add_team_owner: liest Person, Gruppe und Mitgliedschaft vor dem einen PUT, legt nichts an",
+   src_add.index("subject_known") < src_add.index('"PUT"') and src_add.count('"PUT"') == 1
+   and '"POST"' not in src_add and '"DELETE"' not in src_add)
 
 print("\n=== Ansicht ===")
 a.org_view_write = real_view_write

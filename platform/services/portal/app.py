@@ -14507,7 +14507,7 @@ TENANT_ORG_BODY = """
      Repositories selbst. Die Plattform merkt sich keine Mitglieder.</p>
   {% if not systems %}
   <p class="muted">Kein Ablagesystem dieses Mandanten legt im Moment Bereiche an
-     (Forgejo ab 15.0.11+oaap.3, Produktivinstanz){% if not read %} — oder es wurde noch nicht
+     (Forgejo ab 15.0.11+oaap.3, Wiki ab 0.3.0, Produktivinstanz){% if not read %} — oder es wurde noch nicht
      gelesen{% endif %}.</p>
   {% endif %}
   <table class="mini">
@@ -14520,6 +14520,8 @@ TENANT_ORG_BODY = """
       <td>{{ r.owner or '–' }}</td>
       <td>{% if r.group %}<code>{{ r.group.path }}</code>
           {% if r.group.state in ('made', 'present') %}<span class="badge">da</span>
+          {% if r.group.owner in ('made', 'present') %}<br><span class="muted">Owner darin</span>
+          {% elif r.group.owner %}<br><span class="muted" title="{{ r.group.owner_note }}">Owner nicht darin</span>{% endif %}
           {% else %}<span class="badge todo" title="{{ r.group.note }}">nicht angelegt</span>{% endif %}
           {% else %}<span class="muted">– (der Mandant selbst)</span>{% endif %}</td>
       {% for c in r.cells %}
@@ -14556,7 +14558,8 @@ TENANT_ORG_BODY = """
     <button class="btn">Team anlegen</button>
   </form>
   <p class="muted">Mit dem Team entsteht im Realm des Mandanten die Gruppe <code>/Teams/&lt;kurzname&gt;</code>
-     — leer und ohne Plattformrolle; Apps können später Rechte daran hängen. Die Organisation im
+     — ohne Plattformrolle; die Plattform nimmt nur den Owner einmal auf, weitere Mitglieder pflegst du
+     im Realm. Apps hängen Rechte daran: im Wiki sieht ein Team-Regal nur diese Gruppe. Die Organisation im
      Ablagesystem legst du danach in der Tabelle an. Umbenennen und Löschen geschieht im Produkt.
      Jede Anlage steht im Protokoll des Mandanten.</p>
 </div>

@@ -20309,8 +20309,20 @@ def tenant_org_apply(tid, op, args, who="root", role="root"):
             gnote = ""
         else:
             gstate, gnote = state, msg
+        # D9 (Jörg, 2026-12-05): the first owner goes into the group, once --
+        # an app that hangs rights on the group (the wiki) shows the team's
+        # area to its owner from the start. Further members: the tenant admin.
+        ostate, onote = "none", "keine Gruppe"
+        if gstate in ("made", "present"):
+            _rec, oidp, why = _org_owner(t, tid, owner)
+            if why:
+                ostate, onote = "none", why
+            else:
+                ostate, onote = realm_team_owner(t, path, oidp.rpartition(" ")[2],
+                                                 out=lines.append)
         team = {"slug": slug, "title": title, "owner": owner, "created": _iso_now(),
-                "by": who, "group": {"path": path, "state": gstate, "note": gnote[:300]},
+                "by": who, "group": {"path": path, "state": gstate, "note": gnote[:300],
+                                     "owner": ostate, "owner_note": onote[:300]},
                 "areas": {}}
         tenants = load_tenants()
         cur = teams.org_of(tenants[tid])
@@ -20319,11 +20331,17 @@ def tenant_org_apply(tid, op, args, who="root", role="root"):
         save_tenants(tenants)
         audit_tenant("tenant.org", tid, f"team {slug}", who=who, role=role,
                      detail=f"title {title!r}, owner {owner}, group {path}: {gstate}"
-                            + (f" ({gnote[:160]})" if gnote else ""))
+                            + (f" ({gnote[:160]})" if gnote else "")
+                            + f"; owner in group: {ostate}"
+                            + (f" ({onote[:160]})" if ostate not in ("made", "present") else ""))
         word = {"made": "angelegt", "present": "war schon da"}.get(gstate)
+        oword = {"made": f" {owner} ist jetzt in der Gruppe.",
+                 "present": f" {owner} war schon in der Gruppe."}.get(
+            ostate, f" {owner} wurde nicht in die Gruppe aufgenommen: {onote}" if word else "")
         return True, (f"Team „{title}“ ({teams.area_name(label, slug)}) angelegt, Owner {owner}. "
                       + (f"Gruppe {path} im Realm {word}." if word else
-                         f"Die Gruppe {path} im Realm wurde nicht angelegt: {gnote}"))
+                         f"Die Gruppe {path} im Realm wurde nicht angelegt: {gnote}")
+                      + oword)
     if op == "area":
         key = str(args.get("instance") or "").strip()
         slug = str(args.get("team") or "").strip().lower()
@@ -20345,8 +20363,22 @@ def tenant_org_apply(tid, op, args, who="root", role="root"):
             audit_tenant("tenant.org", tid, f"area {name}@{key}", "denied", who=who,
                          role=role, detail=bad)
             return False, bad
-        body = {"v": 1, "items": [{"kind": "area", "id": name, "title": title[:120],
-                                   "owner": owner, "visibility": "private"}]}
+        item = {"kind": "area", "id": name, "title": title[:120],
+                "owner": owner, "visibility": "private"}
+        # Stufe 3: a door that knows its people only by `sub` (the wiki)
+        # names the further fields it wants; others get none.
+        door, why = setup_call(key, cands[key], "GET", actor="oaap")
+        wants = [f for f in ((door or {}).get("area_fields") or []) if f in teams.AREA_FIELDS]
+        if "group" in wants and slug:
+            item["group"] = teams.group_path(slug)
+        if "owner_idp" in wants:
+            _rec, oidp, why = _org_owner(t, tid, owner)
+            if why:
+                audit_tenant("tenant.org", tid, f"area {name}@{key}", "denied", who=who,
+                             role=role, detail=why)
+                return False, f"{instance_name(key, cands[key])}: {why}"
+            item["owner_idp"] = oidp
+        body = {"v": 1, "items": [item]}
         doc, why = setup_call(key, cands[key], "POST", body=body, actor=who)
         res = ((doc or {}).get("results") or [{}])[0] if not why else {}
         result, note = res.get("result") or "refused", res.get("note") or why or "?"
@@ -35787,40 +35819,75 @@ def _authz_setup_groups(t, groups, accept):
     return True, msg
 
 
+def _tenant_realm_admin(t):
+    """(admin, space, connector, '') or (None, '', {}, why) -- the tenant's
+    own realm through a connector of this node, or why not."""
+    provider = idp.provider_of(t)
+    if not provider:
+        return None, "", {}, "this tenant has no provider, so no realm to make groups in"
+    name = provider.get("connector") or ""
+    conn = load_idp_connectors().get(name) if name else None
+    if not conn:
+        return None, "", {}, ("the provider of this tenant was not made by a connector "
+                              "of this node, so OAAP cannot make groups in it")
+    space = (provider.get("space")
+             or (idp.policy_of(t)["realm"] or {}).get("space") or "").strip()
+    if not space:
+        return None, "", {}, "the provider names no realm"
+    # The record of a connector and a realm is for a human to read; what
+    # binds a tenant to a provider is the issuer and nothing else. So the
+    # connector is used only when the issuer it would make for that realm
+    # IS the tenant's issuer.
+    expected = idp_admin.issuer_for(conn["kind"], conn["base_url"], space)
+    if (expected or "").rstrip("/") != (provider.get("issuer") or "").rstrip("/"):
+        return None, "", {}, (f"the connector '{name}' is at {conn['base_url']}, and "
+                              "the provider of this tenant is somewhere else "
+                              f"({provider.get('issuer')})")
+    admin = idp_admin.Admin(conn["kind"], conn["base_url"], conn["auth"],
+                            conn["admin_id"], conn["admin_secret"],
+                            auth_realm=conn.get("auth_realm", ""))
+    return admin, space, conn, ""
+
+
+def realm_team_owner(t, path, subject, out=print):
+    """RFC-0131 D9: (state, sentence) -- put a team's first owner into its
+    realm group once. 'made', 'present', 'none' (no way here) or 'failed'."""
+    admin, space, conn, why = _tenant_realm_admin(t)
+    if not admin:
+        return "none", why
+    bad = idp_admin.team_owner_refusal(conn["kind"], path, subject)
+    if bad:
+        return "none", bad
+    ok, got, msg = admin.add_team_owner(space, path, subject,
+                                        accept_version=conn.get("accept_version", ""))
+    for line in admin.trace:
+        out("  " + line)
+    if not ok:
+        return "failed", msg
+    return got.get("state") or "made", msg
+
+
+def _org_owner(t, tid, owner):
+    """(record, "<issuer> <sub>", why) of a team's owner in tenant `tid`."""
+    rec = teams.owner_record(_read_identity_users() or [], t.get("label") or "", owner,
+                             lambda u: resolve_tenant(u.get("tenant")) == tid)
+    provider = idp.provider_of(t)
+    value, why = teams.owner_idp(rec, idp.provider_key(provider) if provider else "")
+    return rec, value, why
+
+
 def realm_groups_ensure(t, groups, accept="", out=print):
     """(state, sentence, result) -- make realm group paths through the
     tenant's own connector, never dying. `state` is 'none' (this tenant has
     no way to have them made here), 'failed' (the connector answered, but
     not yes) or 'ok' (`result` names created and present). Shared by
     `oaap authz setup` and the page "Organisation" (RFC-0131 D8)."""
-    provider = idp.provider_of(t)
-    if not provider:
-        return "none", "this tenant has no provider, so no realm to make groups in", {}
-    name = provider.get("connector") or ""
-    conn = load_idp_connectors().get(name) if name else None
-    if not conn:
-        return "none", ("the provider of this tenant was not made by a connector "
-                        "of this node, so OAAP cannot make groups in it"), {}
-    kind = conn["kind"]
-    bad = idp_admin.groups_refusal(kind, groups)
+    admin, space, conn, why = _tenant_realm_admin(t)
+    if not admin:
+        return "none", why, {}
+    bad = idp_admin.groups_refusal(conn["kind"], groups)
     if bad:
         return "none", bad, {}
-    space = (provider.get("space")
-             or (idp.policy_of(t)["realm"] or {}).get("space") or "").strip()
-    if not space:
-        return "none", "the provider names no realm", {}
-    # The record of a connector and a realm is for a human to read; what
-    # binds a tenant to a provider is the issuer and nothing else. So the
-    # connector is used only when the issuer it would make for that realm
-    # IS the tenant's issuer.
-    expected = idp_admin.issuer_for(kind, conn["base_url"], space)
-    if (expected or "").rstrip("/") != (provider.get("issuer") or "").rstrip("/"):
-        return "none", (f"the connector '{name}' is at {conn['base_url']}, and "
-                        "the provider of this tenant is somewhere else "
-                        f"({provider.get('issuer')})"), {}
-    admin = idp_admin.Admin(kind, conn["base_url"], conn["auth"],
-                            conn["admin_id"], conn["admin_secret"],
-                            auth_realm=conn.get("auth_realm", ""))
     ok, got, msg = admin.ensure_groups(
         space, groups, accept_version=accept or conn.get("accept_version", ""))
     for line in admin.trace:

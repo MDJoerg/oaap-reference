@@ -38,6 +38,14 @@ A connector is these verbs and nothing else:
               `oaap_invited_by` and touches no other. Made when the
               server_admin turns the tenant's switch on, only ever
               disabled; `users` itself stays in `never`.
+    team_owner  RFC-0131 D9 (Jörg, 2026-12-05): the second narrow door.
+              When the tenant admin makes a team, the platform puts the
+              team's FIRST owner, once, into the team's realm group
+              `/Teams/<slug>` -- a person who exists, named by the subject
+              of their binding, in the tenant's own space. It adds one
+              membership and nothing else: no person is made or changed,
+              no other group is touched, nobody is ever taken out. Further
+              members are the tenant admin's, in the realm.
 
 The first four are required of any connector; `settings` and `export`
 are optional and declared, so a product that cannot do one says so
@@ -183,6 +191,10 @@ CONNECTOR_KINDS = {
                 "/admin/realms/{space}/clients/{uuid}/service-account-user",
             "user_client_roles":
                 "/admin/realms/{space}/users/{uuid}/role-mappings/clients/{client}",
+            # RFC-0131 D9 (verb `team_owner`): the groups of one person,
+            # and one membership. `{alias}` carries the group's id.
+            "user_groups": "/admin/realms/{space}/users/{uuid}/groups",
+            "user_group": "/admin/realms/{space}/users/{uuid}/groups/{alias}",
         },
         # The provider's own id of a space, in the space document. It
         # survives a new address and does NOT survive deleting and making
@@ -272,7 +284,7 @@ CONNECTOR_KINDS = {
         },
         "verbs": ("version", "space", "client", "issuer", "settings",
                   "export", "admin_group", "groups", "mail", "mcp_clients",
-                  "app_clients", "claims", "invited_users"),
+                  "app_clients", "claims", "invited_users", "team_owner"),
         # Empty since step 7, and left here on purpose: a connector
         # that grows a verb should have somewhere to name it first.
         "later": (),
@@ -293,7 +305,26 @@ REQUIRED_VERBS = ("version", "space", "client", "issuer")
 # What a connector MAY declare. A verb outside both lists is a typo
 # that would otherwise sit in the table looking like a capability.
 OPTIONAL_VERBS = ("settings", "export", "admin_group", "groups", "mail",
-                  "mcp_clients", "app_clients", "claims", "invited_users")
+                  "mcp_clients", "app_clients", "claims", "invited_users",
+                  "team_owner")
+
+# RFC-0131 D9: the only groups `team_owner` puts anybody into.
+TEAM_GROUP_ROOT = "Teams"
+
+
+def team_owner_refusal(kind, path, subject):
+    """Why `team_owner` may not be asked for this group and person, or ''."""
+    bad = verb_refusal(kind, "team_owner")
+    if bad:
+        return bad
+    segs = group_segments(path)
+    if not segs or len(segs) != 2 or segs[0] != TEAM_GROUP_ROOT:
+        return (f"'{path}' is not a team's group: the platform puts an owner "
+                f"only into /{TEAM_GROUP_ROOT}/<slug> (RFC-0131 D9)")
+    s = str(subject or "")
+    if not s or len(s) > 64 or not re.match(r"^[A-Za-z0-9-]+$", s):
+        return "the owner is named by the subject of their binding, and this is none"
+    return ""
 KNOWN_VERBS = REQUIRED_VERBS + OPTIONAL_VERBS
 
 # The switches of K7, in OAAP's words rather than any product's. The
@@ -3245,6 +3276,70 @@ class Admin:
                   "version": seen_version, "version_how": how, "space": space}
         return True, result, (f"{len(ids)} group path(s) exist in '{space}'; "
                               "OAAP created nobody to put in them")
+
+    def add_team_owner(self, space, path, subject, accept_version=""):
+        """RFC-0131 D9: put a team's first owner into its group, once.
+        (ok, result, sentence); result['state'] is 'made' or 'present'.
+
+        Order is the rule: version, the space, the person (one record by
+        its id -- a subject the space does not know is refused, nobody is
+        made), the group (it must exist: `ensure_groups` made it), what the
+        person is in already, and only then the one write. Read back.
+        """
+        self._space_now = space
+        bad = team_owner_refusal(self.kind, path, subject) or space_refusal(self.kind, space)
+        if bad:
+            return False, {}, bad
+        ok, msg = self.login()
+        if not ok:
+            return False, {}, msg
+        said, err = self.version()
+        if err:
+            return False, {}, err
+        how, bad = version_check(self.kind, said, accept_version)
+        if bad:
+            return False, {}, bad
+        exists, err = self.find_space(space)
+        if err:
+            return False, {}, err
+        if not exists:
+            return False, {}, f"there is no {self.decl['space_word']} '{space}' at {self.base}"
+        known = self.subject_known(space, subject)
+        if known is None:
+            return False, {}, self._not_ours(space, "read a person")
+        if not known:
+            return False, {}, (f"the owner is not a person of the {self.decl['space_word']} "
+                               f"'{space}' (no record for their subject); nobody was made")
+        segs = group_segments(path)
+        gid, err = self._resolve_group(space, segs)
+        if err:
+            return False, {}, err
+        if not gid:
+            return False, {}, f"the group '{path}' is not there; it is made with the team"
+        have, err = self._read_list(path_of(self.kind, "user_groups", space=space,
+                                            uuid=subject), "reading the person's groups")
+        if err:
+            return False, {}, err
+        if any(isinstance(g, dict) and g.get("id") == gid for g in have):
+            return True, {"state": "present", "group": path}, (
+                f"the owner is already in '{path}'")
+        status, _doc, err = self._call("PUT", path_of(self.kind, "user_group", space=space,
+                                                      uuid=subject, alias=gid))
+        if err:
+            return False, {}, err
+        if status == 403:
+            return False, {}, self._not_ours(space, "add a person to a group")
+        if status not in (200, 204):
+            return False, {}, f"adding the owner to '{path}' answered {status}"
+        have, err = self._read_list(path_of(self.kind, "user_groups", space=space,
+                                            uuid=subject), "reading the person's groups")
+        if err:
+            return False, {}, err
+        if not any(isinstance(g, dict) and g.get("id") == gid for g in have):
+            return False, {}, (f"the owner was added to '{path}' and the "
+                               f"{self.decl['space_word']} does not show it -- refusing to guess")
+        self._note(f"put the team's owner into '{path}'")
+        return True, {"state": "made", "group": path}, f"the owner is now in '{path}'"
 
     def admin_group(self, space, accept_version=""):
         """Prepare the administrator group. (ok, result, sentence).

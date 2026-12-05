@@ -75,6 +75,45 @@ def owner_login(label, owner):
     return o[len(label) + 1:] if label and o.startswith(label + ".") else o
 
 
+# RFC-0131 §9 Stufe 3: Felder, die eine Einrichtungstür über einen Bereich
+# zusätzlich haben will und in `area_fields` nennt. Nur diese schickt die
+# Plattform, und nur an die Tür, die sie nennt (Forgejo kennt keine und
+# weist unbekannte Felder ab).
+AREA_FIELDS = ("group", "owner_idp")
+
+
+def owner_record(users, label, owner, in_tenant):
+    """Der Datensatz der Person `owner` im Mandanten: `<mandant>.<name>`
+    (aus dem Realm) oder der Name selbst. `in_tenant(record)` sagt, ob der
+    Datensatz zu DIESEM Mandanten gehört -- ein gleichnamiger in einem
+    anderen Mandanten zählt nie."""
+    names = [f"{label}.{owner}", owner] if label else [owner]
+    for n in names:
+        for u in users or []:
+            if isinstance(u, dict) and u.get("username") == n and in_tenant(u):
+                return u
+    return None
+
+
+def owner_idp(record, provider_key):
+    """("<issuer> <sub>", "") der Bindung der Person am Anbieter des Mandanten,
+    sonst ("", Satz). Zugeordnet wird nie über Namen (RFC-0041 K4): eine Tür,
+    die ihre Personen nur über `sub` kennt, bekommt genau das."""
+    if not record:
+        return "", "Den Owner gibt es in diesem Mandanten nicht."
+    b = record.get("idp") or {}
+    provider, subject = str(b.get("provider") or ""), str(b.get("subject") or "")
+    if not provider or not subject:
+        return "", ("Der Owner hat sich noch nie über den Anmeldedienst des Mandanten "
+                    "angemeldet -- ohne diese Anmeldung kennt ihn das Produkt nicht.")
+    if provider != provider_key or not provider.startswith("oidc|"):
+        return "", "Der Owner ist an einem anderen Anmeldedienst angemeldet als der Mandant."
+    issuer = provider[len("oidc|"):]
+    if " " in issuer or " " in subject:
+        return "", "Die Anmeldung des Owners ist unlesbar."
+    return f"{issuer} {subject}", ""
+
+
 def area_name(label, slug=""):
     """Der Name im Produkt: der Mandant selbst oder `<mandant>-<kurzname>` (D5)."""
     return f"{label}-{slug}" if slug else label
