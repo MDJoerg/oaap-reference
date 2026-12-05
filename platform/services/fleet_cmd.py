@@ -50,7 +50,13 @@ JOURNAL_KEEP = 7 * 86400                    # ids seen (§2.2)
 STATES = ("accepted", "refused", "done", "failed")
 ID_RE = re.compile(r"^c-\d{8}-[0-9a-f]{8}$")
 NODE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,38}[a-z0-9]$")   # = metrics_sender
-FIELDS = ("id", "verb", "args", "scope", "node", "by", "issued", "expires", "nonce", "sig")
+FIELDS = ("id", "verb", "args", "scope", "node", "by", "issued", "expires", "nonce", "sig",
+          "role")
+# Stage 4: a command a tenant owner issued on the hub carries role
+# "tenant_admin" (signed). One the hub's server_admin issued carries no
+# role field -- so a node of stage 3 still takes it, and refuses the new
+# kind as "unbekannte Felder" (fail closed).
+OWNER_ROLE = "tenant_admin"
 
 
 class Refusal(Exception):
@@ -148,7 +154,26 @@ def scope_tenant(scope):
     return scope[7:] if scope.startswith("tenant:") else ""
 
 
-def make(node, verb, args, by, secret, now, ttl=TTL_DEFAULT, scope="node"):
+def owner_problem(verb, scope, role, tenants):
+    """Stage 4, the node's second list (§2.7): a tenant owner's command
+    only inside its tenant, and only a verb the node's operator opened for
+    that very tenant. '' when fine. `tenants` is {label: [verbs]}; the
+    hub's server_admin (no role) is not bound by it."""
+    if role in (None, ""):
+        return ""
+    if role != OWNER_ROLE:
+        return "Rolle unbekannt"
+    label = scope_tenant(scope)
+    if not label:
+        return "ein Kommando eines Mandanten-Besitzers braucht den Geltungsbereich des Mandanten"
+    if verb not in TENANT_VERBS:
+        return f"{verb} wirkt auf den ganzen Knoten -- nie im Geltungsbereich eines Mandanten"
+    if verb not in ((tenants or {}).get(label) or ()):
+        return f"{verb} ist für diesen Mandanten hier nicht freigegeben"
+    return ""
+
+
+def make(node, verb, args, by, secret, now, ttl=TTL_DEFAULT, scope="node", role=""):
     """A signed command. Refuses what the closed list does not have."""
     if not NODE_RE.match(node or ""):
         raise Refusal("Name des Knotens ungültig.")
@@ -163,11 +188,18 @@ def make(node, verb, args, by, secret, now, ttl=TTL_DEFAULT, scope="node"):
     bad = scope_problem(verb, scope, args)
     if bad:
         raise Refusal(bad)
+    if role:
+        # the hub does not know the node's list; it checks the rest
+        bad = owner_problem(verb, scope, role, {scope_tenant(scope): TENANT_VERBS})
+        if bad:
+            raise Refusal(bad)
     if not 60 <= int(ttl) <= TTL_MAX:
         raise Refusal("Ablauf: mindestens 1 Minute, höchstens 24 Stunden (D6).")
     cmd = {"id": new_id(now), "verb": verb, "args": args, "scope": scope, "node": node,
            "by": str(by or "?")[:120], "issued": iso(now), "expires": iso(now + int(ttl)),
            "nonce": secrets.token_hex(8)}
+    if role:
+        cmd["role"] = role
     cmd["sig"] = signature(cmd, secret)
     return cmd
 
@@ -204,7 +236,7 @@ def answer_topic(root, node, cid):
     return f"{root}/{node}/cmd/{cid}"
 
 
-def judge(cmd, topic, node, secret, now, seen, accept):
+def judge(cmd, topic, node, secret, now, seen, accept, tenants=None):
     """The node's verdict on one received command.
 
     -> (state, reason) with state "accepted" or "refused" -- or (None, why)
@@ -245,6 +277,9 @@ def judge(cmd, topic, node, secret, now, seen, accept):
     if bad:
         return "refused", bad
     bad = scope_problem(verb, cmd.get("scope"), args)
+    if bad:
+        return "refused", bad
+    bad = owner_problem(verb, cmd.get("scope"), cmd.get("role"), tenants)
     if bad:
         return "refused", bad
     if verb not in BUILT:
@@ -293,7 +328,7 @@ def view(sent, answers, now):
         else:
             st = "wartet" if now <= exp + SKEW else "keine Antwort"
         rows.append({**{k: c.get(k) for k in ("id", "node", "verb", "by", "issued", "expires",
-                                              "entry", "args", "scope")},
+                                              "entry", "args", "scope", "role", "for")},
                      "state": st, "text": a.get("text", ""), "at": a.get("at", ""),
                      "data": a.get("data")})
     return rows

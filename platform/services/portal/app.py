@@ -19494,7 +19494,7 @@ def fleet_page():
                 is_server_admin=role == "server_admin",
                 job=_build_job_note(mine, role, request.args.get("job", "")),
                 error=request.args.get("err"),
-                **_cmd_page_ctx(role == "server_admin"),
+                **_cmd_page_ctx(role, mine),
                 **_pair_page_ctx(request.args.get("job", "") if role == "server_admin" else ""))
 
 
@@ -20158,6 +20158,39 @@ FLEET_CMD_BODY = """
   <p class="muted">„keine Antwort“ heißt: bis zum Ablauf kam nichts zurück — das ist keine Ablehnung.
   Die Seite zeigt den Stand der letzten Minute; neu laden zeigt Neues.</p>
   {% endif %}
+
+  <h3>Mandanten-Besitzer auf dieser Zentrale</h3>
+  <p class="muted">Der Mandanten-Admin eines Mandanten <em>dieser</em> Zentrale darf an einen
+  verknüpften Mandanten eines Knotens senden: Mandant sichern und die Instanzbefehle, immer nur
+  innerhalb dieses Mandanten. Was der Knoten davon annimmt, entscheidet sein Betreiber.</p>
+  {% if cv.hub.links %}
+  <table class="list">
+    <thead><tr><th>Mandant hier</th><th>Knoten</th><th>Mandant dort</th><th>dort frei</th><th></th></tr></thead>
+    <tbody>
+    {% for l in cv.hub.links %}
+    {% set nd = cv.hub.nodes | selectattr("name", "equalto", l.node) | first %}
+    <tr><td>{{ l.for_label or l["for"] }}</td><td>{{ l.node }}</td><td>{{ l.tenant }}</td>
+      <td>{% set fr = ((nd.tenants or {}).get(l.tenant) if nd else none) or [] %}{% if fr %}{% for v in fr %}{{ cmd_text[v] }}{{ ", " if not loop.last }}{% endfor %}{% else %}<span class="muted">nichts (der Knoten hat nichts freigegeben)</span>{% endif %}</td>
+      <td><form method="post" action="/flotte/kommando" onsubmit="return confirm('Verknüpfung lösen?');">
+        <input type="hidden" name="op" value="unlink"><input type="hidden" name="for" value="{{ l.for_label }}">
+        <input type="hidden" name="node" value="{{ l.node }}"><input type="hidden" name="tenant" value="{{ l.tenant }}">
+        <button>lösen</button></form></td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+  <details><summary>Verknüpfen</summary>
+  <form method="post" action="/flotte/kommando">
+    <input type="hidden" name="op" value="link">
+    <p><label>Mandant hier <select name="for">
+      {% for t in cmd_hub_tenants %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
+    </select></label>
+    <label>Knoten <select name="node">
+      {% for n in cv.hub.nodes %}<option value="{{ n.name }}">{{ n.name }}</option>{% endfor %}
+    </select></label>
+    <label>Mandant dort (Kürzel) <input name="tenant" maxlength="31" required></label></p>
+    <button>Verknüpfen</button>
+  </form></details>
   {% endif %}
 
   <h3>Was dieser Knoten von seiner Zentrale annimmt</h3>
@@ -20173,6 +20206,27 @@ FLEET_CMD_BODY = """
       <button>{{ "nicht mehr annehmen" if v in cv.node.accept else "annehmen" }}</button></form></td></tr>
   {% endfor %}
   </tbody></table>
+  <h3>Für Mandanten-Besitzer freigegeben</h3>
+  <p class="muted">Was der Besitzer eines Mandanten über seine Zentrale selbst auslösen darf —
+  nur innerhalb seines Mandanten, und nur, was oben auch angenommen ist.</p>
+  {% if cv.node.tenants %}
+  <table class="list"><tbody>
+  {% for ten, verbs in cv.node.tenants | dictsort %}
+  <tr><td><strong>{{ ten }}</strong></td><td>{% for v in verbs %}{{ cmd_text[v] }}{% if v not in cv.node.accept %} <span class="err">(oben nicht angenommen)</span>{% endif %}{{ ", " if not loop.last }}{% endfor %}</td></tr>
+  {% endfor %}
+  </tbody></table>
+  {% endif %}
+  <details><summary>Freigeben oder sperren</summary>
+  <form method="post" action="/flotte/kommando">
+    <p><label>Mandant <select name="tenant">
+      {% for t in cmd_hub_tenants %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
+    </select></label>
+    <label>Kommando <select name="verb">
+      {% for v in cmd_tenant_verbs %}<option value="{{ v }}">{{ cmd_text[v] }}</option>{% endfor %}
+    </select></label></p>
+    <button name="op" value="tenant-accept">freigeben</button>
+    <button name="op" value="tenant-refuse">sperren</button>
+  </form></details>
   {% if cv.node.log %}
   <details><summary>Zuletzt empfangen</summary>
   <table class="list"><tbody>
@@ -20194,11 +20248,91 @@ FLEET_CMD_BODY = """
 """
 
 
-def _cmd_page_ctx(is_server_admin):
-    cv = _read_json(FLEET_CMD_VIEW) if is_server_admin else None
-    return {"cv": cv if isinstance(cv, dict) else None, "cmd_text": CMD_VERB_TEXT,
+FLEET_SVC_BODY = """
+{% if svc %}
+<div class="card" id="service">
+  <h2>Service auf anderen Knoten</h2>
+  <p class="muted">Ihr Mandant ist mit einem Mandanten auf einem anderen Knoten verknüpft. Von hier
+  lösen Sie dort aus, was dessen Betreiber freigegeben hat — immer nur innerhalb dieses Mandanten.
+  Die Antwort kommt nachgereicht; neu laden zeigt sie.</p>
+  {% for l in svc.links %}
+  <h3>{{ l.tenant }} auf {{ l.node }}</h3>
+  {% if not l.verbs %}
+  <p class="muted">Der Knoten hat für diesen Mandanten noch nichts freigegeben{% if l.seen is none %} (oder noch nichts gemeldet){% endif %}.</p>
+  {% else %}
+  {% if "backup.tenant" in l.verbs %}
+  <form method="post" action="/flotte/kommando" style="display:inline" onsubmit="return confirm('{{ l.tenant }} auf {{ l.node }} jetzt sichern?');">
+    <input type="hidden" name="op" value="service"><input type="hidden" name="node" value="{{ l.node }}">
+    <input type="hidden" name="tenant" value="{{ l.tenant }}"><input type="hidden" name="verb" value="backup.tenant">
+    <button title="{{ cmd_help['backup.tenant'] }}">Mandant sichern</button>
+  </form>
+  {% endif %}
+  {% set iv = l.verbs | reject("equalto", "backup.tenant") | list %}
+  {% if iv %}
+  <form method="post" action="/flotte/kommando" onsubmit="return confirm('Kommando an {{ l.node }} senden?');">
+    <input type="hidden" name="op" value="service"><input type="hidden" name="node" value="{{ l.node }}">
+    <input type="hidden" name="tenant" value="{{ l.tenant }}">
+    <p><label>Instanz <input name="instance" maxlength="100" required></label>
+    <label>Kommando <select name="verb">
+      {% for v in iv %}<option value="{{ v }}">{{ cmd_text[v] }}</option>{% endfor %}
+    </select></label>
+    <button>Senden</button></p>
+  </form>
+  {% endif %}
+  {% endif %}
+  {% endfor %}
+  {% if svc.rows %}
+  <h3>Zuletzt gesendet</h3>
+  <table class="list">
+    <thead><tr><th>gesendet</th><th>von</th><th>Knoten</th><th>Kommando</th><th>Stand</th><th>Antwort</th></tr></thead>
+    <tbody>
+    {% for r in svc.rows %}
+    <tr><td>{{ r.issued }}</td><td>{{ (r.by or "").split(" (")[0] }}</td><td>{{ r.node }}</td>
+      <td>{{ cmd_text.get(r.verb, r.verb) }} <strong>{{ (r.args or {}).get("instance") or (r.args or {}).get("tenant") or "" }}</strong></td>
+      <td class="{{ 'ok' if r.state == 'done' else 'err' if r.state in ['failed', 'refused', 'keine Antwort'] else 'muted' }}">{{ cmd_state.get(r.state, r.state) }}</td>
+      <td>{{ r.text }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>
+{% endif %}
+"""
+
+
+def _cmd_service_view(cv, mine):
+    """Stage 4: what the tenant owner's card shows -- only this tenant's
+    links and only the commands sent for this tenant. The view file holds
+    every tenant's; the filter is here, on the server, never in the page."""
+    hub = (cv or {}).get("hub") if isinstance(cv, dict) else None
+    if not mine or not isinstance(hub, dict):
+        return None
+    nodes = {n.get("name"): n for n in hub.get("nodes") or [] if isinstance(n, dict)}
+    links = []
+    for x in hub.get("links") or []:
+        if not isinstance(x, dict) or x.get("for") != mine:
+            continue
+        n = nodes.get(x.get("node")) or {}
+        acc = n.get("accepts")
+        fr = (n.get("tenants") or {}).get(x.get("tenant")) or []
+        links.append({"node": x.get("node"), "tenant": x.get("tenant"), "seen": acc,
+                      "verbs": [v for v in CMD_TENANT_VERBS if v in fr and v in (acc or [])]})
+    if not links:
+        return None
+    rows = [r for r in hub.get("rows") or [] if isinstance(r, dict) and r.get("for") == mine]
+    return {"links": links, "rows": rows[:30]}
+
+
+def _cmd_page_ctx(role, mine=""):
+    cv = _read_json(FLEET_CMD_VIEW) if role in ("server_admin", "tenant_admin") else None
+    cv = cv if isinstance(cv, dict) else None
+    svc = _cmd_service_view(cv, mine) if role == "tenant_admin" else None
+    return {"cv": cv if role == "server_admin" else None, "svc": svc,
+            "cmd_text": CMD_VERB_TEXT,
             "cmd_help": CMD_VERB_HELP, "cmd_state": CMD_STATE_TEXT,
-            "cmd_verbs": list(CMD_VERB_TEXT), "cmd_tenant_verbs": list(CMD_TENANT_VERBS)}
+            "cmd_verbs": list(CMD_VERB_TEXT), "cmd_tenant_verbs": list(CMD_TENANT_VERBS),
+            "cmd_hub_tenants": sorted(t.get("label", "") for t in load_tenants().values()
+                                      if t.get("label")) if role == "server_admin" else []}
 
 
 @app.post("/flotte/kommando")
@@ -20209,12 +20343,33 @@ def fleet_command_act():
     if not _same_origin():
         return "Zugriff verweigert: fremde Herkunft.", 403
     role, mine = caller_scope()
-    if role != "server_admin":
-        return "Zugriff verweigert: Kommandos sind Sache des Server-Admins.", 403
     op = request.form.get("op", "")
     verb = (request.form.get("verb") or "").strip()[:40]
+    if role == "tenant_admin" and op == "service":
+        # stage 4: the host checks the link of the ACTOR's tenant and fixes
+        # the scope to it; node and tenant here only pick among the links
+        if verb not in CMD_TENANT_VERBS:
+            return redirect("/flotte?err=" + quote("Dieses Kommando gibt es nicht.")
+                            + "#service", code=303)
+        args = {"node": (request.form.get("node") or "").strip().lower()[:40], "verb": verb,
+                "tenant": (request.form.get("tenant") or "").strip().lower()[:31],
+                "instance": (request.form.get("instance") or "").strip()[:100]}
+        rid = management_api.enqueue(mine, role, op, args, action="fleet-command")
+        return redirect(f"/flotte?job={rid}#service", code=303)
+    if role != "server_admin":
+        return "Zugriff verweigert: Kommandos sind Sache des Server-Admins.", 403
+    if op in ("link", "unlink"):
+        args = {"for": (request.form.get("for") or "").strip().lower()[:31],
+                "node": (request.form.get("node") or "").strip().lower()[:40],
+                "tenant": (request.form.get("tenant") or "").strip().lower()[:31]}
+        rid = management_api.enqueue(mine, role, op, args, action="fleet-command")
+        return redirect(f"/flotte?job={rid}#kommandos", code=303)
     if verb not in CMD_VERB_TEXT:
         return redirect("/flotte?err=" + quote("Dieses Kommando gibt es nicht."), code=303)
+    if op in ("tenant-accept", "tenant-refuse"):
+        args = {"verb": verb, "tenant": (request.form.get("tenant") or "").strip().lower()[:31]}
+        rid = management_api.enqueue(mine, role, op, args, action="fleet-command")
+        return redirect(f"/flotte?job={rid}#kommandos", code=303)
     if op == "send":
         args = {"node": (request.form.get("node") or "").strip().lower()[:40], "verb": verb}
         if verb == "reboot.plan":
@@ -20242,7 +20397,8 @@ def fleet_command_act():
 
 _FLEET_FIRST_CARD = '<div class="card">\n  <h2>Was der Knoten über'
 assert FLEET_BODY.count(_FLEET_FIRST_CARD) == 1
-FLEET_BODY = FLEET_BODY.replace(_FLEET_FIRST_CARD, FLEET_PAIR_BODY + FLEET_CMD_BODY + _FLEET_FIRST_CARD)
+FLEET_BODY = FLEET_BODY.replace(_FLEET_FIRST_CARD, FLEET_PAIR_BODY + FLEET_CMD_BODY
+                                + FLEET_SVC_BODY + _FLEET_FIRST_CARD)
 
 
 @app.get("/tenant/egress")

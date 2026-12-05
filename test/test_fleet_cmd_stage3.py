@@ -243,7 +243,8 @@ try:
        not any(ICMD["by"] in str(x) or "server_admin, hub" in str(x) for x in sr))
     job = json.load(open(os.path.join(a.FLEET_CMD_RUNS, ICMD["id"] + ".job"), encoding="utf-8"))
     ok("Auftragsdatei: Verb, Instanz, Person", job == {"id": ICMD["id"], "verb": "instance.restart",
-                                                      "instance": "vuebung-wiki", "by": ICMD["by"]}, job)
+                                                      "instance": "vuebung-wiki", "by": ICMD["by"],
+                                                      "role": "server_admin"}, job)
     ok("später (Later), Frist 30 Minuten", isinstance(res, ms.Later) and res.within == 1800
        and res.wait["kind"] == "unit", vars(res))
     ok("läuft noch: kein Ergebnis", a._fleet_cmd_follow("instance.restart", res.wait, NOW + 5) is None)

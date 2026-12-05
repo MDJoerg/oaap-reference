@@ -37904,10 +37904,18 @@ def _fleet_cmd_scope(cmd):
     return ""
 
 
+def _fleet_cmd_role(cmd):
+    """The role a command acts in on this node: the hub's server_admin, or
+    (stage 4) a tenant owner on the hub -- then the tenant's log says so."""
+    import fleet_cmd
+    return fleet_cmd.OWNER_ROLE if (cmd or {}).get("role") == fleet_cmd.OWNER_ROLE \
+        else "server_admin"
+
+
 def _fleet_cmd_tenant_audit(tid, cmd, detail):
     """A tenant verb also in that tenant's own log (§2.6, RFC-0022 1.7)."""
     audit_tenant("fleet.command", tid, subject=str((cmd.get("args") or {}).get("instance", "")),
-                 who=str(cmd.get("by") or "hub")[:160], role="server_admin",
+                 who=str(cmd.get("by") or "hub")[:160], role=_fleet_cmd_role(cmd),
                  detail=f"{cmd.get('verb')} -- Kommando {cmd.get('id')} der Zentrale: {detail}"[:300])
 
 
@@ -37986,7 +37994,8 @@ def _fleet_cmd_instance(args, cmd, now):
             pass
     _write_json_private(os.path.join(FLEET_CMD_RUNS, cid + ".job"),
                         {"id": cid, "verb": verb, "instance": name,
-                         "by": str(cmd.get("by") or "hub")[:120]})
+                         "by": str(cmd.get("by") or "hub")[:120],
+                         "role": _fleet_cmd_role(cmd)})
     argv = [sys.executable, os.path.abspath(__file__), "fleet", "command", "run", cid]
     unit = FLEET_CMD_UNIT + cid
     if shutil.which("systemd-run"):
@@ -38046,6 +38055,7 @@ def fleet_command_run(cid):
     job = _read_json_file(os.path.join(FLEET_CMD_RUNS, cid + ".job")) or {}
     verb, name = str(job.get("verb") or ""), str(job.get("instance") or "")
     who = f"{job.get('by') or 'hub'} -- Kommando {cid}"[:200]
+    role = _fleet_cmd_role(job)
     state, text = "failed", ""
     try:
         if verb not in FLEET_CMD_INSTANCE_VERBS:
@@ -38054,11 +38064,11 @@ def fleet_command_run(cid):
         if not inst:
             raise DiagnoseRefused(f"Instanz {name} gibt es nicht mehr")
         if verb == "instance.restart":
-            text = restart_instance(name, inst, who=who, role="server_admin")
+            text = restart_instance(name, inst, who=who, role=role)
         elif verb == "instance.standby":
-            text = standby_instance(name, inst, who=who, role="server_admin")
+            text = standby_instance(name, inst, who=who, role=role)
         else:
-            text = wake_instance(name, inst, who=who, role="server_admin")
+            text = wake_instance(name, inst, who=who, role=role)
         state = "failed" if "did not answer" in text else "done"
         text = f"{name}: {text}"
     except SystemExit:
@@ -38074,7 +38084,7 @@ def fleet_command_run(cid):
             audit_tenant({"instance.restart": "instance.restarted",
                           "instance.standby": "instance.standby",
                           "instance.wake": "instance.wake"}.get(verb, "fleet.command"),
-                         tid, subject=name, result="denied", who=who, role="server_admin",
+                         tid, subject=name, result="denied", who=who, role=role,
                          detail=text[:300])
     _write_json_private(os.path.join(FLEET_CMD_RUNS, cid + ".json"),
                         {"id": cid, "state": state, "text": text[:280],
@@ -38091,7 +38101,51 @@ def fleet_cmd_actions():
     return acts
 
 
-def fleet_command_send(node, verb, ttl, now=None, via="", args=None, scope="node"):
+# Stage 4 (RFC-0089 §2.7, D7): who may issue a tenant command on the hub.
+# A tenant owner is a person with the role tenant_admin of a tenant ON THE
+# HUB; the hub's server_admin links that hub tenant to a tenant label on a
+# node. No new identity: the hub's own login and roles, its own tenant
+# object (RFC-0088) as the anchor.
+FLEET_CMD_LINKS = os.path.join(FLEET_DIR, "command-links.json")   # [{for, node, tenant, ...}]
+
+
+def fleet_command_links(for_tid=None):
+    out = [x for x in (_read_json_file(FLEET_CMD_LINKS) or []) if isinstance(x, dict)]
+    return [x for x in out if for_tid is None or x.get("for") == for_tid]
+
+
+def fleet_command_link(hub_label, node, tenant, on, by=""):
+    """Link (or unlink) a hub tenant to a tenant on a node -> the hub
+    tenant's links. Refused: an unknown hub tenant, a node without a key."""
+    import fleet_cmd
+    tid, _t = tenant_by_label(hub_label, include_former=False)
+    if not tid:
+        die(f"no tenant '{hub_label}' on this hub")
+    tenant = (tenant or "").strip().lower()
+    if not fleet_cmd.LABEL_RE.match(tenant):
+        die("the tenant's label on the node (lower case, digits, hyphen)")
+    keys = _read_json_file(FLEET_CMD_KEYS) or {}
+    if on and node not in keys:
+        die(f"no command key for '{node}' on this hub")
+    have = fleet_command_links()
+    rest = [x for x in have if not (x.get("for") == tid and x.get("node") == node
+                                    and x.get("tenant") == tenant)]
+    if on:
+        rest.append({"for": tid, "node": node, "tenant": tenant,
+                     "added": _iso_now(), "by": str(by or _dest_who())[:80]})
+    elif len(rest) == len(have):
+        die(f"'{hub_label}' was not linked to {tenant} on {node}")
+    _write_json_private(FLEET_CMD_LINKS, rest)
+    audit_fleet({"event": "command.link" if on else "command.unlink", "for": hub_label,
+                 "node": node, "tenant": tenant, "by": by or _dest_who()})
+    return fleet_command_links(tid)
+
+
+def fleet_command_send(node, verb, ttl, now=None, via="", args=None, scope="node",
+                       owner_for=""):
+    """`owner_for` (stage 4): the hub tenant whose tenant_admin issues
+    this -- then the command carries role tenant_admin, and the node holds
+    it to its list for that tenant."""
     import fleet_cmd
     now = int(now or time.time())
     keys = _read_json_file(FLEET_CMD_KEYS) or {}
@@ -38105,9 +38159,14 @@ def fleet_command_send(node, verb, ttl, now=None, via="", args=None, scope="node
         die(f"this hub has never heard of '{node}' (oaap fleet hub show); "
             "--via <entry> names the way")
     me = fleet_node_name()
+    if owner_for:
+        by = f"{_dest_who()} (tenant_admin {tenant_label(owner_for)}, hub {me})"
+    else:
+        by = f"{_dest_who()} (server_admin, hub {me})"
     try:
-        cmd = fleet_cmd.make(node, verb, args or {}, f"{_dest_who()} (server_admin, hub {me})",
-                             secret, now, ttl, scope=scope or "node")
+        cmd = fleet_cmd.make(node, verb, args or {}, by, secret, now, ttl,
+                             scope=scope or "node",
+                             role=fleet_cmd.OWNER_ROLE if owner_for else "")
     except fleet_cmd.Refusal as exc:
         die(str(exc))
     key = _read_platform_env("BROKER_COMMAND_KEY")
@@ -38127,11 +38186,19 @@ def fleet_command_send(node, verb, ttl, now=None, via="", args=None, scope="node
     finally:
         client.close()
     sent = _read_json_file(FLEET_CMD_SENT) or []
-    sent.append({**{k: v for k, v in cmd.items() if k not in ("sig", "nonce")}, "entry": entry})
+    sent.append({**{k: v for k, v in cmd.items() if k not in ("sig", "nonce")}, "entry": entry,
+                 **({"for": owner_for} if owner_for else {})})
     _write_json_private(FLEET_CMD_SENT, sent[-FLEET_CMD_KEEP:])
     audit_fleet({"event": "command.send", "id": cmd["id"], "node": node, "verb": verb,
                  "args": cmd["args"], "scope": cmd["scope"],
+                 **({"role": cmd["role"]} if cmd.get("role") else {}),
                  "entry": entry, "by": cmd["by"], "expires": cmd["expires"]})
+    if owner_for:
+        # the hub tenant's own log too: its person sent it (RFC-0022 1.7)
+        audit_tenant("fleet.command", owner_for, subject=str(cmd["args"].get("instance")
+                                                             or cmd["args"].get("tenant") or ""),
+                     who=_dest_who(), role=fleet_cmd.OWNER_ROLE,
+                     detail=f"{verb} an {node} ({cmd['scope']}) gesendet, Kommando {cmd['id']}")
     return cmd, entry
 
 
@@ -38168,6 +38235,7 @@ def fleet_command_view_write(now=None):
     have = metrics_sender.load_command(METRICS_SENDER_DIR)
     node = {"on": bool(have), "since": (have or {}).get("since", ""),
             "accept": (have or {}).get("accept", []),
+            "tenants": (have or {}).get("tenants") or {},
             "log": [{k: r.get(k, "") for k in ("at", "id", "verb", "by", "verdict", "why",
                                                  "answer", "text")}
                     for r in metrics_sender.command_log(METRICS_SENDER_DIR, 8)][::-1],
@@ -38182,14 +38250,21 @@ def fleet_command_view_write(now=None):
             if n.get("name") in keys and int(n.get("rx") or 0) >= seen.get(
                     n.get("name"), {}).get("rx", -1):
                 seen[n["name"]] = {"rx": int(n.get("rx") or 0), "via": n.get("via") or "",
-                                   "accepts": (n.get("alive") or {}).get("commands")}
+                                   "accepts": (n.get("alive") or {}).get("commands"),
+                                   "tenants": (n.get("alive") or {}).get("command_tenants")
+                                   or {}}
         hub = {"nodes": [{"name": name, "added": (k or {}).get("added", ""),
                           "via": (seen.get(name) or {}).get("via", ""),
                           "seen": fleet_cmd.iso(seen[name]["rx"]) if seen.get(name, {}).get("rx")
                           else "",
-                          "accepts": (seen.get(name) or {}).get("accepts")}
+                          "accepts": (seen.get(name) or {}).get("accepts"),
+                          "tenants": (seen.get(name) or {}).get("tenants") or {}}
                          for name, k in sorted(keys.items())],
-               "rows": fleet_command_rows(now=now)[-30:][::-1]}
+               "links": [{**x, "for_label": tenant_label(x.get("for"))}
+                         for x in fleet_command_links()],
+               # the newest per hub tenant too: a tenant owner's own list
+               # must not be pushed out by the operator's traffic
+               "rows": fleet_command_rows(now=now)[-200:][::-1]}
     view = {"written": fleet_cmd.iso(now), "me": fleet_node_name(),
             "verbs": {v: list(a) for v, a in fleet_cmd.VERBS.items()},
             "default": list(fleet_cmd.DEFAULT_ACCEPT), "node": node, "hub": hub}
@@ -38202,17 +38277,68 @@ def fleet_command_view_write(now=None):
     return view
 
 
-def fleet_command_job(req, role, actor):
-    """The page "Flotte", card "Kommandos" (server_admin only) -> (ok, sentence).
-    Hub: send a verb to a node. Node: accept or refuse a verb (§2.4).
+def _fleet_command_service(a, tenant):
+    """Stage 4: a tenant owner's command from the card "Service". The link
+    names node and tenant; the scope is ALWAYS that tenant -- never taken
+    from the form."""
+    import fleet_cmd
+    node, label = str(a.get("node") or ""), str(a.get("tenant") or "")
+    verb = str(a.get("verb") or "")
+    if not tenant or not any(x.get("node") == node and x.get("tenant") == label
+                             for x in fleet_command_links(tenant)):
+        return False, "Dieser Mandant ist mit diesem Knoten nicht verknüpft."
+    if verb not in fleet_cmd.TENANT_VERBS:
+        return False, f"„{verb}“ kann ein Mandanten-Besitzer nicht senden."
+    cargs = fleet_command_args(verb, tenant=label if verb == "backup.tenant" else "",
+                               instance=str(a.get("instance") or "")
+                               if verb != "backup.tenant" else "")
+    cmd, _entry = fleet_command_send(node, verb, fleet_cmd.TTL_DEFAULT, args=cargs,
+                                     scope=f"tenant:{label}", owner_for=tenant)
+    return True, (f"An {node} gesendet, Nummer {cmd['id']}; die Antwort steht in der "
+                  "Liste, sobald sie kommt (meist binnen ein bis zwei Minuten).")
+
+
+def fleet_command_job(req, role, actor, tenant=""):
+    """The page "Flotte", card "Kommandos" -> (ok, sentence).
+    Hub: send a verb to a node; link a hub tenant to a node's tenant.
+    Node: accept or refuse a verb (§2.4), for the hub or for one tenant's
+    owner. A tenant_admin only sends from the card "Service" (stage 4).
     Enabling and carrying the key stay at the command line: the key text
     holds the secret and is never on a page."""
     import fleet_cmd
-    if role != "server_admin":
-        return False, "Kommandos sind Sache des Server-Admins."
     op = str(req.get("op") or "")
     a = req.get("args") if isinstance(req.get("args"), dict) else {}
+    if role == fleet_cmd.OWNER_ROLE and op == "service":
+        try:
+            return _fleet_command_service(a, tenant)
+        except SystemExit:
+            return False, LAST_DIE or "abgelehnt"
+        finally:
+            try:
+                fleet_command_view_write()
+            except Exception:  # noqa: BLE001 -- the next minute writes it
+                pass
+    if role != "server_admin":
+        return False, "Kommandos sind Sache des Server-Admins."
     try:
+        if op in ("link", "unlink"):
+            links = fleet_command_link(str(a.get("for") or ""), str(a.get("node") or ""),
+                                       str(a.get("tenant") or ""), op == "link", actor)
+            return True, (f"{'Verknüpft' if op == 'link' else 'Gelöst'}. "
+                          f"{a.get('for')} hat jetzt {len(links)} Verknüpfung(en).")
+        if op in ("tenant-accept", "tenant-refuse"):
+            verb, label = str(a.get("verb") or ""), str(a.get("tenant") or "").lower()
+            tid, _t = tenant_by_label(label, include_former=False)
+            if not tid:
+                return False, f"Mandant {label} gibt es auf diesem Knoten nicht."
+            acc = metrics_sender.set_tenant_accept(METRICS_SENDER_DIR, label, verb,
+                                                   op == "tenant-accept")
+            audit_fleet({"event": f"command.{op}", "verb": verb, "tenant": label,
+                         "accept": acc, "by": actor})
+            audit_tenant("fleet.command", tid, who=actor or "portal", role="server_admin",
+                         detail=(f"{verb} für den Besitzer über die Zentrale "
+                                 f"{'freigegeben' if op == 'tenant-accept' else 'gesperrt'}"))
+            return True, (f"Für {label} frei: " + (", ".join(acc) or "(nichts)") + ".")
         if op == "send":
             node, verb = str(a.get("node") or ""), str(a.get("verb") or "")
             if verb not in fleet_cmd.VERBS:
@@ -38285,6 +38411,27 @@ def cmd_fleet_command(args):
         except metrics_sender.ConfigError as exc:
             die(str(exc))
         return
+    if act in ("accept", "refuse") and (getattr(args, "tenant", "") or ""):
+        # stage 4: open a tenant verb for one tenant's owner on the hub
+        ten = args.tenant.strip().lower()
+        tid, _t = tenant_by_label(ten, include_former=False)
+        if not tid:
+            die(f"no tenant '{ten}' on this node")
+        try:
+            acc = metrics_sender.set_tenant_accept(METRICS_SENDER_DIR, ten, label,
+                                                   act == "accept")
+        except metrics_sender.ConfigError as exc:
+            die(str(exc))
+        audit_fleet({"event": f"command.tenant-{act}", "verb": label, "tenant": ten,
+                     "accept": acc})
+        audit_tenant("fleet.command", tid, who=_dest_who(), role="server_admin",
+                     detail=(f"{label} für den Besitzer über die Zentrale "
+                             f"{'freigegeben' if act == 'accept' else 'gesperrt'}"))
+        print(f"Open for {ten}'s owner: {', '.join(acc) or '(none)'}."
+              + ("" if label in (metrics_sender.load_command(METRICS_SENDER_DIR) or {}).get(
+                  "accept", []) else f" Note: '{label}' is not accepted from the hub at all "
+                 f"('oaap fleet command accept {label}')."))
+        return
     if act in ("accept", "refuse"):
         try:
             acc = metrics_sender.set_accept(METRICS_SENDER_DIR, label, act == "accept")
@@ -38292,6 +38439,16 @@ def cmd_fleet_command(args):
             die(str(exc))
         audit_fleet({"event": f"command.{act}", "verb": label, "accept": acc})
         print(f"Accepted now: {', '.join(acc) or '(none)'}.")
+        return
+    if act in ("link", "unlink"):
+        hub_label = (getattr(args, "cmd_for", "") or "").strip().lower()
+        if not label or not hub_label or not (getattr(args, "tenant", "") or ""):
+            die("fleet command link|unlink <node> --tenant <label on the node> "
+                "--for <tenant on this hub>")
+        links = fleet_command_link(hub_label, label, args.tenant, act == "link")
+        print(f"{'Linked' if act == 'link' else 'Unlinked'}. The tenant_admin of '{hub_label}' "
+              "may now send to: " + (", ".join(f"{x['tenant']} on {x['node']}" for x in links)
+                                     or "(nothing)") + ".")
         return
     if act == "disable":
         gone = metrics_sender.disable_command(METRICS_SENDER_DIR)
@@ -38357,6 +38514,8 @@ def cmd_fleet_command(args):
             print("This node: " + (f"commands on since {have['since']}, accepted: "
                                    f"{', '.join(have['accept']) or '(none)'}" if have
                                    else "commands off ('oaap fleet command enable')"))
+            for ten, verbs in sorted(((have or {}).get("tenants") or {}).items()):
+                print(f"  open for {ten}'s owner: {', '.join(verbs)}")
             log = metrics_sender.command_log(METRICS_SENDER_DIR, 10)
             for r in log:
                 print(f"  {r.get('at')}  {r.get('id') or '-':<20} {r.get('verb') or '-':<12} "
@@ -38365,11 +38524,15 @@ def cmd_fleet_command(args):
             keys = _read_json_file(FLEET_CMD_KEYS) or {}
             if keys:
                 print("As hub: command keys for " + ", ".join(sorted(keys)) + ".")
+            for x in fleet_command_links():
+                print(f"  linked: tenant_admin of {tenant_label(x.get('for'))} -> "
+                      f"{x.get('tenant')} on {x.get('node')}")
             return
         _fleet_command_print(fleet_command_rows(label))
         return
-    die("fleet command: enable | show | accept <verb> | refuse <verb> | key | disable "
-        "| add | send <node> <verb> | list [<node>]")
+    die("fleet command: enable | show | accept <verb> [--tenant <t>] | refuse <verb> "
+        "[--tenant <t>] | key | disable | add | send <node> <verb> | list [<node>] "
+        "| link|unlink <node> --tenant <t> --for <hub tenant>")
 
 
 def cmd_fleet(args):
@@ -45070,7 +45233,7 @@ def cmd_process_deploys(_args):
         elif action == "fleet-command":
             # RFC-0089 stage 2: the card "Kommandos" on the page "Flotte";
             # the role from the ACTOR's record.
-            ok, msg = fleet_command_job(req, act_role, actor)
+            ok, msg = fleet_command_job(req, act_role, actor, act_tenant or "")
             _jd = os.path.join(JOBS_DIR, rid) if JOB_ID_RE.match(rid or "") else ""
             if _jd and os.path.isdir(_jd):
                 with open(os.path.join(_jd, "result.json.tmp"), "w", encoding="utf-8") as f:
@@ -49612,7 +49775,7 @@ def build_parser():
                                        "unpair", "remove",
                                        # RFC-0089 'command'
                                        "enable", "disable", "accept", "refuse", "key",
-                                       "add", "send", "run"])
+                                       "add", "send", "run", "link", "unlink"])
     pf.add_argument("--ttl", default="",
                     help="for 'command send': expiry, e.g. 15m (default), at most 24h")
     pf.add_argument("--wait", default="0",
@@ -49626,6 +49789,10 @@ def build_parser():
     pf.add_argument("--instance", dest="cmd_instance", default="",
                     help="for 'command send <node> instance.restart|instance.standby|"
                          "instance.wake': the instance on that node")
+    pf.add_argument("--for", dest="cmd_for", default="",
+                    help="for 'command link|unlink <node>': the tenant ON THIS HUB whose "
+                         "tenant_admin may send tenant commands to --tenant on that node "
+                         "(RFC-0089 stage 4)")
     pf.add_argument("--scope", dest="cmd_scope", default="node",
                     help="for 'command send': 'node' (default) or 'tenant:<label>' -- the "
                          "node refuses an instance outside that tenant (RFC-0089 stage 3)")

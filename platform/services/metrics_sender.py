@@ -66,7 +66,7 @@ EVENTS_KEEP = 500
 BROKER_FRESH = 180           # an older broker-watch.json is not sent
 SECRET_FILE = "sender.secret"
 # RFC-0089: commands from the hub -- the node's own decision (§2.4)
-COMMAND_FILE = "command.json"        # {"accept": [verbs], "since"}
+COMMAND_FILE = "command.json"        # {"accept": [verbs], "since", "tenants": {label: [verbs]}}
 COMMAND_SECRET = "command.secret"    # the HMAC secret the hub shares, 0600
 COMMAND_SEEN = "command-seen.json"   # the journal: ids of the last 7 days
 COMMAND_LOG = "command-log.jsonl"    # what came and the verdict, newest last
@@ -324,7 +324,27 @@ def load_command(cfg_dir):
     if not isinstance(d, dict) or not secret:
         return None
     acc = [v for v in d.get("accept") or [] if v in fleet_cmd.VERBS]
-    return {"accept": acc, "secret": secret, "since": d.get("since", "")}
+    return {"accept": acc, "secret": secret, "since": d.get("since", ""),
+            "tenants": _tenant_lists(d.get("tenants"))}
+
+
+def _tenant_lists(raw):
+    """{label: [tenant verbs in list order]} -- what a tenant owner may ask
+    of this node through the hub (RFC-0089 stage 4); empty lists dropped."""
+    out = {}
+    for label, verbs in (raw.items() if isinstance(raw, dict) else ()):
+        if fleet_cmd.LABEL_RE.match(str(label)) and isinstance(verbs, list):
+            keep = [v for v in fleet_cmd.TENANT_VERBS if v in verbs]
+            if keep:
+                out[str(label)] = keep
+    return out
+
+
+def _write_command(cfg_dir, have, accept=None, tenants=None):
+    _write_private(_path(cfg_dir, COMMAND_FILE), json.dumps(
+        {"accept": have["accept"] if accept is None else accept,
+         "since": have.get("since", ""),
+         "tenants": (have.get("tenants") or {}) if tenants is None else tenants}) + "\n")
 
 
 def enable_command(cfg_dir, now):
@@ -348,9 +368,28 @@ def set_accept(cfg_dir, verb, on):
         raise ConfigError(f"unknown verb {verb!r} (known: {', '.join(fleet_cmd.VERBS)})")
     acc = [v for v in fleet_cmd.VERBS
            if (v in have["accept"] and v != verb) or (v == verb and on)]
-    _write_private(_path(cfg_dir, COMMAND_FILE), json.dumps(
-        {"accept": acc, "since": have.get("since", "")}) + "\n")
+    _write_command(cfg_dir, have, accept=acc)
     return acc
+
+
+def set_tenant_accept(cfg_dir, label, verb, on):
+    """Open or close one tenant verb for one tenant's owner (stage 4).
+    -> that tenant's list. Whether the tenant exists the caller checks."""
+    have = load_command(cfg_dir)
+    if not have:
+        raise ConfigError("commands are off on this node ('oaap fleet command enable')")
+    if verb not in fleet_cmd.TENANT_VERBS:
+        raise ConfigError("only a tenant verb can be opened for a tenant "
+                          f"({', '.join(fleet_cmd.TENANT_VERBS)})")
+    if not fleet_cmd.LABEL_RE.match(str(label or "")):
+        raise ConfigError("the tenant's label (lower case, digits, hyphen)")
+    tenants = dict(have.get("tenants") or {})
+    cur = tenants.get(label) or []
+    tenants[label] = [v for v in fleet_cmd.TENANT_VERBS
+                      if (v in cur and v != verb) or (v == verb and on)]
+    tenants = _tenant_lists(tenants)
+    _write_command(cfg_dir, have, tenants=tenants)
+    return tenants.get(label, [])
 
 
 def disable_command(cfg_dir):
@@ -465,7 +504,7 @@ def handle_commands(client, cfg, cfg_dir, have, msgs, now, version, audit=None,
         except (ValueError, UnicodeDecodeError):
             cmd = None
         state, why = fleet_cmd.judge(cmd, topic_name, cfg["node"], have["secret"], now,
-                                     seen, have["accept"])
+                                     seen, have["accept"], have.get("tenants"))
         c = cmd if isinstance(cmd, dict) else {}
         rec = {"at": fleet_cmd.iso(now), "id": str(c.get("id", ""))[:40],
                "verb": str(c.get("verb", ""))[:40], "by": str(c.get("by", ""))[:120],
@@ -926,7 +965,7 @@ def spool_event(metrics_dir, item):
         return False
 
 
-def _publish_classes(client, cfg, metrics_dir, st, now, version, accept=None):
+def _publish_classes(client, cfg, metrics_dir, st, now, version, accept=None, tenants=None):
     """alive, then events, status and broker. Updates `st` in place;
     returns how many messages went out."""
     n = 0
@@ -939,6 +978,10 @@ def _publish_classes(client, cfg, metrics_dir, st, now, version, accept=None):
         alive["classes"] = list(cfg.get("classes") or ())
     if accept is not None:
         alive["commands"] = list(accept)        # RFC-0089 §2.4: what the hub may ask
+        if tenants:
+            # stage 4: what a tenant owner may ask -- only the tenants the
+            # operator opened, so the hub learns no other label
+            alive["command_tenants"] = {k: list(v) for k, v in tenants.items()}
     client.publish(class_topic(cfg, "alive"),
                    json.dumps(alive, separators=(",", ":")).encode("utf-8"))
     st["alive_seq"] = seq
@@ -1014,7 +1057,8 @@ def run(metrics_dir, cfg_dir, now=None, client_factory=Client, version="", audit
         # queued is exactly the node whose silence must be noticed.
         st["class_sent_total"] = int(st.get("class_sent_total", 0)) + \
             _publish_classes(client, cfg, metrics_dir, st, now, version,
-                             have["accept"] if have else None)
+                             have["accept"] if have else None,
+                             have.get("tenants") if have else None)
         for e in metrics.queue_pending(metrics_dir):
             if not sends(cfg, "metrics"):
                 done = e["q"]           # not offered: taken off the queue unsent
