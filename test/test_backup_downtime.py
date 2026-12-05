@@ -119,7 +119,7 @@ with open(os.path.join(DATA, "data", "identity", "users.json"), "w",
 tid = m.ensure_default_tenant()
 reg = {"instances": {"demo": {
     "app_id": "d", "app_name": "Demo", "version": "1", "channel": "test",
-    "container": "oaap-app-demo", "port": 8100, "svc_port": 80,
+    "container": "oaap-app-demo", "image": "demo:1", "port": 8100, "svc_port": 80,
     "id": "aaaa11112222", "tenant": tid,
     "source": {"kind": "git", "url": "https://example.invalid/x"}}},
     "retained": {}}
