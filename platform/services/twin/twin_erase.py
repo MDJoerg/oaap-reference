@@ -197,7 +197,7 @@ def erase(conn, oid, who, origin, reason, confirm=None, whole=False, check_title
                     "reason, event_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
                     (who, origin, head["type_key"], len(ids), n, bool(whole), reason, eid))
     return {"type": head["type_key"], "objects": len(ids), "rows": n, "whole": bool(whole),
-            "event": eid, "shares": len(shares), "ids": ids}
+            "event": eid, "shares": len(shares), "share_list": shares, "ids": ids}
 
 
 def erase_series(drv, ids, who):
@@ -236,7 +236,7 @@ def topics(tenant_id, type_key, object_id, groups, segment_ok):
 
 
 def dumps(result):
-    return json.dumps({k: v for k, v in result.items() if k != "ids"})
+    return json.dumps({k: v for k, v in result.items() if k not in ("ids", "share_list")})
 
 
 def main(stdin, out):

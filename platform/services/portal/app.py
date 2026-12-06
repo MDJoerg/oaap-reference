@@ -16004,9 +16004,13 @@ Zeilen und dein Grund (RFC-0090 §6).</p>
 {% if pv.series %}<tr><td>Zeitreihen</td><td>{{ pv.series }}</td></tr>{% endif %}
 {% if pv.merged %}<tr><td>zusammengeführte Objekte (gehen mit)</td><td>{{ pv.merged }}</td></tr>{% endif %}
 </table>
-{% if pv.shares %}<p><strong>In {{ pv.shares|length }} Freigabe(n) für Partner</strong>
-({% for s in pv.shares %}<code>{{ s }}</code>{% if not loop.last %}, {% endif %}{% endfor %}):
+{% set live = pv.shares_live if pv.shares_live is defined else pv.shares %}
+{% if live %}<p><strong>In {{ live|length }} laufenden Freigabe(n) für Partner</strong>
+({% for s in live %}<code>{{ s }}</code>{% if not loop.last %}, {% endif %}{% endfor %}):
 die Partner löschen ihre Kopie mit.</p>{% endif %}
+{% if pv.shares_ended %}<p class="muted">{{ pv.shares_ended|length }} beendete Freigabe(n) hielten es
+auch ({% for s in pv.shares_ended %}<code>{{ s }}</code>{% if not loop.last %}, {% endif %}{% endfor %}):
+deren Partner erfahren von der Löschung nichts, ihre Kopie bleibt -- bitte sie, sie selbst zu löschen.</p>{% endif %}
 <p class="muted">Was Löschen nicht erreicht: Sicherungen von vor heute behalten das Objekt, bis sie
 ablaufen{% if backup_until %} (hier etwa bis {{ backup_until }}){% endif %}; eine Sicherung, die der
 Tresor schon abgeholt hat, liegt außerhalb dieses Knotens; was jemand kopiert hat, gehört ihm.</p>
@@ -16114,7 +16118,10 @@ def twin_object_erase(obj_id):
     msg = (f"Gelöscht: {d['objects']} Objekt(e) vom Typ {d['type']}, {d['rows']} Zeilen"
            + (f", {d['series']} Zeitreihe(n)" if d.get("series") else "")
            + (", samt Hülle" if d.get("whole") else ", die Hülle bleibt")
-           + (f"; {d['shares']} Freigabe(n) benachrichtigt" if d.get("shares") else "") + ".")
+           + (f"; {d['shares_live']} laufende Freigabe(n) benachrichtigt"
+              if d.get("shares_live") else "")
+           + (f"; {d['shares_ended']} beendete Freigabe(n) erfahren es nicht"
+              if d.get("shares_ended") else "") + ".")
     return redirect("/zwilling/loeschungen?msg=" + quote(msg), code=303)
 
 

@@ -756,8 +756,9 @@ ok("Vorschau beim Anbieter: Titel, Zählung, die Freigaben, erlaubt",
 rv = client.post(f"/internal/twin/objects/{IDS['A1r2']}/erase", headers=HS,
                  json={"confirm": "Raum N2", "reason": "Raum aufgegeben, Daten weg"})
 er = rv.get_json() or {}
-ok("Löschung beim Anbieter (Hülle bleibt): zwei Freigaben benachrichtigt",
-   rv.status_code == 200 and er.get("whole") is False and er.get("shares") == 2, rv.get_data(as_text=True)[:300])
+ok("Löschung beim Anbieter (Hülle bleibt): zwei laufende Freigaben benachrichtigt",
+   rv.status_code == 200 and er.get("whole") is False and er.get("shares") == 2
+   and er.get("shares_live") == 2 and er.get("shares_ended") == 0, rv.get_data(as_text=True)[:300])
 word = read_pers()
 ok("beim Partner: Raum N2 ist aus der Kopie weg, der Rest bleibt",
    "Raum N2" not in pers_titles() and {"Kunde Muster", "Raum N1"} <= pers_titles(),
@@ -780,12 +781,25 @@ ok("Strom der Freigabe: object.erased für Raum N2, nichts vom Köder",
    IDS["A1r2"] in feed_txt and "object.erased" in feed_txt and IDS["B1r1"] not in feed_txt,
    feed_txt[:300])
 
-# the personal field: the customer erased whole -- Frau Muster gone at the partner
+# the personal field: the customer erased whole -- Frau Muster gone at the partner.
+# The share 'muster' has ended at the provider (client removed): it is named
+# as ended, its partner does not hear of it (RFC-0145 §12.9)
+ended_clients = json.loads(json.dumps(CLIENTS))
+del ended_clients["clients"]["muster"]
+with open(twin.CLIENTS_FILE, "w") as f:
+    json.dump(ended_clients, f)
+pv = client.get(f"/internal/twin/objects/{IDS['A']}/erase", headers=HS).get_json() or {}
+ok("Vorschau: laufende und beendete Freigaben getrennt",
+   pv.get("shares_live") == ["client:persoenlich"] and pv.get("shares_ended") == ["client:muster"], pv)
 rv = client.post(f"/internal/twin/objects/{IDS['A']}/erase", headers=HS,
                  json={"confirm": "Kunde Muster", "reason": "Auskunft und Löschung, Art. 17",
                        "whole": True})
-ok("Kunde ganz gelöscht beim Anbieter", rv.status_code == 200 and (rv.get_json() or {}).get("whole"),
+ok("Kunde ganz gelöscht beim Anbieter: eine laufende, eine beendete Freigabe",
+   rv.status_code == 200 and (rv.get_json() or {}).get("whole")
+   and rv.get_json().get("shares_live") == 1 and rv.get_json().get("shares_ended") == 1,
    rv.get_data(as_text=True)[:200])
+with open(twin.CLIENTS_FILE, "w") as f:
+    json.dump(CLIENTS, f)
 word = read_pers()
 ok("beim Partner: Kunde Muster ist weg, Frau Muster nirgends in der Kopie",
    "Kunde Muster" not in pers_titles() and not q(

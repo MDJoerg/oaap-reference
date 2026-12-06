@@ -2492,8 +2492,16 @@ def twin_erase_preview(obj_id):
             series = sum(1 for x in drv.list(canon))
         finally:
             drv.conn.close()
+    live, ended = _live_shares(pv["shares"])
     return jsonify({**pv, "series": series, "allowed": why is None,
-                    "why": why[0] if why else None})
+                    "why": why[0] if why else None, "shares_live": live, "shares_ended": ended})
+
+
+def _live_shares(principals):
+    """(live, ended) -- a share whose client is gone (removed: key revoked)
+    cannot hear of an erasure; its partner keeps the copy (RFC-0145 §12.9)."""
+    live = [p for p in principals if resolve_client(p.split(":", 1)[-1])]
+    return live, [p for p in principals if p not in live]
 
 
 @app.post("/internal/twin/objects/<obj_id>/erase")
@@ -2525,6 +2533,8 @@ def twin_erase_object(obj_id):
     finally:
         conn.close()
     res["series"] = _erase_series(tenant_id, res, username)
+    live, ended = _live_shares(res.pop("share_list", []))
+    res["shares_live"], res["shares_ended"] = len(live), len(ended)
     out = {k: v for k, v in res.items() if k != "ids"}
     return jsonify(out)
 

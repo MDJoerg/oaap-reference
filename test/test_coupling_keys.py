@@ -627,6 +627,11 @@ ok("Löschen: Vorschau mit Zählung, Freigabe, Sicherungsdatum, Titel tippen, Gr
    "Werte samt Geschichte" in eh and "client:muster" in eh and "09.12.2026" in eh
    and 'name="confirm"' in eh and 'name="reason"' in eh and 'name="whole"' in eh
    and "2 Beziehung(en)" in eh, eh[:600])
+eh3 = tpl("TWIN_ERASE_BODY").render(pv=dict(PV, shares_live=[], shares_ended=["client:alt"]),
+                                    bare_id="1", rows_labels=[])
+ok("Löschen: eine beendete Freigabe -- ihr Partner erfährt es nicht, keine laufende genannt",
+   "client:alt" in eh3 and "erfahren von der Löschung nichts" in eh3
+   and "laufenden Freigabe" not in eh3, eh3[:600])
 eh2 = tpl("TWIN_ERASE_BODY").render(pv=dict(PV, allowed=False, why="erasing is a tenant_admin action"),
                                     bare_id="1", rows_labels=[])
 ok("Löschen: nicht erlaubt -> der Satz, kein Formular",

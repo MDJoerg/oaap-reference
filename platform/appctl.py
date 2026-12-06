@@ -23957,9 +23957,14 @@ def twin_erase_cli(args, who):
               + (f"; {doc['merged']} object(s) merged into it" if doc.get("merged") else ""))
         print(f"  with --whole also the hull and {doc.get('pointing', 0)} relation/activity "
               "row(s) of other objects pointing at it")
-        if doc.get("shares"):
-            print(f"  shares holding it: {', '.join(doc['shares'])} -- their partners erase "
+        live = [p for p in doc.get("shares") or [] if p.split(":", 1)[-1] in load_twin_clients()]
+        ended = [p for p in doc.get("shares") or [] if p not in live]
+        if live:
+            print(f"  live shares holding it: {', '.join(live)} -- their partners erase "
                   "their copy too")
+        if ended:
+            print(f"  ended shares that held it: {', '.join(ended)} -- their partners do not "
+                  "hear of it, their copy stays")
         print("Backups made before today keep it until they expire; an archive the vault "
               "already pulled is out of this node's reach.")
         print("To erase:  sudo oaap data twin erase " + obj + " --tenant " + args.tenant
