@@ -10,6 +10,7 @@ and renders the result.
 import datetime
 import html
 import re
+from urllib.parse import urlencode
 
 ORIGIN_LABELS = {"tenant": "Mandant"}
 
@@ -343,3 +344,30 @@ def svg_line(buckets, frm, to, w=520, h=110):
             f'<polyline points="{line}" class="line" fill="none"/>'
             f'<text x="{pad}" y="{pad - 3}" class="axis">{hi:g}</text>'
             f'<text x="{pad}" y="{h - 2}" class="axis">{lo:g}</text></svg>')
+
+
+# --------------------------------------------------------------- the tree
+_TREE_ID = re.compile(r"^(?:urn:oaap:obj:)?([0-9a-fA-F-]{36})$")
+TREE_EXPAND_MAX = 50
+
+
+def tree_expand(raw):
+    """The ids a tree page opens below its depth ('?expand=', comma
+    separated): bare uuids, each once, in the order given, at most 50 --
+    anything else is dropped, never passed on."""
+    out = []
+    for part in (raw or "").split(","):
+        m = _TREE_ID.match(part.strip())
+        if m and m.group(1).lower() not in out:
+            out.append(m.group(1).lower())
+    return out[:TREE_EXPAND_MAX]
+
+
+def tree_url(obj_id, at, depth, expand):
+    """The tree page of `obj_id` with the same day and depth and these
+    opened ids -- the link behind „aufklappen“ and „zuklappen“."""
+    params = [(k, v) for k, v in (("at", at), ("depth", depth),
+                                  ("expand", ",".join(tree_expand(",".join(expand)))))
+              if v]
+    q = urlencode(params, safe=",")
+    return f"/zwilling/object/{obj_id}/tree" + (f"?{q}" if q else "")

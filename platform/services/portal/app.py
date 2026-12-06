@@ -15069,11 +15069,11 @@ def setup_submit():
 # 'twin_view.py' holds the pure rules (what to show); every route here
 # does the I/O: calling twin's own '/internal/*' API via _twin_call()
 # (defined next to TWIN_INTERNAL near the top of this file) and
-# rendering the result. Role gates below are a fast, plain-German
-# refusal before the round trip -- the twin service re-checks the same
-# role itself and is the real authority (its own require_person, and
-# each route's own check), exactly the split identity's '/internal/*'
-# comment already describes for that service.
+# rendering the result. Role gates below ARE the gate for a person's
+# reads: the twin's '/internal/twin/*' routes trust the portal (the
+# only holder of the platform key) and do not check the role again;
+# only its write routes check the role themselves (found 2026-12-06,
+# RFC-0123 §12.5).
 
 def require_twin():
     if not (caller_roles() & {"user", "keyuser", "admin", "tenant_admin"}):
@@ -15470,7 +15470,8 @@ Datenmodell-Paket.</p>
 # names both: "Baum je Objekttyp" is the type -> object list; this is
 # the RELATION tree from one object outward). A Jinja macro renders it
 # recursively -- no JavaScript, the same posture every other page here
-# already takes.
+# already takes. A closed node opens on demand: its link adds its id to
+# '?expand=' (RFC-0123 D26), the twin reads one more level in bulk.
 TWIN_TREE_BODY = """
 <a class="back" href="/zwilling/object/{{ bare(tree.id) if tree else '' }}">← Zurück zum Objekt</a>
 <h1>Baum{% if tree %}: {{ tree.title }}{% endif %}</h1>
@@ -15482,13 +15483,23 @@ TWIN_TREE_BODY = """
       <input type="date" name="at" value="{{ at or '' }}"></label>
     <label>Tiefe
       <input type="number" name="depth" min="0" max="5" value="{{ depth or 2 }}"></label>
+    {% if expand %}<input type="hidden" name="expand" value="{{ expand|join(',') }}">{% endif %}
     <button>Anzeigen</button>
   </form>
+  <p class="muted">Bis zur Tiefe ist alles offen; darunter öffnet „aufklappen“
+  eine Ebene. {{ tree.nodes }} Objekte auf dieser Seite.</p>
+  {% if tree.truncated %}<p class="err">Hier stehen nur die ersten 2 000 Objekte.
+  Wählen Sie eine kleinere Tiefe oder öffnen Sie ein Objekt weiter unten als
+  eigenen Baum.</p>{% endif %}
+  {% if expand|length >= 50 %}<p class="err">Höchstens 50 Objekte lassen sich
+  zusätzlich aufklappen; klappen Sie zuerst andere zu.</p>{% endif %}
 </div>
 <div class="card">
 {% macro render_node(node) %}
 <li><a href="/zwilling/object/{{ bare(node.id) }}">{{ node.title }}</a>
   <span class="muted">({{ node.type }}{% if node.via %}, via {{ node.via }}{% endif %})</span>
+  {% if node.more %}<a class="rowaction" href="{{ tree_url(expand + [bare(node.id)]) }}">▸ aufklappen ({{ node.more }})</a>
+  {% elif bare(node.id) in expand %}<a class="rowaction" href="{{ tree_url(expand|reject('equalto', bare(node.id))|list) }}">▾ zuklappen</a>{% endif %}
   {% if node.children %}<ul>{% for c in node.children %}{{ render_node(c) }}{% endfor %}</ul>{% endif %}
 </li>
 {% endmacro %}
@@ -15865,7 +15876,13 @@ def twin_object_tree(obj_id):
         return denied
     at = request.args.get("at", "").strip()
     depth = request.args.get("depth", "").strip()
-    params = {k: v for k, v in (("at", at), ("depth", depth)) if v}
+    expand = twin_view.tree_expand(request.args.get("expand", ""))
+    params = {k: v for k, v in (("at", at), ("depth", depth),
+                                ("expand", ",".join(expand))) if v}
+
+    def tree_url(ids):
+        return twin_view.tree_url(obj_id, at, depth, ids)
+
     try:
         r = _twin_call("GET", f"/internal/twin/objects/{obj_id}/tree", params=params)
     except requests.RequestException as e:
@@ -15875,7 +15892,7 @@ def twin_object_tree(obj_id):
         return page(TWIN_TREE_BODY, "Baum", "twin", status=r.status_code,
                    tree=None, bare=_bare, error=r.text or f"HTTP {r.status_code}")
     return page(TWIN_TREE_BODY, "Baum", "twin", tree=r.json(), bare=_bare,
-               at=at, depth=depth, error=None)
+               at=at, depth=depth, expand=expand, tree_url=tree_url, error=None)
 
 
 @app.post("/zwilling/object/<obj_id>/status")

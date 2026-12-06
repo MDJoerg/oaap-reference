@@ -106,6 +106,7 @@ import twin_inbound as tsi
 import bus_model as bm
 import twin_read as tr
 import twin_status as tst
+import twin_tree as twin_tree_read
 import twin_sync as tsy
 import twin_values as tv
 import twin_write as tw
@@ -2050,11 +2051,12 @@ def twin_set_status_person(obj_id):
 @app.get("/internal/twin/objects/<obj_id>/tree")
 def twin_tree(obj_id):
     """The navigation tree from one object, following relations
-    outward, depth-limited, '?at=' applied at every hop (Bauplan
-    Schritt 5: "Baum je Objekttyp", RFC-0031 §6's own
-    '/twin/objects/{id}/tree?at=&depth='). Built by repeated calls to
-    _load_object rather than a recursive CTE -- correct, not yet fast;
-    fine at the size this platform runs at today."""
+    outward (RFC-0031 §6's '/twin/objects/{id}/tree?at=&depth='),
+    '?at=' applied at every hop. Read in bulk, one level at a time
+    (twin_tree.py, RFC-0123 D26): '?depth=' (default 2, max 5) opens
+    every node above it, '?expand=' (ids, comma separated, at most 50)
+    opens chosen nodes below it; a closed node says how many children
+    it has ('more'), and the walk stops at 2 000 nodes ('truncated')."""
     person, err, code = require_person()
     if err:
         return err, code
@@ -2068,49 +2070,21 @@ def twin_tree(obj_id):
         depth = max(0, min(5, int(request.args.get("depth", "2"))))
     except ValueError:
         depth = 2
+    expand = []
+    for raw in (request.args.get("expand") or "").split(","):
+        em = OBJ_ID_RE.match(raw.strip())
+        if em:
+            expand.append(em.group(1))
     conn = get_conn(tenant_id)
     if conn is None:
         return "this tenant has no twin schema yet", 409
     try:
         with conn:
-            root = _load_object(conn, obj_id, at)
-            if root is None:
-                return "no such object", 404
-            root_node = {"id": f"urn:oaap:obj:{root['canonical_id']}",
-                        "type": root["type_key"], "title": root["title"],
-                        "children": []}
-            nodes_by_id = {root["canonical_id"]: root_node}
-            frontier = [root["canonical_id"]]
-            visited = {root["canonical_id"]}
-            for _ in range(depth):
-                if not frontier:
-                    break
-                next_frontier = []
-                for cid in frontier:
-                    loaded = _load_object(conn, cid, at)
-                    if loaded is None:
-                        continue
-                    for g in loaded["groups"].values():
-                        for rel in g["relations"]:
-                            tm = OBJ_ID_RE.match(rel["target"])
-                            if not tm:
-                                continue
-                            target_id = tm.group(1)
-                            if target_id in visited:
-                                continue
-                            trow = _load_object(conn, target_id, at)
-                            if trow is None:
-                                continue
-                            node = {"id": f"urn:oaap:obj:{trow['canonical_id']}",
-                                   "type": trow["type_key"], "title": trow["title"],
-                                   "via": rel["key"], "children": []}
-                            nodes_by_id[cid]["children"].append(node)
-                            visited.add(target_id)
-                            nodes_by_id[trow["canonical_id"]] = node
-                            next_frontier.append(trow["canonical_id"])
-                frontier = next_frontier
+            root_node = twin_tree_read.tree(conn, obj_id, at, depth, expand)
     finally:
         conn.close()
+    if root_node is None:
+        return "no such object", 404
     return jsonify(root_node)
 
 
