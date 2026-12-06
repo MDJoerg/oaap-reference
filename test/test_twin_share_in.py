@@ -712,6 +712,22 @@ pst = q("SELECT * FROM twin_pa.share_in WHERE id = %s", PID)[0]
 ok("wieder gelesen: das Ende ist weg", pst["state"] == "live" and pst["ended_at"] is None,
    (word, pst["state"], pst["ended_at"]))
 
+# a share refused before 0.1.469 has no ended_at and is never read again:
+# the schema's care dates it from its last read, once (0.1.470)
+q("INSERT INTO twin_pa.share_in (label, address, principal, key, state, read_at, created_by) "
+  "VALUES ('alt', %s, 'client:alt', 'oaapk_alt', 'refused', now() - interval '3 days', 'ta')", ADDRESS)
+DDL2 = []
+a._store_psql = lambda sql, *x, **k: DDL2.append(sql) or type("R", (), {"stdout": "", "returncode": 0})()
+a._twin_ensure_tables("twin_pa")             # the care that runs at every update
+a._store_psql = real
+with admin.cursor() as cur:
+    for sql in DDL2:
+        cur.execute(sql)
+alt = q("SELECT ended_at, read_at FROM twin_pa.share_in WHERE label = 'alt'")[0]
+live = q("SELECT ended_at FROM twin_pa.share_in WHERE id = %s", PID)[0]
+ok("Nachtrag: eine früher abgelehnte Freigabe bekommt ihr Ende aus read_at, eine laufende nicht",
+   alt["ended_at"] == alt["read_at"] and live["ended_at"] is None, (alt, live))
+
 pa.close()
 print(f"\n{'OK' if not fails else 'FEHLER'}: {fails} Fehler")
 for f_ in FAILED:

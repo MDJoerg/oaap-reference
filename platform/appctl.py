@@ -19557,6 +19557,10 @@ def _twin_ensure_tables(schema):
         -- refused -- the replica stays, marked ended (RFC-0145 D6)
         ALTER TABLE "{schema}".share_in ADD COLUMN IF NOT EXISTS personal jsonb,
             ADD COLUMN IF NOT EXISTS ended_at timestamptz;
+        -- a share refused before 0.1.469 is never read again: its refusal
+        -- was its last read, so that is its end (0.1.470)
+        UPDATE "{schema}".share_in SET ended_at = read_at
+            WHERE state = 'refused' AND ended_at IS NULL AND read_at IS NOT NULL;
         CREATE TABLE IF NOT EXISTS "{schema}".share_in_left (
             share_in integer NOT NULL,
             provider_id uuid NOT NULL,
