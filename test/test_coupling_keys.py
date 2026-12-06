@@ -515,7 +515,8 @@ ok("... eine offene auf der Seite Kopplungen als „Freigabe für einen Partner�
 # the portal: provider issues, partner redeems
 portal._integration_scope = lambda: (KUNDE, "kunde", "tenant_admin")
 SHARES = [{"client": "client:muster", "root": "urn:oaap:obj:1", "root_title": "Kunde Muster",
-           "relations": ["hasPart"], "types": ["t.kunde.Knoten"], "groups": None, "personal": [],
+           "relations": ["hasPart"], "types": ["t.kunde.Knoten"], "groups": None,
+           "personal": ["contact"], "reasons": {"contact": "Ansprechpartner des Kunden, Vertrag §3"},
            "size": 3, "state": None}]
 INCOMING = []
 portal._integration_twin = lambda tid, what: {"shares": SHARES, "incoming": INCOMING}.get(what, [])
@@ -529,6 +530,27 @@ ok("Portal: „Kopplung erzeugen“ an der Freigabe -> Ticket twin-share mit Zwi
    tk7.get("kind") == "twin-share" and tk7.get("user") == "client:muster"
    and tk7.get("twin") == "https://kunde.node.example/twin/v1" and "links" not in tk7
    and "Eingehende Freigaben" in body and "Kunde Muster" in body, (tk7, body[:300]))
+ok("Stufe 3: das Ticket nennt das personenbezogene Feld mit Grund (durch identity hindurch)",
+   tk7.get("share", {}).get("personal") == {"contact": "Ansprechpartner des Kunden, Vertrag §3"}
+   and "Ansprechpartner des Kunden" in _html.unescape(body), tk7.get("share"))
+ok("Stufe 3: identity behält ein altes personal: false",
+   ident._share_summary({"personal": False})["personal"] is False
+   and ident._share_summary({"personal": {"a": "b" * 300}})["personal"]["a"] == "b" * 200)
+ENQ = []
+_real_enqueue = portal.management_api.enqueue
+portal.management_api.enqueue = lambda *a_, **k_: ENQ.append(a_) or "0" * 32
+with portal.app.test_request_context("/zugaenge/integration/neu", method="POST", data={
+        "kind": "share", "label": "muster2", "reads": "t.kunde.Knoten",
+        "share_root": "urn:oaap:obj:1", "share_relations": "hasPart",
+        "share_personal": "contact = Ansprechpartner des Kunden\r\n\r\nmobile = Rückruf bei Störung"},
+        headers={"X-OAAP-User": "karin", "X-OAAP-Roles": "tenant_admin,user",
+                 "Origin": "https://kunde.node.example", "Host": "kunde.node.example"}):
+    portal._same_origin = lambda: True
+    portal.integration_new()
+portal.management_api.enqueue = _real_enqueue
+ok("Stufe 3: das Formular gibt die Felder mit Grund als key=reason;… an den Auftrag",
+   ENQ and ENQ[-1][3].get("share_personal")
+   == "contact = Ansprechpartner des Kunden;mobile = Rückruf bei Störung", ENQ[-1:] )
 KEPT = {}
 
 
@@ -572,14 +594,26 @@ INCOMING.append({"id": 1, "label": "muster", "address": "https://kunde.node.exam
                  "principal": "client:muster", "summary": {"root_title": "Kunde Muster",
                                                            "types": ["t.kunde.Knoten"]},
                  "state": "refused", "objects": 7, "left_count": 2, "read_at": "2026-12-06T10:00:00Z",
-                 "last_error": "Der Anbieter lehnt das Lesen ab (HTTP 401)", "bell": True})
+                 "last_error": "Der Anbieter lehnt das Lesen ab (HTTP 401)", "bell": True,
+                 "ended_at": "2026-12-06T10:00:00Z",
+                 "personal": {"contact": "Ansprechpartner des Kunden, Vertrag §3"}})
 ih = tpl("INTEGRATION_BODY").render(label="kunde", clients=[], hooks=[], shares=SHARES,
                                      incoming=INCOMING, receivers=[], job=None,
                                      windows=cp.WINDOW_CHOICES, error=None, msg=None)
 ok("Seite Integration: Freigabe mit „Kopplung erzeugen“, eingehende mit Zustand und „erneut lesen“",
    "/zugaenge/integration/freigabe-koppeln" in ih and "Eingehende Freigaben" in ih
-   and "vom Anbieter abgelehnt" in ih and "2 ausgetreten" in ih and "erneut lesen" in ih
+   and "Freigabe beendet am 2026-12-06" in ih and "2 ausgetreten" in ih and "erneut lesen" in ih
    and "oaapk_" not in ih, ih[ih.find("Eingehende"):][:600])
+ok("Stufe 3: Seite Integration nennt Felder mit Grund (Freigabe und eingehende)",
+   ih.count("<code>contact</code> (Ansprechpartner des Kunden") == 2,
+   ih.count("<code>contact</code> (Ansprechpartner des Kunden"))
+ob_html = tpl("TWIN_OBJECT_BODY").render(obj={"type": "t.kunde.MusterKnoten", "title": "Kunde Muster",
+    "groups": {}, "merged_aliases": [], "replica": {"share": "muster", "address": "https://kunde.node.example",
+    "personal": {"contact": "Ansprechpartner des Kunden"}, "ended_at": "2026-12-06T10:00:00Z"}},
+    type_title="Knoten", bare_id="1", at=None, error=None, msg=None)
+ok("Stufe 3: Objektseite einer Kopie: Freigabe, beendet mit Datum, Feld mit Grund",
+   "Freigabe beendet am" in ob_html and "2026-12-06" in ob_html
+   and "Ansprechpartner des Kunden" in ob_html, ob_html[:500])
 
 print("")
 print("ALL PASS" if not fails else f"{fails} FAILURES")

@@ -540,7 +540,10 @@ def _load_object(conn, requested_id, at=None):
                     "finished_at": r["finished_at"]})
     return {"canonical_id": canonical_id, "member_ids": member_ids,
            "type_key": obj["type_key"], "title": obj["title"],
-           "owner": obj["owner_origin"], "groups": groups}
+           "owner": obj["owner_origin"], "groups": groups,
+           # RFC-0145 §6/§7 (stage 3): a replica object names its share, the
+           # personal attributes that came with their reasons, and its end
+           "replica": tsin.replica_of(conn, obj["owner_origin"])}
 
 
 @app.get("/healthz")
@@ -1183,7 +1186,14 @@ def model_doc(reg, readable, share=None):
         if any(r.get(e) and r[e] not in readable for e in ("from", "to")):
             continue
         rels[rk] = {"title": r.get("title") or rk, "from": r.get("from"), "to": r.get("to")}
-    return {"types": types, "groups": groups, "relations": rels}
+    out = {"types": types, "groups": groups, "relations": rels}
+    if share is not None:
+        # RFC-0145 §6 (stage 3): the personal attributes that leave, each
+        # with the provider's reason -- the partner shows them
+        sent = {a["key"] for g in groups.values() for a in g["attributes"]
+                if a.get("personal")}
+        out["personal"] = {k: share["reasons"].get(k, "") for k in sorted(sent)}
+    return out
 
 
 @app.get("/twin/v1/model")
@@ -1671,6 +1681,8 @@ def read_object(obj_id):
     result = {"id": f"urn:oaap:obj:{loaded['canonical_id']}", "type": loaded["type_key"],
               "title": loaded["title"], "owner": loaded["owner"],
               "groups": loaded["groups"]}
+    if loaded.get("replica"):
+        result["replica"] = loaded["replica"]
     if loaded["canonical_id"] != obj_id:
         # D3: the id the caller stored still answers, forever -- it just
         # no longer names a separate object.
@@ -1894,6 +1906,8 @@ class _McpStore:
                   "title": loaded["title"], "owner": loaded["owner"],
                   "groups": loaded["groups"],
                   "merged_aliases": [f"urn:oaap:obj:{a}" for a in aliases]}
+        if loaded.get("replica"):
+            result["replica"] = loaded["replica"]
         if loaded["canonical_id"] != obj_id:
             result["requested_as_alias_of"] = f"urn:oaap:obj:{obj_id}"
         return result
@@ -2081,6 +2095,8 @@ def twin_object_detail(obj_id):
               "merged_aliases": [f"urn:oaap:obj:{a}" for a in aliases]}
     if status is not None:
         result["status"] = status
+    if loaded.get("replica"):
+        result["replica"] = loaded["replica"]
     if loaded["canonical_id"] != obj_id:
         result["requested_as_alias_of"] = f"urn:oaap:obj:{obj_id}"
     return jsonify(result)
@@ -2833,6 +2849,7 @@ def twin_shares_person():
                             "groups": sorted(share["groups"]) if share["groups"] is not None
                             else None,
                             "personal": sorted(share["personal"]),
+                            "reasons": share["reasons"],
                             "size": size, "state": tsh.status(conn, share["principal"])})
         return jsonify({"shares": out})
     except psycopg2.errors.UndefinedTable:

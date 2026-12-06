@@ -596,12 +596,17 @@ def edge_json(e):
 
 def export(snap, types, relations, with_attributes, reg):
     """(nodes, edges, truncated) of the chosen types -- attributes marked
-    personal (`personal: true` on the attribute type) left out (D10)."""
+    personal (`personal: true` on the attribute type) left out (D10), for a
+    share all but those it names."""
     ids = sorted(i for i, o in snap.objects.items() if not types or o["type"] in types)
     truncated = len(ids) > EXPORT_NODES_MAX
     ids = ids[:EXPORT_NODES_MAX]
     keep = set(ids)
-    personal = {k for k, d in reg["attribute"].items() if d.get("personal")}
+    # a share's export carries the personal attributes it names (RFC-0145
+    # §6, stage 3) -- Snapshot.groups leaves out the rest; any other export
+    # leaves out every personal attribute (D10)
+    personal = (set() if snap.share is not None else
+                {k for k, d in reg["attribute"].items() if d.get("personal")})
     nodes = []
     if with_attributes:
         gs = {}

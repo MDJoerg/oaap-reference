@@ -13868,7 +13868,8 @@ def tenant_recipe_job(req, act_tenant, role, actor):
             events = a.get("events") is True
             share = twin_share_record(str(a.get("share_root") or ""),
                                       str(a.get("share_relations") or ""),
-                                      str(a.get("share_groups") or ""))
+                                      str(a.get("share_groups") or ""),
+                                      str(a.get("share_personal") or ""))
             why = twin_client_problem(name, tid, str(a.get("reads") or ""), active, writes,
                                       models, events, share)
             if why:
@@ -19551,6 +19552,11 @@ def _twin_ensure_tables(schema):
             created_at timestamptz NOT NULL DEFAULT now(),
             created_by text NOT NULL
         );
+        -- stage 3: 'personal' the provider's named personal attributes with
+        -- their reasons (from /model), 'ended_at' when the provider first
+        -- refused -- the replica stays, marked ended (RFC-0145 D6)
+        ALTER TABLE "{schema}".share_in ADD COLUMN IF NOT EXISTS personal jsonb,
+            ADD COLUMN IF NOT EXISTS ended_at timestamptz;
         CREATE TABLE IF NOT EXISTS "{schema}".share_in_left (
             share_in integer NOT NULL,
             provider_id uuid NOT NULL,
@@ -23552,9 +23558,35 @@ SHARE_KEY_RE = r"[A-Za-z][A-Za-z0-9]*"
 SHARE_GROUP_RE = r"[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)+"
 
 
-def twin_share_record(root, relations, groups=""):
+SHARE_PERSONAL_RE = r"[A-Za-z][A-Za-z0-9]{0,62}"
+
+
+def twin_share_personal(text):
+    """'key=reason; key2=reason' -> {key: reason}, or a sentence (str).
+    RFC-0145 §6, D3: a personal attribute leaves only by name and with a
+    reason -- both shown to the partner before and after redeeming."""
+    out = {}
+    for item in re.split(r"[;\n]", text or ""):
+        item = item.strip()
+        if not item:
+            continue
+        key, sep, why = item.partition("=")
+        key, why = key.strip(), " ".join(why.split())
+        if not sep or not re.fullmatch(SHARE_PERSONAL_RE, key):
+            return ("--share-personal names personal attributes as key=reason, separated by "
+                    "';' -- e.g. contactEmail=Ansprechpartner des Kunden, Vertrag §3")
+        if len(why) < 8 or len(why) > 200:
+            return (f"--share-personal: the reason for '{key}' is 8 to 200 characters -- "
+                    "a personal attribute leaves only with a reason (RFC-0145 D3)")
+        out[key] = why
+    return out
+
+
+def twin_share_record(root, relations, groups="", personal=""):
     """The `share` of a client record (oaap.data.twin 0.17 §2.28, RFC-0145)
-    or None without a root; a sentence (str) when something is malformed."""
+    or None without a root; a sentence (str) when something is malformed.
+    `personal`: the personal attributes that may leave, with a reason each
+    (stage 3, D3)."""
     root = (root or "").strip()
     if not root:
         return None
@@ -23570,6 +23602,11 @@ def twin_share_record(root, relations, groups=""):
         if not all(re.fullmatch(SHARE_GROUP_RE, g) for g in gs):
             return "--share-groups names group keys (namespace.name), comma-separated"
         out["groups"] = gs
+    pers = twin_share_personal(personal)
+    if isinstance(pers, str):
+        return pers
+    if pers:
+        out["personal"] = pers
     return out
 
 
@@ -23863,6 +23900,8 @@ def cmd_data_twin(args):
                   + ("  events only" if c.get("events") else "")
                   + (f"  share {c['share']['root'][:8]} along {','.join(c['share']['relations'])}"
                      if c.get("share") else "")
+                  + (f"  personal {','.join(sorted(c['share']['personal']))}"
+                     if (c.get("share") or {}).get("personal") else "")
                   + f"  key {c.get('key', '?')} until {c.get('expires', '?')}")
         return
     if args.action in ("add-client", "remove-client"):
@@ -23876,7 +23915,8 @@ def cmd_data_twin(args):
             die("this node's twin is not running (profile 'store') -- nothing to read")
         tid = resolve_tenant_arg(args.tenant) or die(
             "add-client needs --tenant (the tenant whose twin it reads)")
-        share = twin_share_record(args.share_root, args.share_relations, args.share_groups)
+        share = twin_share_record(args.share_root, args.share_relations, args.share_groups,
+                                  args.share_personal)
         key, expires = twin_client_add(label, tid, args.reads, args.days, who=who,
                                        writes=args.writes, models=args.models,
                                        events=args.events, share=share)
@@ -52637,6 +52677,9 @@ def build_parser():
                      help="twin add-client: the relations followed down from --share-root")
     pdt.add_argument("--share-groups", default="",
                      help="twin add-client: the groups a share answers (default: all)")
+    pdt.add_argument("--share-personal", default="",
+                     help="twin add-client: personal attributes a share lets leave, each with "
+                          "a reason: 'key=reason; key2=reason' (RFC-0145 D3; default: none)")
     pdt.set_defaults(fn=cmd_data)
     pe = sub.add_parser("external",
                         help="the node's public hostname and TLS, also behind an edge (RFC-0006)")

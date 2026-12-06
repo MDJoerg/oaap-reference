@@ -6688,13 +6688,15 @@ onsubmit="return confirm('Client und alle seine Schlüssel entfernen?')"><button
 <p class="muted">Eine Freigabe ist ein Client, der nur einen Teilbaum liest: ab einem Objekt (etwa
 dem Konto eines Kunden) entlang der genannten Beziehungen nach unten, nur Objekte der Typen, die er
 liest. Alles andere -- andere Kunden, Artikel, Personen -- nennt ihm keine Tür, auch nicht der
-Änderungsstrom. Personenbezogene Felder gehen nicht mit. Fällt ein Objekt aus dem Teilbaum,
+Änderungsstrom. Personenbezogene Felder gehen nur mit, wenn du sie einzeln mit Begründung nennst;
+der Partner sieht Feld und Begründung vor dem Einlösen und danach. Fällt ein Objekt aus dem Teilbaum,
 meldet der Strom <code>share.left</code> (RFC-0145).</p>
 {% if shares %}
 <table><tr><th>Freigabe</th><th>ab</th><th>entlang</th><th>Objekte jetzt</th><th>zuletzt geprüft</th><th>an den Partner</th></tr>
 {% for s in shares %}<tr><td><code>{{ s.client }}</code><br><span class="muted">{{ s.types|join(', ') }}{% if s.groups %} · Gruppen {{ s.groups|join(', ') }}{% endif %}</span></td>
 <td>{% if s.root_title %}<a href="/zwilling/object/{{ s.root.split(':')[-1] }}">{{ s.root_title }}</a>{% else %}<strong>Wurzel fehlt</strong> <code>{{ s.root }}</code>{% endif %}</td>
-<td>{{ s.relations|join(', ') }}</td><td>{{ s.size }}</td>
+<td>{{ s.relations|join(', ') }}{% if s.personal %}<br><span class="muted">personenbezogen:
+{% for k in s.personal %}<code>{{ k }}</code> ({{ (s.reasons or {}).get(k) or 'ohne Begründung' }}){% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}</td><td>{{ s.size }}</td>
 <td>{{ ((s.state or {}).checked_at or '–')[:16]|replace('T', ' ') }}</td>
 <td><form method="post" action="/zugaenge/integration/freigabe-koppeln">
 <input type="hidden" name="client" value="{{ s.client }}">
@@ -6713,6 +6715,8 @@ ein und holt die Daten selbst ab. Niemand sieht den Schlüssel.</p>
 <p><label>Liest die Typen <input name="reads" placeholder="t.{{ label }}.Knoten" style="min-width:24rem" required></label>
 <br><span class="muted">nur Objekte dieser Typen gehören dazu; ein Objekt eines anderen Typs beendet den Weg nach unten.</span></p>
 <p><label>Nur die Gruppen <input name="share_groups" placeholder="leer = alle Gruppen" style="min-width:24rem"></label></p>
+<p><label>Personenbezogene Felder <textarea name="share_personal" rows="2" style="min-width:24rem" placeholder="leer = keine; je Zeile: feld = Begründung, etwa contactEmail = Ansprechpartner des Kunden, Vertrag §3"></textarea></label>
+<br><span class="muted">nur einzeln und mit Begründung (RFC-0145 D3); alle anderen personenbezogenen Felder bleiben hier.</span></p>
 <p><button class="btn">Freigabe anlegen</button> <span class="muted">Danach erzeugst du die Kopplung für den Partner.</span></p>
 </form></div>
 <div class="card">
@@ -6725,10 +6729,10 @@ die Klingel des Anbieters, sonst alle 15 Minuten (RFC-0145).</p>
 <table><tr><th>Freigabe</th><th>vom Anbieter</th><th>Zustand</th><th>Objekte</th><th>zuletzt gelesen</th></tr>
 {% for i in incoming %}<tr><td><code>{{ i.label }}</code><br><span class="muted">{{ (i.summary or {}).root_title or '' }}{% if (i.summary or {}).types %} · {{ i.summary.types|join(', ') }}{% endif %}</span></td>
 <td><code>{{ i.address }}</code><br><span class="muted">{{ i.principal }}</span></td>
-<td>{% if i.state == 'live' %}läuft{% if i.bell %} · Klingel an{% endif %}{% elif i.state == 'new' %}wird geladen{% elif i.state == 'refused' %}<strong>vom Anbieter abgelehnt</strong>{% else %}{{ i.state }}{% endif %}
+<td>{% if i.state == 'live' %}läuft{% if i.bell %} · Klingel an{% endif %}{% elif i.state == 'new' %}wird geladen{% elif i.state == 'refused' %}<strong>Freigabe beendet{% if i.ended_at %} am {{ i.ended_at[:10] }}{% endif %}</strong><br><span class="muted">die Kopie bleibt, sie bekommt nichts mehr</span>{% else %}{{ i.state }}{% endif %}
 {% if i.last_error %}<br><span class="muted">{{ i.last_error }}</span>{% endif %}
 {% if i.state == 'refused' or i.last_error %}<form method="post" action="/zugaenge/integration/eingehend/{{ i.id }}/erneut" style="display:inline"><button>erneut lesen</button></form>{% endif %}</td>
-<td>{{ i.objects }}{% if i.left_count %}<br><span class="muted">{{ i.left_count }} ausgetreten</span>{% endif %}</td>
+<td>{{ i.objects }}{% if i.left_count %}<br><span class="muted">{{ i.left_count }} ausgetreten</span>{% endif %}{% if i.personal %}<br><span class="muted">personenbezogen: {% for k, w in i.personal.items() %}<code>{{ k }}</code> ({{ w or 'ohne Begründung' }}){% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}</td>
 <td>{{ (i.read_at or '–')[:16]|replace('T', ' ') }}</td></tr>
 {% endfor %}</table>
 {% endif %}
@@ -6847,7 +6851,7 @@ COUPLE_SHARE_BODY = """
   <p>Das Ticket zeigt dem Partner vor dem Einlösen, was er bekommt:
   ab <strong>{{ t.share.root_title or t.share.root }}</strong> entlang {{ (t.share.relations or [])|join(', ') }},
   Typen {{ (t.share.types or [])|join(', ') }}{% if t.share.groups %}, Gruppen {{ t.share.groups|join(', ') }}{% endif %},
-  personenbezogene Felder: {{ 'benannte' if t.share.personal else 'keine' }}.</p>
+  personenbezogene Felder: {% if t.share.personal %}{% for k, w in t.share.personal.items() %}<code>{{ k }}</code> ({{ w or 'ohne Begründung' }}){% if not loop.last %}, {% endif %}{% endfor %}{% else %}keine{% endif %}.</p>
   <textarea readonly rows="5" style="width:100%;font-family:monospace;font-size:.85rem"
     onfocus="this.select()">{{ line }}</textarea>
   <p><a class="btn" download="freigabe-{{ d.principal|replace(':', '-') }}-{{ d.id }}.json"
@@ -6879,7 +6883,10 @@ def integration_share_couple():
         return redirect("/zugaenge/integration?error=" + quote("Diese Freigabe gibt es hier nicht."))
     summary = {"root": share.get("root"), "root_title": share.get("root_title"),
                "relations": share.get("relations") or [], "types": share.get("types") or [],
-               "groups": share.get("groups"), "personal": bool(share.get("personal"))}
+               "groups": share.get("groups"),
+               # stage 3, D3: the named personal attributes with their reasons
+               "personal": {k: (share.get("reasons") or {}).get(k, "")
+                            for k in share.get("personal") or []}}
     code, link = coupling.new_code(), coupling.new_link()
     try:
         resp = INTERNAL.post(f"{IDENTITY}/internal/couplings", json={
@@ -7034,7 +7041,10 @@ def integration_new():
         args = {"tenant": label, "label": name, "reads": reads,
                 "share_root": (request.form.get("share_root") or "").strip()[:60],
                 "share_relations": (request.form.get("share_relations") or "").replace(" ", "")[:300],
-                "share_groups": (request.form.get("share_groups") or "").replace(" ", "")[:300]}
+                "share_groups": (request.form.get("share_groups") or "").replace(" ", "")[:300],
+                "share_personal": ";".join(
+                    ln.strip() for ln in (request.form.get("share_personal") or "").splitlines()
+                    if ln.strip())[:2000]}
     jid = management_api.enqueue(tid, role, "twin-client-add", args, action="tenant-recipe")
     return redirect(f"/zugaenge/integration?job={jid}")
 
@@ -15407,6 +15417,14 @@ TWIN_OBJECT_BODY = """
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
 {% if msg %}<p class="ok">{{ msg }}</p>{% endif %}
 {% if obj %}
+{% if obj.replica %}
+<div class="card{{ ' warn' if obj.replica.ended_at else '' }}"><p>Kopie aus der Freigabe
+<code>{{ obj.replica.share }}</code> von <code>{{ obj.replica.address }}</code> -- nur der Anbieter
+ändert sie (RFC-0145).{% if obj.replica.ended_at %} <strong>Freigabe beendet am
+{{ obj.replica.ended_at[:10] }}</strong>: die Kopie bleibt, sie bekommt nichts mehr.{% endif %}</p>
+{% if obj.replica.personal %}<p class="muted">Personenbezogene Felder vom Anbieter:
+{% for k, w in obj.replica.personal.items() %}<code>{{ k }}</code> ({{ w or 'ohne Begründung' }}){% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}</div>
+{% endif %}
 {% if obj.merged_aliases %}
 <p class="muted">Dieses Objekt hat {{ obj.merged_aliases|length }}
    zusammengeführte(s) Objekt(e) — Gruppen aus beiden werden hier

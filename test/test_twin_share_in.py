@@ -210,7 +210,11 @@ READS = ["Account", "Site", "Room"]
 CLIENTS = {"clients": {
     "muster": {"tenant": "sh", "reads": READS,
                "share": {"root": IDS["A"], "relations": ["hasPart"], "groups": [G]}},
-    "alles": {"tenant": "sh", "reads": READS}}}
+    "alles": {"tenant": "sh", "reads": READS},
+    # stage 3 (D3): one personal attribute by name with a reason
+    "persoenlich": {"tenant": "sh", "reads": READS,
+                    "share": {"root": IDS["A"], "relations": ["hasPart"], "groups": [G],
+                              "personal": {"contact": "Ansprechpartner des Kunden, Vertrag §3"}}}}}
 with open(twin.CLIENTS_FILE, "w") as f:
     json.dump(CLIENTS, f)
 
@@ -250,10 +254,11 @@ def fetch(method, url, key, body=None, ca=None):
     decides, the twin answers as the share's client."""
     CALLS.append((method, url.split("?")[0]))
     assert url.startswith(ADDRESS + "/twin/v1/"), url
-    if key != KEY["valid"]:
+    who = {KEY["valid"]: "client:muster", KEY.get("pers"): "client:persoenlich"}.get(key)
+    if who is None:
         return 401, {"error": "the key is not valid"}
     path = url[len(ADDRESS):]
-    h = {"X-OAAP-User": "client:muster"}
+    h = {"X-OAAP-User": who}
     rv_ = client.post(path, json=body, headers=h) if method == "POST" else client.get(path, headers=h)
     try:
         return rv_.status_code, rv_.get_json()
@@ -519,6 +524,15 @@ mark_due()
 word = run().get(IID)
 ok("Widerruf: das nächste Lesen wird abgelehnt", word == "refused" and state()["state"] == "refused"
    and "lehnt das Lesen ab" in (state()["last_error"] or ""), (word, state()["last_error"]))
+ok("Ende (D6): der erste Widerruf stempelt ended_at", state()["ended_at"] is not None, state())
+ENDED = state()["ended_at"]
+with pa:
+    rpl = tsin.replica_of(pa, "share:muster")
+ok("Ende: jedes Kopie-Objekt nennt die Freigabe und das Ende",
+   rpl and rpl["share"] == "muster" and rpl["ended_at"] and rpl["address"] == ADDRESS, rpl)
+with pa:
+    ok("kein Kopie-Objekt: replica_of None", tsin.replica_of(pa, "person:jo") is None)
+ok("Ende: die Kopie bleibt", len(replica()) == len(SCOPE), len(replica()))
 ok("Widerruf: nichts von danach in der Kopie",
    replica()[IDS["A1r2"]][2].get("art") != "nach dem Widerruf")
 mark_due()
@@ -527,6 +541,8 @@ with pa:
     tsin.again(pa, IID)
 ok("erneut lesen: wieder fällig (und wieder abgelehnt, solange der Schlüssel nicht gilt)",
    run().get(IID) == "refused")
+ok("Ende: ein zweites Ablehnen behält das erste Datum", state()["ended_at"] == ENDED,
+   (state()["ended_at"], ENDED))
 
 # ------------------------------------------------------------- reading the export again
 def rows_of(label):
@@ -634,6 +650,67 @@ ok("Ticket twin-share: Art, Zwilling, was geteilt wird, kein Browser-Link",
 ok("Kopplungsarten: twin-share bekannt", "twin-share" in coupling.KINDS
    and "twin-share" in coupling.KEY_KINDS)
 print(f"      (Aufrufe beim Anbieter: {len(CALLS)})")
+
+# ------------------------------------------------------------- stage 3: personal fields, the end
+WHY = "Ansprechpartner des Kunden, Vertrag §3"
+KEY["pers"] = "oaapk_pers_" + uuid.uuid4().hex
+with pa:
+    rec = tsin.add(pa, "pers", ADDRESS, "client:persoenlich", {"root_title": "Kunde Muster"},
+                   KEY["pers"], {}, "", "ta")
+PID = rec["id"]
+with pa:
+    word = dict(tsin.run(pa, "pa", "pa", fetch, poll_s=900)).get(PID)
+pst = q("SELECT * FROM twin_pa.share_in WHERE id = %s", PID)[0]
+ok("Feld mit Grund: geladen", str(word).startswith("loaded"), (word, pst["last_error"]))
+ok("Feld mit Grund: share_in.personal aus dem Modell", pst["personal"] == {"contact": WHY},
+   pst["personal"])
+prow = q("SELECT o.id, o.title, a.value FROM twin_pa.source_keys s JOIN twin_pa.objects o "
+         "ON o.id = s.object_id LEFT JOIN twin_pa.current_attributes a ON a.object_id = o.id "
+         "AND a.attr_key = 'contact' WHERE s.origin = 'share:pers'")
+vals = {r["title"]: r["value"] for r in prow}
+ok("Feld mit Grund: Frau Muster ist in der Kopie", vals.get("Kunde Muster") == "Frau Muster", vals)
+ok("Feld mit Grund: kein Köder, auch nicht sein Ansprechpartner",
+   not any(t in json.dumps(vals, ensure_ascii=False) for t in BAIT_TITLES), vals)
+ok("ohne Nennung: die Kopie 'muster' hat kein contact",
+   not q("SELECT 1 FROM twin_pa.current_attributes a JOIN twin_pa.source_keys s ON "
+         "s.object_id = a.object_id AND s.origin = 'share:muster' WHERE a.attr_key = 'contact'"))
+oid_a = next(r["id"] for r in prow if r["title"] == "Kunde Muster")
+HO = dict(H, **{"X-OAAP-Person-Roles": "user"})
+rv = client.get(f"/internal/twin/objects/{oid_a}", headers=HO)
+ob = rv.get_json() or {}
+ok("Objektseite: die Kopie nennt Freigabe und Feld mit Grund, kein Ende",
+   rv.status_code == 200 and (ob.get("replica") or {}).get("personal") == {"contact": WHY}
+   and ob["replica"]["share"] == "pers" and ob["replica"]["ended_at"] is None,
+   (rv.status_code, ob.get("replica")))
+own_id = q("SELECT id FROM twin_pa.objects WHERE owner_origin = 'person:jo' LIMIT 1")[0]["id"]
+rv = client.get(f"/internal/twin/objects/{own_id}", headers=HO)
+ok("Objektseite: ein eigenes Objekt hat kein replica", "replica" not in (rv.get_json() or {}),
+   rv.get_json())
+rv = client.get("/internal/twin/incoming", headers=H)
+inc_pers = next((i for i in (rv.get_json() or {}).get("incoming", []) if i["label"] == "pers"), {})
+ok("Übersicht: Feld mit Grund, ended_at leer", inc_pers.get("personal") == {"contact": WHY}
+   and inc_pers.get("ended_at") is None and "oaapk_" not in rv.get_data(as_text=True), inc_pers)
+
+good = KEY["pers"]
+KEY["pers"] = "oaapk_widerrufen_" + uuid.uuid4().hex
+q("UPDATE twin_pa.share_in SET next_at = now() WHERE id = %s", PID)
+with pa:
+    word = dict(tsin.run(pa, "pa", "pa", fetch, poll_s=900)).get(PID)
+rv = client.get(f"/internal/twin/objects/{oid_a}", headers=HO)
+ob = rv.get_json() or {}
+ok("Ende der Freigabe: abgelehnt, die Objektseite sagt beendet mit Datum",
+   word == "refused" and (ob.get("replica") or {}).get("ended_at"), (word, ob.get("replica")))
+ok("Ende der Freigabe: die Kopie bleibt mit ihrem Feld",
+   q("SELECT a.value FROM twin_pa.current_attributes a WHERE a.object_id = %s "
+     "AND a.attr_key = 'contact'", oid_a)[0]["value"] == "Frau Muster")
+KEY["pers"] = good                      # the provider let it read again
+with pa:
+    tsin.again(pa, PID)
+with pa:
+    word = dict(tsin.run(pa, "pa", "pa", fetch, poll_s=900)).get(PID)
+pst = q("SELECT * FROM twin_pa.share_in WHERE id = %s", PID)[0]
+ok("wieder gelesen: das Ende ist weg", pst["state"] == "live" and pst["ended_at"] is None,
+   (word, pst["state"], pst["ended_at"]))
 
 pa.close()
 print(f"\n{'OK' if not fails else 'FEHLER'}: {fails} Fehler")

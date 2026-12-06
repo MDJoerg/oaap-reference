@@ -31,17 +31,23 @@ KINDS = ("share.entered", "share.left")
 def of(principal, record):
     """The share of a client record ({tenant, reads, share: {...}}), or None.
     `types` are the client's reads; `groups` None means every group;
-    `personal` names the personal attributes that may leave (D3)."""
+    `personal` names the personal attributes that may leave, `reasons` gives
+    each one's reason (D3, stage 3: {key: reason} in the record)."""
     s = (record or {}).get("share")
     if not isinstance(s, dict) or not s.get("root"):
         return None
     groups = s.get("groups")
+    pers = s.get("personal") or {}
+    if isinstance(pers, list):           # before stage 3: names without reasons
+        pers = {p: "" for p in pers}
+    reasons = {str(k): str(v) for k, v in pers.items() if isinstance(k, str)}         if isinstance(pers, dict) else {}
     return {"principal": principal,
             "root": str(s["root"]).rsplit(":", 1)[-1].lower(),
             "relations": frozenset(r for r in s.get("relations") or [] if isinstance(r, str)),
             "types": frozenset(t for t in record.get("reads") or [] if isinstance(t, str)),
             "groups": frozenset(groups) if isinstance(groups, list) else None,
-            "personal": frozenset(p for p in s.get("personal") or [] if isinstance(p, str)),
+            "personal": frozenset(reasons),
+            "reasons": reasons,
             "ended": s.get("ended") or None}
 
 

@@ -28,6 +28,14 @@ tenant's own twin:
 - **Refused**: 401/403 from the provider (key revoked, share removed) ends
   the reading: state `refused`, the sentence on the page; nothing more is
   read until the tenant admin asks again.
+- **The end** (stage 3, D6): the first refusal stamps `ended_at`; the
+  replica stays as it was, marked *Freigabe beendet* with that date on the
+  page and on every replica object (`replica_of`), and receives nothing
+  more. A later successful read (the provider issued a new key, the admin
+  asked again) takes the mark away.
+- **Personal attributes** (stage 3, §6): the model names the ones the
+  provider lets leave, each with its reason; they are kept in `personal`
+  and shown with the incoming share and on every replica object.
 
 `fetch(method, url, key, body=None, ca=None)` -> (status, parsed JSON or
 None) is hooks.get_json in the service and a fake in the tests.
@@ -491,6 +499,9 @@ def load(conn, tenant_id, tenant_label, inc, fetch):
     """The export written into the replica -> number of objects. Objects
     in the replica the export no longer names are marked left."""
     model = _get(fetch, inc, "/model")
+    with conn.cursor() as cur:
+        cur.execute("UPDATE share_in SET personal = %s WHERE id = %s",
+                    (json.dumps(model.get("personal") or {}), inc["id"]))
     doc = _get(fetch, inc, "/export")
     if doc.get("truncated"):
         raise RuntimeError("the export was cut off -- the share is larger than one export")
@@ -678,15 +689,16 @@ def _step(conn, tenant_id, tenant_label, inc, fetch, poll_s):
         _counts(conn, inc)
         with conn.cursor() as cur:
             cur.execute("UPDATE share_in SET cursor = %s, state = 'live', read_at = now(), "
-                        "next_at = now() + %s * interval '1 second', last_error = %s "
-                        "WHERE id = %s", (cursor, poll_s, note, inc["id"]))
+                        "next_at = now() + %s * interval '1 second', last_error = %s, "
+                        "ended_at = NULL WHERE id = %s", (cursor, poll_s, note, inc["id"]))
         conn.commit()
         return what
     except Stop as e:
         conn.rollback()
         with conn.cursor() as cur:
             cur.execute("UPDATE share_in SET state = 'refused', read_at = now(), "
-                        "last_error = %s WHERE id = %s", (str(e)[:300], inc["id"]))
+                        "ended_at = coalesce(ended_at, now()), last_error = %s WHERE id = %s",
+                        (str(e)[:300], inc["id"]))
         conn.commit()
         return "refused"
     except (tw.Refused, RuntimeError, OSError, ValueError, psycopg2.Error) as e:
@@ -709,12 +721,13 @@ def run(conn, tenant_id, tenant_label, fetch, poll_s=POLL_S):
 
 # ------------------------------------------------------------- the tenant admin's side
 PUBLIC = ("id", "label", "address", "principal", "summary", "state", "objects", "left_count",
-          "read_at", "rung_at", "last_error", "created_at", "created_by", "bell_hook")
+          "read_at", "rung_at", "last_error", "created_at", "created_by", "bell_hook",
+          "personal", "ended_at")
 
 
 def public(r):
     out = {k: r.get(k) for k in PUBLIC}
-    for k in ("read_at", "rung_at", "created_at"):
+    for k in ("read_at", "rung_at", "created_at", "ended_at"):
         if out.get(k) is not None:
             out[k] = out[k].isoformat().replace("+00:00", "Z")
     out["bell"] = bool(r.get("bell_hook"))
@@ -746,6 +759,27 @@ def add(conn, label, address, principal, summary, key, trust, bell_base, who):
                 if str(bell_base or "").startswith("https://") else None)
         cur.execute("UPDATE share_in SET bell_url = %s WHERE id = %s RETURNING *", (bell, iid))
         return public(cur.fetchone())
+
+
+def replica_of(conn, owner_origin):
+    """What a replica object says about itself (RFC-0145 §6, §7, stage 3):
+    {share, address, personal: {key: reason}, ended_at} for an object whose
+    owner is `share:<label>`, else None."""
+    if not str(owner_origin or "").startswith("share:"):
+        return None
+    label = owner_origin.split(":", 1)[1]
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('share_in') IS NOT NULL AS ok")
+        if not cur.fetchone()["ok"]:
+            return None
+        cur.execute("SELECT label, address, personal, ended_at FROM share_in WHERE label = %s",
+                    (label,))
+        r = cur.fetchone()
+    if not r:
+        return None
+    return {"share": r["label"], "address": r["address"], "personal": r["personal"] or {},
+            "ended_at": r["ended_at"].isoformat().replace("+00:00", "Z")
+            if r["ended_at"] else None}
 
 
 def listing(conn):

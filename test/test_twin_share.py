@@ -197,7 +197,11 @@ CLIENTS = {"clients": {
     "zweite": {"tenant": "sh", "reads": READS, "share": {"root": IDS["A1"], "relations": ["hasPart"]}},
     "alles": {"tenant": "sh", "reads": READS},
     "dublette": {"tenant": "sh", "reads": READS, "share": {"root": IDS["DUP"], "relations": ["hasPart"]}},
-    "vorbei": {"tenant": "sh", "reads": READS, "share": dict(SHARE, ended="2026-12-01")}}}
+    "vorbei": {"tenant": "sh", "reads": READS, "share": dict(SHARE, ended="2026-12-01")},
+    # stage 3 (D3): a personal attribute by name with a reason; the old list form
+    "persoenlich": {"tenant": "sh", "reads": READS, "share": dict(
+        SHARE, personal={"contact": "Ansprechpartner des Kunden, Vertrag §3"})},
+    "altliste": {"tenant": "sh", "reads": READS, "share": dict(SHARE, personal=["contact"])}}}
 with open(twin.CLIENTS_FILE, "w") as f:
     json.dump(CLIENTS, f)
 
@@ -386,6 +390,38 @@ no_bait("Webhook", sent)
 ok("Webhook: trägt share.left/share.entered mit",
    {"share.left", "share.entered"} <= {e["kind"] for e in sent.get("events", [])}, sent)
 
+# ------------------------------------------------------------- personal fields (stage 3)
+WHY = "Ansprechpartner des Kunden, Vertrag §3"
+st, b = get("/twin/v1/model")
+ok("model ohne genannte Felder: personal leer, contact fehlt",
+   st == 200 and b.get("personal") == {} and "contact" not in
+   [x["key"] for x in b["groups"][G]["attributes"]], (st, b))
+st, b = get("/twin/v1/model", who="client:persoenlich")
+ok("model mit contact=Grund: contact mit personal und der Grund",
+   st == 200 and b.get("personal") == {"contact": WHY} and any(
+       x["key"] == "contact" and x.get("personal") for x in b["groups"][G]["attributes"]), (st, b))
+st, b = get("/twin/v1/export", who="client:persoenlich")
+vals = {n["title"]: g["attributes"].get("contact") for n in b["nodes"] for g in n["groups"].values()}
+ok("export mit contact=Grund: Frau Muster geht mit", vals.get("Kunde Muster") == "Frau Muster", vals)
+no_bait("export mit personenbezogenem Feld", b)
+st, b = get("/twin/v1/model", who="client:altliste")
+ok("alte Liste ohne Grund: contact geht, Grund leer", st == 200 and b.get("personal") == {"contact": ""},
+   (st, b))
+st, b = get("/twin/v1/model", who="client:alles")
+ok("model ohne Freigabe: kein Feld personal", st == 200 and "personal" not in b, (st, b))
+
+r = a.twin_share_personal("contact = Ansprechpartner des Kunden, Vertrag §3; mobile=Rückruf bei Störung")
+ok("appctl: Felder mit Grund", r == {"contact": WHY, "mobile": "Rückruf bei Störung"}, r)
+ok("appctl: ein Feld ohne Grund wird abgewiesen", "reason" in a.twin_share_personal("contact"),
+   a.twin_share_personal("contact"))
+ok("appctl: ein zu kurzer Grund wird abgewiesen", "8 to 200" in a.twin_share_personal("contact=ja"))
+ok("appctl: ein falscher Schlüssel wird abgewiesen", "key=reason" in a.twin_share_personal("con tact=Grund genug"))
+ok("appctl: leer heißt keine", a.twin_share_personal("  ") == {})
+r = a.twin_share_record(IDS["A"], "hasPart", "", "contact=" + WHY)
+ok("appctl: der Eintrag trägt die Felder mit Grund", isinstance(r, dict) and r.get("personal") == {"contact": WHY}, r)
+r = a.twin_share_record(IDS["A"], "hasPart", "", "contact")
+ok("appctl: ein Fehler im Feld macht den Eintrag zum Satz", isinstance(r, str), r)
+
 # ------------------------------------------------------------- appctl
 r = a.twin_share_record("urn:oaap:obj:" + IDS["A"], "hasPart, contains", "stock.loc")
 ok("appctl: eine Freigabe wird ein Eintrag",
@@ -424,6 +460,9 @@ rv = client.get("/internal/twin/shares", headers={
     "X-OAAP-Internal-Key": "share-test-key", "X-OAAP-Person-User": "u",
     "X-OAAP-Person-Tenant": "sh", "X-OAAP-Person-Roles": "user"})
 ok("Übersicht: nur für tenant_admin", rv.status_code == 403, rv.status_code)
+ok("Übersicht: die Felder mit Grund",
+   sh.get("client:persoenlich", {}).get("reasons") == {"contact": WHY}
+   and sh["client:persoenlich"].get("personal") == ["contact"], sh.get("client:persoenlich"))
 
 # ------------------------------------------------------------- the image
 # 0.1.461 first went to oaap-test without twin_share.py in the image: twin and

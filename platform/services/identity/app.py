@@ -2896,6 +2896,9 @@ def _share_summary(raw):
             out[k] = v[:200]
         elif isinstance(v, list):
             out[k] = [str(x)[:100] for x in v[:50]]
+        elif k == "personal" and isinstance(v, dict):
+            # stage 3, D3: the personal attributes that leave, each with its reason
+            out[k] = {str(a)[:63]: str(w)[:200] for a, w in list(v.items())[:50]}
         elif isinstance(v, (bool, int)) or v is None:
             out[k] = v
     return out
