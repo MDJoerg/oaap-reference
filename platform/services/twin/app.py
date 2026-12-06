@@ -3104,8 +3104,8 @@ def twin_incoming_again(iid):
 @app.post("/internal/twin/incoming/<int:iid>/remove")
 def twin_incoming_remove(iid):
     """The tenant admin removes an incoming share (RFC-0145 §13.4): the name
-    typed, the replica erased whole (one row in the trace), a live share's
-    bell unregistered at the provider. Erasing is a tenant_admin action
+    typed, the replica erased whole (one row in the trace), then -- after
+    the commit -- a live share's bell unregistered at the provider. Erasing is a tenant_admin action
     (RFC-0090 D6)."""
     user, tenant_id, fail = _incoming_person()
     if fail:
@@ -3118,9 +3118,8 @@ def twin_incoming_remove(iid):
     if conn is None:
         return jsonify({"error": "no twin"}), 404
     try:
-        import hooks as _hooks
         with conn:
-            res = tsin.remove(conn, iid, user, body.get("confirm"), _hooks.get_json)
+            res = tsin.remove(conn, iid, user, body.get("confirm"))
     except ValueError as e:
         code = e.args[1] if len(e.args) > 1 else 400
         return jsonify({"error": str(e.args[0])}), code
@@ -3128,6 +3127,8 @@ def twin_incoming_remove(iid):
         return jsonify({"error": str(e)}), e.code
     finally:
         conn.close()
+    import hooks as _hooks
+    res["bell"] = tsin.unregister(res.pop("bell"), _hooks.get_json)   # after the commit
     return jsonify({"ok": True, **res})
 
 

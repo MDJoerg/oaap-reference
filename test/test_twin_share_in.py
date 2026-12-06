@@ -1006,6 +1006,16 @@ def copies(label):
                                        "WHERE origin = %s", "share:" + label)}
 
 
+unindexed = q("""SELECT conrelid::regclass::text AS t, pg_get_constraintdef(c.oid) AS d FROM pg_constraint c
+  WHERE contype = 'f' AND connamespace = 'twin_pa'::regnamespace AND NOT EXISTS (
+    SELECT 1 FROM pg_index i WHERE i.indrelid = c.conrelid
+    AND (i.indkey::int2[])[0:array_length(c.conkey, 1) - 1] = c.conkey)""")
+ok("jeder Fremdschlüssel hat einen Index auf der verweisenden Seite (sonst sucht jedes "
+   "gelöschte Objekt ganze Tabellen ab)", not unindexed, unindexed)
+ok("was auf ein Objekt zeigt, ist indiziert (relations/activities nach target_id)",
+   {r["i"] for r in q("SELECT indexrelid::regclass::text AS i FROM pg_index WHERE indrelid IN "
+                      "('twin_pa.relations'::regclass, 'twin_pa.activities'::regclass)")}
+   >= {"twin_pa.relations_target", "twin_pa.activities_target"})
 m_before, p_before, t_before = copies("muster"), copies("pers"), copies("tuer")
 rv = client.post(f"/internal/twin/incoming/{IID}/remove", headers=HP, json={"confirm": "musterx"})
 ok("Entfernen: falscher Name 409, nichts gelöscht", rv.status_code == 409

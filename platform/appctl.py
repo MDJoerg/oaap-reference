@@ -19625,6 +19625,16 @@ def _twin_ensure_tables(schema):
             created_at timestamptz NOT NULL DEFAULT now()
         );
         CREATE INDEX IF NOT EXISTS erasure_notes_due ON "{schema}".erasure_notes (state, hook_id, id);
+        -- the referencing side of every foreign key, and what points at an
+        -- object: without them each deleted group or object scans whole
+        -- tables (0.1.476 -- removing a replica of 11 109 objects ran > 10 min)
+        CREATE INDEX IF NOT EXISTS attributes_group ON "{schema}".attributes (object_id, group_key);
+        CREATE INDEX IF NOT EXISTS relations_group ON "{schema}".relations (object_id, group_key);
+        CREATE INDEX IF NOT EXISTS relations_target ON "{schema}".relations (target_id);
+        CREATE INDEX IF NOT EXISTS activities_group ON "{schema}".activities (object_id, group_key);
+        CREATE INDEX IF NOT EXISTS activities_target ON "{schema}".activities (target_id);
+        CREATE INDEX IF NOT EXISTS aliases_canonical ON "{schema}".aliases (canonical_id);
+        CREATE INDEX IF NOT EXISTS renames_object ON "{schema}".renames (object_id);
         CREATE OR REPLACE VIEW "{schema}".current_attributes AS
             SELECT * FROM "{schema}".attributes WHERE superseded_by IS NULL;
         CREATE OR REPLACE VIEW "{schema}".current_relations AS

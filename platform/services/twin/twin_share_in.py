@@ -41,9 +41,10 @@ tenant's own twin:
   same read, with this twin's own trace. Once the share has ended the
   tenant admin may erase a copy by hand (`twin_erase.may`).
 - **Removing** (§13.4): the tenant admin removes an incoming share -- its
-  replica goes whole with one row in the trace, the share's row with it. A
-  live share's doorbell is unregistered at the provider first; from then on
-  the bell answers 410 for this share, which closes the provider's path.
+  replica goes whole with one row in the trace, the share's row with it.
+  After that committed, a live share's doorbell is unregistered at the
+  provider; from then on the bell answers 410 for this share, which stops
+  the provider's webhook and closes its path.
 
 `fetch(method, url, key, body=None, ca=None)` -> (status, parsed JSON or
 None) is hooks.get_json in the service and a fake in the tests.
@@ -843,15 +844,15 @@ def again(conn, iid):
 REMOVE_REASON = "eingehende Freigabe entfernt (Freigabe {label})"
 
 
-def remove(conn, iid, who, confirm, fetch):
+def remove(conn, iid, who, confirm):
     """The tenant admin removes an incoming share (RFC-0145 §13.4) -> {label,
-    erased, rows, bell}. The name typed as confirmation. A live share's
-    doorbell is unregistered at the provider first (`fetch` DELETE, a
-    failure only noted -- the provider learns it from the 410 at the next
-    ring); then the replica goes whole (`twin_erase.erase_all`, one row in
-    the trace) and the share's row with its key and bell secret. The
-    replica's types stay registered (the registry takes no UPDATE or
-    DELETE from a tenant). Raises ValueError (sentence, code)."""
+    erased, rows, shares, bell}. The name typed as confirmation. The replica
+    goes whole (`twin_erase.erase_all`, one row in the trace), then the
+    share's row with its key and bell secret. The replica's types stay
+    registered (the registry takes no UPDATE or DELETE from a tenant).
+    `bell` is what `unregister` needs AFTER the caller committed -- a live
+    share's doorbell at the provider; None for an ended one. Raises
+    ValueError (sentence, code)."""
     import twin_erase as te
     with conn.cursor() as cur:
         cur.execute("SELECT * FROM share_in WHERE id = %s", (iid,))
@@ -864,15 +865,6 @@ def remove(conn, iid, who, confirm, fetch):
                     (f"share_in:{iid}",))
         if not cur.fetchone()["got"]:
             raise ValueError("Die Freigabe wird gerade gelesen -- bitte gleich noch einmal.", 409)
-    bell = None
-    if inc["ended_at"] is None and inc.get("bell_hook") and fetch is not None:
-        try:
-            st, _doc = fetch("DELETE", inc["address"].rstrip("/") +
-                             f"/twin/v1/webhooks/{int(inc['bell_hook'])}", inc["key"],
-                             ca=(inc.get("trust") or {}).get("ca"))
-            bell = "abgemeldet" if st in (200, 204, 404) else f"nicht abgemeldet (HTTP {st})"
-        except Exception as e:          # noqa: BLE001 -- the 410 at the next ring stops it
-            bell = f"nicht abgemeldet ({e.__class__.__name__})"
     o = origin(inc["label"])
     with conn.cursor() as cur:
         cur.execute("SELECT object_id FROM source_keys WHERE origin = %s", (o,))
@@ -881,8 +873,26 @@ def remove(conn, iid, who, confirm, fetch):
     with conn.cursor() as cur:
         cur.execute("DELETE FROM share_in_left WHERE share_in = %s", (iid,))
         cur.execute("DELETE FROM share_in WHERE id = %s", (iid,))
+    bell = None
+    if inc["ended_at"] is None and inc.get("bell_hook"):
+        bell = {"url": inc["address"].rstrip("/") + f"/twin/v1/webhooks/{int(inc['bell_hook'])}",
+                "key": inc["key"], "ca": (inc.get("trust") or {}).get("ca")}
     return {"label": inc["label"], "erased": res["objects"], "rows": res["rows"],
             "shares": res["shares"], "bell": bell}
+
+
+def unregister(bell, fetch):
+    """After the removal committed: unregister a live share's doorbell at
+    the provider (`DELETE` with the share's key) -> a word. A failure is
+    only said -- the bell answers 410 at the next ring, which stops the
+    provider's webhook (§13.4)."""
+    if not bell:
+        return None
+    try:
+        st, _doc = fetch("DELETE", bell["url"], bell["key"], ca=bell.get("ca"))
+    except Exception as e:          # noqa: BLE001 -- the 410 at the next ring stops it
+        return f"nicht abgemeldet ({e.__class__.__name__})"
+    return "abgemeldet" if st in (200, 204, 404) else f"nicht abgemeldet (HTTP {st})"
 
 
 NOTE_IDS_MAX = 1000
