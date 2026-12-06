@@ -19605,6 +19605,11 @@ def _twin_ensure_tables(schema):
             ADD COLUMN IF NOT EXISTS ended_at timestamptz,
             ADD COLUMN IF NOT EXISTS notes_closed_at timestamptz,
             ADD COLUMN IF NOT EXISTS notes_closed_why text;
+        -- a share's webhook stopped before 0.1.473 was never stamped: its
+        -- stop for the removed client is its end (0.1.474)
+        UPDATE "{schema}".webhooks SET ended_at = stopped_at
+            WHERE ended_at IS NULL AND stopped_at IS NOT NULL
+            AND last_error = 'the client was removed';
         CREATE TABLE IF NOT EXISTS "{schema}".erasure_notes (
             id bigserial PRIMARY KEY,
             event_id bigint NOT NULL,

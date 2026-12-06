@@ -997,6 +997,24 @@ twin.get_conn = _gc
 with open(twin.CLIENTS_FILE, "w") as f:
     json.dump(CLIENTS, f)
 
+# a share's webhook stopped before 0.1.473 has no ended_at: the care dates it (0.1.474)
+q("INSERT INTO twin_sh.webhooks (principal, url, secret, stopped_at, last_error) VALUES "
+  "('client:alt', 'https://x.example/b', 's', now() - interval '2 days', 'the client was removed'), "
+  "('client:kaputt', 'https://x.example/c', 's', now() - interval '1 day', 'HTTP 500')")
+DDL3 = []
+a._store_psql = lambda sql, *x, **k: DDL3.append(sql) or type("R", (), {"stdout": "", "returncode": 0})()
+a._twin_ensure_tables("twin_sh")
+a._store_psql = real
+with admin.cursor() as cur:
+    for sql in DDL3:
+        cur.execute(sql)
+old_ = {r["principal"]: r for r in q("SELECT principal, ended_at, stopped_at FROM twin_sh.webhooks "
+                                     "WHERE principal IN ('client:alt', 'client:kaputt')")}
+ok("Nachtrag: ein vor 0.1.473 gestoppter Webhook eines entfernten Clients bekommt sein Ende, "
+   "einer mit anderem Fehler nicht",
+   old_["client:alt"]["ended_at"] == old_["client:alt"]["stopped_at"]
+   and old_["client:kaputt"]["ended_at"] is None, old_)
+
 pa.close()
 print(f"\n{'OK' if not fails else 'FEHLER'}: {fails} Fehler")
 for f_ in FAILED:
