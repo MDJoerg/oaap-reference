@@ -19567,6 +19567,33 @@ def _twin_ensure_tables(schema):
             left_at timestamptz NOT NULL DEFAULT now(),
             PRIMARY KEY (share_in, provider_id)
         );
+        -- Erasure (RFC-0090 §6, D6; oaap.data.twin 0.20 §2.31): the one place
+        -- rows of twin data are DELETEd. 'erasures' is the trace -- when, by
+        -- whom, type, counts, the reason -- never a title, key or value.
+        -- 'events.type_key' carries the type of an 'object.erased' row, whose
+        -- object may be gone; 'erasure_clear' tells the relay which retained
+        -- topics to empty and is deleted by it once they are.
+        ALTER TABLE "{schema}".events ADD COLUMN IF NOT EXISTS type_key text;
+        CREATE TABLE IF NOT EXISTS "{schema}".erasures (
+            id bigserial PRIMARY KEY,
+            erased_at timestamptz NOT NULL DEFAULT now(),
+            erased_by text NOT NULL,
+            origin text NOT NULL,
+            type_key text NOT NULL,
+            objects integer NOT NULL,
+            rows bigint NOT NULL,
+            series integer,
+            whole boolean NOT NULL,
+            reason text NOT NULL,
+            event_id bigint
+        );
+        CREATE TABLE IF NOT EXISTS "{schema}".erasure_clear (
+            event_id bigint PRIMARY KEY,
+            object_id uuid NOT NULL,
+            type_key text NOT NULL,
+            groups text[] NOT NULL DEFAULT '{{}}',
+            recorded_at timestamptz NOT NULL DEFAULT now()
+        );
         CREATE OR REPLACE VIEW "{schema}".current_attributes AS
             SELECT * FROM "{schema}".attributes WHERE superseded_by IS NULL;
         CREATE OR REPLACE VIEW "{schema}".current_relations AS
@@ -23888,6 +23915,62 @@ def cmd_data_timeseries(args):
               + (", ".join(f"{k} {v}" for k, v in sorted(c.items())) or "nothing counted"))
 
 
+def _twin_erase_call(req):
+    r = subprocess.run(["docker", "exec", "-i", TWIN_CONTAINER, "python", "twin_erase.py"],
+                       input=json.dumps(req), capture_output=True, text=True, timeout=120)
+    try:
+        return json.loads(r.stdout or "{}")
+    except ValueError:
+        die(f"the twin did not answer the erasure ({(r.stderr or '').strip()[-300:]})")
+
+
+def twin_erase_cli(args, who):
+    """`oaap data twin erase <object> --tenant T [--confirm TITLE --reason R
+    [--whole]]` and `oaap data twin erasures --tenant T` (RFC-0090 §6, D6):
+    the operator's erasure on the node, any object of the tenant's twin.
+    Without --confirm only the preview."""
+    if not has_profile("store") or not _store_running():
+        die("this node's twin is not running (profile 'store')")
+    tid = resolve_tenant_arg(args.tenant) or die(f"'data twin {args.action}' needs --tenant")
+    if args.action == "erasures":
+        doc = _twin_erase_call({"tenant": tid, "trace": True})
+        rows = doc.get("erasures") or []
+        if not rows:
+            print("No erasures in this twin.")
+        for e in rows:
+            print(f"  {e['at'][:19]}  {e['by']:<24} {e['type']:<28} {e['objects']} object(s), "
+                  f"{e['rows']} rows, {e['series']} series, "
+                  f"{'whole' if e['whole'] else 'hull kept'}  -- {e['reason']}")
+        return
+    obj = args.arg1 or die("'data twin erase' needs the object id")
+    req = {"tenant": tid, "object": obj, "who": who}
+    if args.confirm is not None:
+        req.update(confirm=args.confirm, reason=args.reason, whole=bool(args.whole))
+    doc = _twin_erase_call(req)
+    if doc.get("error"):
+        die(doc["error"])
+    if args.confirm is None:
+        rows = doc.get("rows") or {}
+        print(f"{doc['object']}  {doc['type']}  owner {doc['owner']}")
+        print(f"  title: {doc['title']}")
+        print("  would erase: " + ", ".join(f"{k} {v}" for k, v in sorted(rows.items()) if v)
+              + (f"; {doc['merged']} object(s) merged into it" if doc.get("merged") else ""))
+        print(f"  with --whole also the hull and {doc.get('pointing', 0)} relation/activity "
+              "row(s) of other objects pointing at it")
+        if doc.get("shares"):
+            print(f"  shares holding it: {', '.join(doc['shares'])} -- their partners erase "
+                  "their copy too")
+        print("Backups made before today keep it until they expire; an archive the vault "
+              "already pulled is out of this node's reach.")
+        print("To erase:  sudo oaap data twin erase " + obj + " --tenant " + args.tenant
+              + " --confirm '<title>' --reason '<why, no names>' [--whole]")
+        return
+    print(f"Erased: {doc['objects']} object(s) of type {doc['type']}, {doc['rows']} rows, "
+          f"{doc.get('series', 0)} series, {'whole' if doc['whole'] else 'the hull kept'}"
+          + (f"; {doc['shares']} share(s) told" if doc.get("shares") else "")
+          + ". The trace keeps no title, key or value.")
+
+
 def cmd_data_twin(args):
     """`oaap data twin readers|add-reader|remove-reader` (oaap.data.twin 2.14)."""
     who = os.environ.get("SUDO_USER") or "root"
@@ -23946,6 +24029,9 @@ def cmd_data_twin(args):
             print("The program calls  GET <node>/twin/v1/types  and  GET <node>/twin/v1/openapi.json")
             print("with  Authorization: Bearer <key>.")
         return
+    if args.action in ("erase", "erasures"):
+        twin_erase_cli(args, who)
+        return
     if args.action == "readers":
         readers = load_twin_readers()
         if not readers:
@@ -23983,7 +24069,7 @@ def cmd_data_twin(args):
               "the principal deactivated. Its next call is refused.")
     else:
         die(f"'data twin' knows readers, add-reader, remove-reader, clients, add-client, "
-            "remove-client")
+            "remove-client, erase, erasures")
 
 
 def image_uid(image):
@@ -52644,7 +52730,8 @@ def build_parser():
                                         "alias", "bindings",
                                         "readers", "add-reader",
                                         "remove-reader", "clients", "add-client",
-                                        "remove-client", "enable", "job"])
+                                        "remove-client", "erase", "erasures",
+                                        "enable", "job"])
     pdt.add_argument("arg1", nargs="?",
                      help="create: purpose; copy/drop: schema; restore: "
                           "dump file; model show/register/alias: type key "
@@ -52684,6 +52771,13 @@ def build_parser():
     pdt.add_argument("--share-personal", default="",
                      help="twin add-client: personal attributes a share lets leave, each with "
                           "a reason: 'key=reason; key2=reason' (RFC-0145 D3; default: none)")
+    pdt.add_argument("--confirm", default=None,
+                     help="twin erase: the object's title, typed exactly -- without it the "
+                          "preview (RFC-0090 D6)")
+    pdt.add_argument("--reason", default="",
+                     help="twin erase: why, 8-200 characters, no names -- the trace keeps it")
+    pdt.add_argument("--whole", action="store_true",
+                     help="twin erase: the hull too (object row, title, source keys)")
     pdt.set_defaults(fn=cmd_data)
     pe = sub.add_parser("external",
                         help="the node's public hostname and TLS, also behind an edge (RFC-0006)")

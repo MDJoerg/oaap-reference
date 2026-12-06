@@ -18,6 +18,8 @@ from the relations as recorded then (`walk_past`). When an object
 drops out of the scope or comes back, `share_feed` keeps `share.left` /
 `share.entered` at the position of the event id it was found after, so
 the feed answers them in order, again on a second read (at least once).
+An erasure (RFC-0090 §6, twin_erase) writes `object.erased` into the feed
+of every share that held the object, so the partner erases its copy too.
 """
 import datetime
 import hashlib
@@ -25,7 +27,7 @@ import json
 
 import twin_tree as tt
 
-KINDS = ("share.entered", "share.left")
+KINDS = ("share.entered", "share.left", "object.erased")
 
 
 def of(principal, record):
@@ -113,7 +115,8 @@ def _touched_since(conn, share, upto):
         if top <= upto:
             return None, top
         cur.execute("SELECT max(e.id) AS m FROM events e LEFT JOIN objects o ON o.id = e.object_id "
-                    "WHERE e.id > %s AND (o.type_key = ANY(%s) OR e.kind LIKE 'object.%%merged')",
+                    "WHERE e.id > %s AND (coalesce(o.type_key, e.type_key) = ANY(%s) "
+                    "OR e.kind LIKE 'object.%%merged')",
                     (upto, sorted(share["types"])))
         r = cur.fetchone()
     return (int(r["m"]) if r and r["m"] else None), top

@@ -614,6 +614,28 @@ ob_html = tpl("TWIN_OBJECT_BODY").render(obj={"type": "t.kunde.MusterKnoten", "t
 ok("Stufe 3: Objektseite einer Kopie: Freigabe, beendet mit Datum, Feld mit Grund",
    "Freigabe beendet am" in ob_html and "2026-12-06" in ob_html
    and "Ansprechpartner des Kunden" in ob_html, ob_html[:500])
+ok("Löschen: der Knopf auf der Objektseite nur mit can_erase",
+   "/loeschen" in tpl("TWIN_OBJECT_BODY").render(obj={"type": "K", "title": "x", "groups": {}},
+                                                 bare_id="1", can_erase=True)
+   and "/loeschen" not in tpl("TWIN_OBJECT_BODY").render(obj={"type": "K", "title": "x",
+                                                              "groups": {}}, bare_id="1"))
+PV = {"title": "Erika Beispiel", "type": "Kunde", "rows": {"attributes": 3, "groups": 1},
+      "series": 1, "merged": 1, "pointing": 2, "shares": ["client:muster"], "allowed": True}
+eh = tpl("TWIN_ERASE_BODY").render(pv=PV, bare_id="1", backup_until="09.12.2026",
+                                   rows_labels=[("groups", "Gruppen"), ("attributes", "Werte samt Geschichte")])
+ok("Löschen: Vorschau mit Zählung, Freigabe, Sicherungsdatum, Titel tippen, Grund, Hülle",
+   "Werte samt Geschichte" in eh and "client:muster" in eh and "09.12.2026" in eh
+   and 'name="confirm"' in eh and 'name="reason"' in eh and 'name="whole"' in eh
+   and "2 Beziehung(en)" in eh, eh[:600])
+eh2 = tpl("TWIN_ERASE_BODY").render(pv=dict(PV, allowed=False, why="erasing is a tenant_admin action"),
+                                    bare_id="1", rows_labels=[])
+ok("Löschen: nicht erlaubt -> der Satz, kein Formular",
+   "tenant_admin action" in eh2 and 'name="confirm"' not in eh2, eh2[:400])
+th = tpl("TWIN_ERASURES_BODY").render(rows=[{"at": "2026-12-06T18:00:00Z", "by": "jo", "type": "Kunde",
+                                             "objects": 2, "rows": 17, "series": 1, "whole": False,
+                                             "reason": "Auskunft und Löschung"}], msg=None, error=None)
+ok("Löschen: die Spur mit Typ, Zahlen, Grund", "Kunde" in th and "17" in th
+   and "Auskunft und Löschung" in th and "bleibt" in th, th[:400])
 
 print("")
 print("ALL PASS" if not fails else f"{fails} FAILURES")

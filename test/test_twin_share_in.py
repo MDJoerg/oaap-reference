@@ -728,6 +728,78 @@ live = q("SELECT ended_at FROM twin_pa.share_in WHERE id = %s", PID)[0]
 ok("Nachtrag: eine früher abgelehnte Freigabe bekommt ihr Ende aus read_at, eine laufende nicht",
    alt["ended_at"] == alt["read_at"] and live["ended_at"] is None, (alt, live))
 
+# ------------------------------------------------------------- stage 3: an erasure reaches the copy
+import twin_read as tr              # noqa: E402
+tr.FEED_LAG_S = 0                   # the test does not wait for late commits
+HS = {"X-OAAP-Internal-Key": "share-in-test-key", "X-OAAP-Person-User": "jo",
+      "X-OAAP-Person-Tenant": "sh", "X-OAAP-Person-Roles": "tenant_admin"}
+
+
+def pers_titles():
+    return {r["title"] for r in q("SELECT o.title FROM twin_pa.source_keys s JOIN twin_pa.objects o "
+                                  "ON o.id = s.object_id WHERE s.origin = 'share:pers'")}
+
+
+def read_pers():
+    q("UPDATE twin_pa.share_in SET next_at = now() WHERE id = %s", PID)
+    with pa:
+        return dict(tsin.run(pa, "pa", "pa", fetch, poll_s=900)).get(PID)
+
+
+ok("vor der Löschung: Raum N2 und Kunde Muster in der Kopie",
+   {"Raum N2", "Kunde Muster"} <= pers_titles(), pers_titles())
+rv = client.get(f"/internal/twin/objects/{IDS['A1r2']}/erase", headers=HS)
+pv = rv.get_json() or {}
+ok("Vorschau beim Anbieter: Titel, Zählung, die Freigaben, erlaubt",
+   rv.status_code == 200 and pv.get("title") == "Raum N2" and pv["allowed"]
+   and pv["rows"]["attributes"] >= 1 and "client:persoenlich" in pv["shares"], pv)
+rv = client.post(f"/internal/twin/objects/{IDS['A1r2']}/erase", headers=HS,
+                 json={"confirm": "Raum N2", "reason": "Raum aufgegeben, Daten weg"})
+er = rv.get_json() or {}
+ok("Löschung beim Anbieter (Hülle bleibt): zwei Freigaben benachrichtigt",
+   rv.status_code == 200 and er.get("whole") is False and er.get("shares") == 2, rv.get_data(as_text=True)[:300])
+word = read_pers()
+ok("beim Partner: Raum N2 ist aus der Kopie weg, der Rest bleibt",
+   "Raum N2" not in pers_titles() and {"Kunde Muster", "Raum N1"} <= pers_titles(),
+   (word, pers_titles()))
+tr_pa = q("SELECT erased_by, type_key, whole, reason FROM twin_pa.erasures")
+ok("beim Partner: die eigene Spur, ganz gelöscht, mit dem Grund",
+   len(tr_pa) == 1 and tr_pa[0]["erased_by"] == "share:pers" and tr_pa[0]["whole"]
+   and "Freigabe pers" in tr_pa[0]["reason"], tr_pa)
+ok("beim Partner: ein eigenes object.erased mit Typ (für wer die Kopie weiterliest)",
+   q("SELECT 1 FROM twin_pa.events WHERE kind = 'object.erased' AND type_key LIKE 't.pa.%%'"))
+
+# the bait erased: no share hears of it
+rv = client.post(f"/internal/twin/objects/{IDS['B1r1']}/erase", headers=HS,
+                 json={"confirm": "Köder-Raum", "reason": "Köder geht, nicht geteilt"})
+ok("Köder gelöscht: keine Freigabe benachrichtigt", (rv.get_json() or {}).get("shares") == 0,
+   rv.get_data(as_text=True)[:200])
+feed_txt = json.dumps(client.get("/twin/v1/changes?since=0&limit=1000",
+                                 headers={"X-OAAP-User": "client:persoenlich"}).get_json())
+ok("Strom der Freigabe: object.erased für Raum N2, nichts vom Köder",
+   IDS["A1r2"] in feed_txt and "object.erased" in feed_txt and IDS["B1r1"] not in feed_txt,
+   feed_txt[:300])
+
+# the personal field: the customer erased whole -- Frau Muster gone at the partner
+rv = client.post(f"/internal/twin/objects/{IDS['A']}/erase", headers=HS,
+                 json={"confirm": "Kunde Muster", "reason": "Auskunft und Löschung, Art. 17",
+                       "whole": True})
+ok("Kunde ganz gelöscht beim Anbieter", rv.status_code == 200 and (rv.get_json() or {}).get("whole"),
+   rv.get_data(as_text=True)[:200])
+word = read_pers()
+ok("beim Partner: Kunde Muster ist weg, Frau Muster nirgends in der Kopie",
+   "Kunde Muster" not in pers_titles() and not q(
+       "SELECT 1 FROM twin_pa.attributes a JOIN twin_pa.source_keys s ON s.object_id = a.object_id "
+       "AND s.origin = 'share:pers' WHERE a.value::text LIKE '%%Frau Muster%%'"), (word, pers_titles()))
+ok("beim Anbieter: Kunde Muster, Frau Muster und der Titel nirgends mehr",
+   not q("SELECT 1 FROM twin_sh.objects WHERE id = %s", IDS["A"])
+   and not q("SELECT 1 FROM twin_sh.attributes WHERE value::text LIKE '%%Frau Muster%%'")
+   and not q("SELECT 1 FROM twin_sh.relations WHERE target_id = %s OR object_id = %s",
+             IDS["A"], IDS["A"]))
+ok("beim Anbieter: die Spur nennt weder Titel noch Wert",
+   not any(t in json.dumps(q("SELECT * FROM twin_sh.erasures"), default=str, ensure_ascii=False)
+           for t in ("Raum N2", "Kunde Muster", "Frau Muster", "Köder-Raum")))
+
 pa.close()
 print(f"\n{'OK' if not fails else 'FEHLER'}: {fails} Fehler")
 for f_ in FAILED:

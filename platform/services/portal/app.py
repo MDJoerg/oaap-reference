@@ -15350,7 +15350,8 @@ def _twin_flags():
     directly) and never appeared as an offer on the object page."""
     caller = caller_roles()
     return {"can_twin_write": bool(caller & {"admin", "keyuser", "tenant_admin"}),
-           "can_twin_admin": "tenant_admin" in caller}
+           "can_twin_admin": "tenant_admin" in caller,
+           "can_erase": bool(caller & {"tenant_admin", "server_admin"})}
 
 
 TWIN_VALUE_TYPES = ("text", "int", "decimal", "bool", "date", "datetime", "enum", "ref")
@@ -15438,6 +15439,7 @@ TWIN_OBJECT_BODY = """
     {% if at %}<a class="btn" href="/zwilling/object/{{ bare_id }}">Heute</a>{% endif %}
   </form>
   <a class="btn" href="/zwilling/object/{{ bare_id }}/tree{{ '?at=' + at if at else '' }}">Baum ansehen</a>
+  {% if can_erase %}<a class="btn" href="/zwilling/object/{{ bare_id }}/loeschen">Löschen …</a>{% endif %}
 </div>
 {% if obj.status %}
 <div class="card" id="status">
@@ -15984,6 +15986,152 @@ def twin_type_list(type_key):
     return page(TWIN_TYPE_LIST_BODY, type_title, "twin", objects=objects,
                type_title=type_title,
                error=None if r.status_code == 200 else (r.text or f"HTTP {r.status_code}"))
+
+
+TWIN_ERASE_BODY = """
+<a class="back" href="/zwilling/object/{{ bare_id }}">← Zurück zum Objekt</a>
+<div class="pagehead"><h1>Löschen: {{ pv.title if pv else 'Objekt' }}</h1>
+{% if pv %}<span class="badge">{{ pv.type }}</span>{% endif %}</div>
+{% if error %}<p class="err">{{ error }}</p>{% endif %}
+{% if pv %}
+<div class="card warn">
+<p>Löschen ist endgültig: die Werte und ihre ganze Geschichte verlassen den Zwilling, nichts davon
+bleibt auf diesem Knoten. Übrig bleibt nur eine Spur ohne Inhalt -- wann, wer, welcher Typ, wie viele
+Zeilen und dein Grund (RFC-0090 §6).</p>
+<table>
+<tr><th>Was</th><th>Anzahl</th></tr>
+{% for k, label in rows_labels %}{% if pv.rows.get(k) %}<tr><td>{{ label }}</td><td>{{ pv.rows[k] }}</td></tr>{% endif %}{% endfor %}
+{% if pv.series %}<tr><td>Zeitreihen</td><td>{{ pv.series }}</td></tr>{% endif %}
+{% if pv.merged %}<tr><td>zusammengeführte Objekte (gehen mit)</td><td>{{ pv.merged }}</td></tr>{% endif %}
+</table>
+{% if pv.shares %}<p><strong>In {{ pv.shares|length }} Freigabe(n) für Partner</strong>
+({% for s in pv.shares %}<code>{{ s }}</code>{% if not loop.last %}, {% endif %}{% endfor %}):
+die Partner löschen ihre Kopie mit.</p>{% endif %}
+<p class="muted">Was Löschen nicht erreicht: Sicherungen von vor heute behalten das Objekt, bis sie
+ablaufen{% if backup_until %} (hier etwa bis {{ backup_until }}){% endif %}; eine Sicherung, die der
+Tresor schon abgeholt hat, liegt außerhalb dieses Knotens; was jemand kopiert hat, gehört ihm.</p>
+</div>
+{% if pv.allowed %}
+<div class="card">
+<form method="post">
+  <label>Zur Bestätigung den Titel genau eintippen
+    <input type="text" name="confirm" autocomplete="off" style="min-width:20rem" required></label>
+  <label>Grund (8–200 Zeichen, ohne Namen -- die Spur behält ihn)
+    <input type="text" name="reason" maxlength="200" style="min-width:24rem" required></label>
+  <label><input type="checkbox" name="whole" value="1"> auch die Hülle löschen: Objekt, Titel,
+    Schlüssel{% if pv.pointing %} und {{ pv.pointing }} Beziehung(en) anderer Objekte, die darauf
+    zeigen{% endif %}</label>
+  <p class="muted">Ohne Haken bleibt die Hülle: Kennung, Typ, Titel und Schlüssel; andere Objekte
+  behalten ihre Beziehung darauf.</p>
+  <button class="danger">Endgültig löschen</button>
+</form>
+</div>
+{% else %}<p class="err">{{ pv.why }}</p>{% endif %}
+{% endif %}
+<p><a href="/zwilling/loeschungen">Spur der Löschungen ansehen</a></p>
+"""
+
+TWIN_ERASURES_BODY = """
+<a class="back" href="/zwilling">← Zurück zum Zwilling</a>
+<div class="pagehead"><h1>Löschungen im Zwilling</h1></div>
+{% if error %}<p class="err">{{ error }}</p>{% endif %}
+{% if msg %}<p class="ok">{{ msg }}</p>{% endif %}
+<p class="muted">Die Spur ohne Inhalt (RFC-0090 §6): nie Titel, Schlüssel oder Werte.</p>
+{% if rows %}
+<table><tr><th>Wann</th><th>Wer</th><th>Typ</th><th>Objekte</th><th>Zeilen</th><th>Zeitreihen</th>
+<th>Hülle</th><th>Grund</th></tr>
+{% for e in rows %}<tr><td class="muted">{{ e.at[:16]|replace('T', ' ') }}</td><td>{{ e.by }}</td>
+<td><code>{{ e.type }}</code></td><td>{{ e.objects }}</td><td>{{ e.rows }}</td><td>{{ e.series }}</td>
+<td>{{ 'gelöscht' if e.whole else 'bleibt' }}</td><td>{{ e.reason }}</td></tr>{% endfor %}
+</table>
+{% else %}<p>Noch keine Löschung.</p>{% endif %}
+"""
+
+ERASE_ROWS = (("groups", "Gruppen"), ("attributes", "Werte samt Geschichte"),
+              ("relations", "Beziehungen samt Geschichte"), ("activities", "Aktivitäten"),
+              ("periods", "Werte je Zeitraum"), ("statuses", "Statuswechsel"),
+              ("renames", "frühere Titel"), ("events", "Ereignisse"),
+              ("states", "Schnappschüsse des Relais"), ("bus_events", "Kopien im Ereignisspeicher"))
+
+
+def require_twin_erase():
+    if not (caller_roles() & {"tenant_admin", "server_admin"}):
+        return ("Zugriff verweigert: Löschen im Zwilling erfordert die Rolle "
+                "tenant_admin (RFC-0090 D6)."), 403
+    return None
+
+
+def _backup_until():
+    """Roughly until when backups made before today may still hold an erased
+    object: today plus the kept generations of the daily backup -- None
+    when this node keeps none."""
+    sched = _read_json(BACKUP_SCHEDULE) or {}
+    if not sched.get("enabled"):
+        return None
+    try:
+        keep = max(1, int(sched.get("keep") or 2))
+    except (TypeError, ValueError):
+        keep = 2
+    return (datetime.now(timezone.utc).date() + timedelta(days=keep)).strftime("%d.%m.%Y")
+
+
+@app.get("/zwilling/object/<obj_id>/loeschen")
+def twin_object_erase_page(obj_id):
+    denied = require_twin_erase()
+    if denied:
+        return denied
+    try:
+        r = _twin_call("GET", f"/internal/twin/objects/{obj_id}/erase")
+    except requests.RequestException as e:
+        return page(TWIN_ERASE_BODY, "Löschen", "twin", pv=None, bare_id=_bare(obj_id),
+                    error=f"Der Zwilling antwortet nicht ({type(e).__name__}).")
+    if r.status_code != 200:
+        return page(TWIN_ERASE_BODY, "Löschen", "twin", pv=None, bare_id=_bare(obj_id),
+                    error=r.text or f"HTTP {r.status_code}")
+    return page(TWIN_ERASE_BODY, "Löschen", "twin", pv=r.json(), bare_id=_bare(obj_id),
+                rows_labels=ERASE_ROWS, backup_until=_backup_until(),
+                error=request.args.get("msg"))
+
+
+@app.post("/zwilling/object/<obj_id>/loeschen")
+def twin_object_erase(obj_id):
+    denied = require_twin_erase()
+    if denied:
+        return denied
+    body = {"confirm": request.form.get("confirm") or "",
+            "reason": request.form.get("reason") or "",
+            "whole": request.form.get("whole") == "1"}
+    try:
+        r = _twin_call("POST", f"/internal/twin/objects/{obj_id}/erase", json=body,
+                       timeout=60)
+    except requests.RequestException as e:
+        return redirect(f"/zwilling/object/{obj_id}/loeschen?msg="
+                        + quote(f"Der Zwilling antwortet nicht ({type(e).__name__})."), code=303)
+    if r.status_code != 200:
+        return redirect(f"/zwilling/object/{obj_id}/loeschen?msg="
+                        + quote(r.text or f"HTTP {r.status_code}"), code=303)
+    d = r.json()
+    msg = (f"Gelöscht: {d['objects']} Objekt(e) vom Typ {d['type']}, {d['rows']} Zeilen"
+           + (f", {d['series']} Zeitreihe(n)" if d.get("series") else "")
+           + (", samt Hülle" if d.get("whole") else ", die Hülle bleibt")
+           + (f"; {d['shares']} Freigabe(n) benachrichtigt" if d.get("shares") else "") + ".")
+    return redirect("/zwilling/loeschungen?msg=" + quote(msg), code=303)
+
+
+@app.get("/zwilling/loeschungen")
+def twin_erasures_page():
+    denied = require_twin_erase()
+    if denied:
+        return denied
+    try:
+        r = _twin_call("GET", "/internal/twin/erasures")
+    except requests.RequestException as e:
+        return page(TWIN_ERASURES_BODY, "Löschungen", "twin", rows=[],
+                    error=f"Der Zwilling antwortet nicht ({type(e).__name__}).")
+    rows = r.json().get("erasures", []) if r.status_code == 200 else []
+    return page(TWIN_ERASURES_BODY, "Löschungen", "twin", rows=rows,
+                msg=request.args.get("msg"),
+                error=None if r.status_code == 200 else (r.text or f"HTTP {r.status_code}"))
 
 
 @app.get("/zwilling/object/<obj_id>")

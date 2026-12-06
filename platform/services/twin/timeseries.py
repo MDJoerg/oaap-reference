@@ -402,6 +402,36 @@ class PostgresDriver:
         self.conn.commit()
         return s
 
+    def erase_objects(self, object_ids, by="?"):
+        """Every series of these objects with all their points (an erasure,
+        RFC-0090 §6) -> number of series. The audit keeps who and how many,
+        never the object, measure or labels."""
+        with self.conn.cursor() as cur:
+            cur.execute(f"SELECT id FROM {self._q('series')} WHERE object_id = ANY(%s)",
+                        (list(object_ids),))
+            sids = [r[0] if not isinstance(r, dict) else r["id"] for r in cur.fetchall()]
+        self.conn.commit()
+        points = 0
+        for sid in sids:
+            s = self.get_series(sid)
+            pol = s["policy"]
+            with self.conn.cursor() as cur:
+                cur.execute(f"DELETE FROM {self._q('raw_' + pol)} WHERE series_id = %s", (sid,))
+                points += cur.rowcount
+                for tier in tiers_of(pol):
+                    cur.execute(f"DELETE FROM {self._q(f'a{tier}_{pol}')} WHERE series_id = %s",
+                                (sid,))
+                cur.execute(f"DELETE FROM {self._q('text_states')} WHERE series_id = %s", (sid,))
+                cur.execute(f"DELETE FROM {self._q('dirty')} WHERE series_id = %s", (sid,))
+                cur.execute(f"DELETE FROM {self._q('series')} WHERE id = %s", (sid,))
+        if sids:
+            with self.conn.cursor() as cur:
+                cur.execute(f"""INSERT INTO {self._q('audit')} (who, action, series_id, detail)
+                    VALUES (%s, 'object.erased', 0, %s::jsonb)""",
+                            (by, json.dumps({"series": len(sids), "raw_points": points})))
+        self.conn.commit()
+        return len(sids)
+
     # -- writing --
 
     def admit(self, n, now, limit=DEFAULT_POINTS_PER_MINUTE):

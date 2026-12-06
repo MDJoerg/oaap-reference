@@ -237,7 +237,7 @@ ok("... freigegeben mit wem und Betreff-Praefix", st[TX]["state"] == "granted"
 ok("... App-Typ nur adressiert", st["app.vorgaenge.case.statuschanged.v1"]["state"] == "addressed")
 ok("... Zustellung: 12 zugestellt", ov["instances"][0]["push"]["delivered"] == 12
    and ov["instances"][0]["push"]["started"])
-ok("... die Plattformtypen alle neun (mit den zwei der Tore)", len(ov["platform_types"]) == 9)
+ok("... die Plattformtypen alle zehn (mit den zwei der Tore und object.erased)", len(ov["platform_types"]) == 10)
 
 json.dump(OV_CAT, open(os.path.join(apps, "events-catalog.json"), "w"))
 json.dump({"instances": {"inv1-pp-a": {"tenant": "T1"}, "fremd": {"tenant": "T2"}}},

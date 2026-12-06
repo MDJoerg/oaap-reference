@@ -674,8 +674,8 @@ def changes(conn, types, since, limit, share=None):
     """(changes, next, more) -- events of objects of these types after the
     event id `since`, in order. `since` = 'now' starts at the latest event.
     With a share (RFC-0145): only events of objects in its scope now, and
-    its own `share.left` / `share.entered` at their position; those carry
-    the position as `id` and their own `seq`."""
+    its own `share.left` / `share.entered` / `object.erased` at their
+    position; those carry the position as `id` and their own `seq`."""
     with conn.cursor() as cur:
         cur.execute("SELECT coalesce(max(id), 0) AS m FROM events "
                     "WHERE recorded_at < now() - %s * interval '1 second'", (FEED_LAG_S,))
@@ -691,9 +691,11 @@ def changes(conn, types, since, limit, share=None):
             raise Bad("'since' is the 'next' of the last answer, 0, or 'now'")
         cur.execute("SELECT alias_id, canonical_id FROM aliases WHERE unmerged_at IS NULL")
         alias = {str(r["alias_id"]): str(r["canonical_id"]) for r in cur.fetchall()}
+        # an erased object's row may be gone: its event carries the type (RFC-0090 §6)
         cur.execute("SELECT e.id, e.recorded_at, e.kind, e.object_id, e.group_key, e.origin, "
-                    "o.type_key FROM events e JOIN objects o ON o.id = e.object_id "
-                    "WHERE e.id > %s AND e.id <= %s AND o.type_key = ANY(%s) "
+                    "coalesce(o.type_key, e.type_key) AS type_key FROM events e "
+                    "LEFT JOIN objects o ON o.id = e.object_id "
+                    "WHERE e.id > %s AND e.id <= %s AND coalesce(o.type_key, e.type_key) = ANY(%s) "
                     "ORDER BY e.id LIMIT %s", (since, settled, sorted(types), limit + 1))
         rows = cur.fetchall()
     more = len(rows) > limit
@@ -710,8 +712,8 @@ def changes(conn, types, since, limit, share=None):
         while oid in alias and oid not in seen:
             seen.add(oid)
             oid = alias[oid]
-        if scope is not None and oid not in scope:
-            continue
+        if scope is not None and (oid not in scope or r["kind"] == "object.erased"):
+            continue                  # a share hears of an erasure from its own feed
         c = {"id": int(r["id"]), "at": r["recorded_at"].isoformat().replace("+00:00", "Z"),
              "kind": r["kind"], "object": urn(oid), "type": r["type_key"],
              "group": r["group_key"] or None, "origin": r["origin"]}

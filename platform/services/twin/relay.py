@@ -352,6 +352,26 @@ def bus_rows(done, granted):
     return out
 
 
+def clear_erased(conn, tenant_id, client, acks, event_ids):
+    """Empty the retained topics of erased objects (RFC-0090 §6): an empty
+    retained publish removes what the broker keeps. None when done, else the
+    problem -- the watermark then stays before the erasure and it is tried
+    again (an empty publish twice is harmless)."""
+    import twin_erase as te
+    with conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT event_id, object_id, type_key, groups FROM erasure_clear "
+                        "WHERE event_id = ANY(%s) ORDER BY event_id", (list(event_ids),))
+            rows = cur.fetchall()
+    items = [(t, b"") for r in rows for t in te.topics(
+        tenant_id, r["type_key"], r["object_id"], r["groups"],
+        lambda p: bool(_SEGMENT_RE.fullmatch(p or "")))]
+    if not items:
+        return None
+    n_ok, err = publish_batch(client, acks, items)
+    return err if n_ok < len(items) else None
+
+
 def relay_tenant(conn, tenant_id, client, acks, problem):
     """Publish this tenant's rows past its watermark, at most BATCH, in
     order. Returns (problem, full): the problem that stopped it (or the
@@ -373,12 +393,16 @@ def relay_tenant(conn, tenant_id, client, acks, problem):
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT e.id, e.recorded_at, e.kind, e.object_id, e.group_key, "
-                "e.origin, o.type_key FROM events e "
+                "e.origin, coalesce(o.type_key, e.type_key) AS type_key FROM events e "
                 "LEFT JOIN objects o ON o.id = e.object_id "
                 "WHERE e.id > %s ORDER BY e.id LIMIT %s",
                 (wm["last_event_id"], BATCH))
             rows = cur.fetchall()
             for row in rows:
+                if row["kind"] == "object.erased":
+                    # nothing retained about it: its topics are emptied below
+                    plan.append([row, None, None, None])
+                    continue
                 topic = topic_for(tenant_id, row["type_key"], row["object_id"],
                                   row["group_key"])
                 payload = None
@@ -394,6 +418,11 @@ def relay_tenant(conn, tenant_id, client, acks, problem):
         row, topic = item[0], item[1]
         if topic and row["kind"] == "status.changed":
             item[1], item[3] = topic + "/status", status_message(conn, row)
+    erased = [row["id"] for row, *_ in plan if row["kind"] == "object.erased"]
+    if erased:
+        err = clear_erased(conn, tenant_id, client, acks, erased)
+        if err:
+            return err, False
     sendable = [i for i, (row, topic, _p, _m) in enumerate(plan) if topic]
     n_ok, err = publish_batch(client, acks, [
         (plan[i][1], plan[i][3] or message_for(plan[i][0])) for i in sendable])
@@ -412,17 +441,25 @@ def relay_tenant(conn, tenant_id, client, acks, problem):
             with conn.cursor() as cur:
                 for row, _topic, payload, _m in done:
                     if payload is not None:
+                        # an erasure between the read and here took the event
+                        # with it: no snapshot of the erased object (RFC-0090 §6)
                         cur.execute(
-                            "INSERT INTO states (event_id, object_id, group_key, "
-                            "payload) VALUES (%s, %s, %s, %s::jsonb) "
+                            "INSERT INTO states (event_id, object_id, group_key, payload) "
+                            "SELECT %s, %s, %s, %s::jsonb WHERE EXISTS "
+                            "(SELECT 1 FROM events WHERE id = %s) "
                             "ON CONFLICT (event_id) DO NOTHING",
                             (row["id"], row["object_id"], row["group_key"],
-                             json.dumps(payload)))
-                for (eid, typ, subj, data, _row), sem in copies:
+                             json.dumps(payload), row["id"]))
+                for (eid, typ, subj, data, row), sem in copies:
                     cur.execute(
                         "INSERT INTO bus_events (id, type, source_instance, source_app, "
-                        "subject, data, semantic) VALUES (%s, %s, 'platform:twin', "
-                        "'platform', %s, %s, %s)", (eid, typ, subj, json.dumps(data), sem))
+                        "subject, data, semantic) SELECT %s, %s, 'platform:twin', "
+                        "'platform', %s, %s, %s WHERE EXISTS "
+                        "(SELECT 1 FROM events WHERE id = %s)",
+                        (eid, typ, subj, json.dumps(data), sem, row["id"]))
+                if erased:
+                    cur.execute("DELETE FROM erasure_clear WHERE event_id = ANY(%s)",
+                                ([i for i in erased if i <= done[-1][0]["id"]],))
                 last = done[-1][0]["id"]
                 cur.execute(
                     "UPDATE relay_watermark SET last_event_id = %s, "

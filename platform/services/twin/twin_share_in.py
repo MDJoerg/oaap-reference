@@ -36,6 +36,10 @@ tenant's own twin:
 - **Personal attributes** (stage 3, §6): the model names the ones the
   provider lets leave, each with its reason; they are kept in `personal`
   and shown with the incoming share and on every replica object.
+- **Erasure** (stage 3, §6; RFC-0090 D6): `object.erased` in the share's
+  feed erases the copy whole (`erase_replica`), before anything else of the
+  same read, with this twin's own trace. Once the share has ended the
+  tenant admin may erase a copy by hand (`twin_erase.may`).
 
 `fetch(method, url, key, body=None, ca=None)` -> (status, parsed JSON or
 None) is hooks.get_json in the service and a fake in the tests.
@@ -560,7 +564,7 @@ def catch_up(conn, tenant_id, tenant_label, inc, fetch):
     if isinstance(nm, str):
         nm = json.loads(nm)
     cursor = inc["cursor"]
-    touched, left, entered, retired, n = set(), set(), set(), set(), 0
+    touched, left, entered, retired, erased, n = set(), set(), set(), set(), set(), 0
     while True:
         doc = _get(fetch, inc, f"/changes?since={cursor}&limit={PAGE}")
         for c in doc.get("changes") or []:
@@ -576,6 +580,8 @@ def catch_up(conn, tenant_id, tenant_label, inc, fetch):
                 entered.add(pid)
                 left.discard(pid)
                 touched.add(pid)
+            elif kind == "object.erased":
+                erased.add(pid)
             elif kind == "object.retired":
                 retired.add(pid)
             elif kind != "type.created":
@@ -585,6 +591,14 @@ def catch_up(conn, tenant_id, tenant_label, inc, fetch):
             break
     if n == 0:
         return 0, cursor
+    if erased:
+        # first and on its own: a reload below must not keep what the provider erased
+        erase_replica(conn, inc, erased)
+        conn.commit()
+        touched -= erased
+        left -= erased
+        entered -= erased
+        retired -= erased
     if len(touched - left) > RESYNC_AT:
         load(conn, tenant_id, tenant_label, inc, fetch)
         return n, cursor
@@ -594,6 +608,28 @@ def catch_up(conn, tenant_id, tenant_label, inc, fetch):
         conn.rollback()
         load(conn, tenant_id, tenant_label, inc, fetch)
     return n, cursor
+
+
+def erase_replica(conn, inc, pids):
+    """The provider erased these objects (RFC-0145 §6, RFC-0090 §6): their
+    copies go too, whole -- with the trace in this twin's own `erasures`
+    and an `object.erased` of its own, so whoever reads this replica further
+    hears of it as well. -> number of copies erased."""
+    import twin_erase as te
+    o = origin(inc["label"])
+    k = 0
+    for pid in sorted(pids):
+        oid = tw.find_by_source_key(conn, o, pid)
+        if oid is not None:
+            te.erase(conn, oid, o, o, f"beim Anbieter gelöscht (Freigabe {inc['label']})",
+                     whole=True, check_title=False)
+            k += 1
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM share_in_left WHERE share_in = %s "
+                    "AND provider_id = ANY(%s::uuid[])", (inc["id"], sorted(pids)))
+    if k:
+        _counts(conn, inc)
+    return k
 
 
 def _apply(conn, tenant_id, inc, fetch, nm, touched, left, entered, retired):

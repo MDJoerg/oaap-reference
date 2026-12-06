@@ -109,6 +109,7 @@ import twin_status as tst
 import twin_share as tsh
 import twin_share_in as tsin
 import twin_tree as twin_tree_read
+import twin_erase as te
 import twin_sync as tsy
 import twin_values as tv
 import twin_write as tw
@@ -2445,6 +2446,127 @@ def twin_merge():
     finally:
         conn.close()
     return "", 204
+
+
+def _erase_target(conn, obj_id, roles):
+    """(preview, None) or (None, (sentence, code)) -- the object, and whether
+    this person may erase it (RFC-0090 D6)."""
+    try:
+        pv = te.preview(conn, obj_id)
+    except te.Refused as e:
+        return None, (str(e), e.code)
+    ended = None
+    if pv["replica"]:
+        rep = tsin.replica_of(conn, pv["owner"]) or {}
+        ended = rep.get("ended_at")
+    why = te.may(roles, pv["owner"], ended)
+    return pv, why
+
+
+@app.get("/internal/twin/objects/<obj_id>/erase")
+def twin_erase_preview(obj_id):
+    """What erasing this object would remove -- counts, never values -- and
+    whether the person may (`allowed`, `why`). RFC-0090 §6, D6."""
+    person, err, code = require_person()
+    if err:
+        return err, code
+    _username, tenant_id, roles = person
+    m = OBJ_ID_RE.match(obj_id)
+    if not m:
+        return "malformed object id", 400
+    conn = get_conn(tenant_id)
+    if conn is None:
+        return "this tenant has no twin schema yet", 409
+    try:
+        with conn:
+            pv, why = _erase_target(conn, m.group(1), roles)
+    finally:
+        conn.close()
+    if pv is None:
+        return why
+    series = 0
+    drv = get_ts(tenant_id)
+    if drv is not None:
+        try:
+            canon = pv["object"].rsplit(":", 1)[-1]
+            series = sum(1 for x in drv.list(canon))
+        finally:
+            drv.conn.close()
+    return jsonify({**pv, "series": series, "allowed": why is None,
+                    "why": why[0] if why else None})
+
+
+@app.post("/internal/twin/objects/<obj_id>/erase")
+def twin_erase_object(obj_id):
+    """Erase an object: the title typed as confirmation, a reason; `whole`
+    takes the hull too. The trace keeps no title, key or value (D6)."""
+    person, err, code = require_person()
+    if err:
+        return err, code
+    username, tenant_id, roles = person
+    m = OBJ_ID_RE.match(obj_id)
+    if not m:
+        return "malformed object id", 400
+    body = request.get_json(silent=True) or {}
+    conn = get_conn(tenant_id)
+    if conn is None:
+        return "this tenant has no twin schema yet", 409
+    try:
+        with conn:
+            pv, why = _erase_target(conn, m.group(1), roles)
+            if pv is None or why:
+                return why
+            try:
+                res = te.erase(conn, m.group(1), username, f"tenant:{username}",
+                               body.get("reason"), body.get("confirm"),
+                               whole=bool(body.get("whole")))
+            except te.Refused as e:
+                return str(e), e.code
+    finally:
+        conn.close()
+    res["series"] = _erase_series(tenant_id, res, username)
+    out = {k: v for k, v in res.items() if k != "ids"}
+    return jsonify(out)
+
+
+def _erase_series(tenant_id, res, who):
+    """The time series of an erased object, after the twin committed; the
+    count goes into the trace."""
+    drv = get_ts(tenant_id)
+    if drv is None:
+        return 0
+    try:
+        n = te.erase_series(drv, res["ids"], who)
+    finally:
+        drv.conn.close()
+    if n:
+        conn = get_conn(tenant_id)
+        try:
+            with conn:
+                te.note_series(conn, res["event"], n)
+        finally:
+            conn.close()
+    return n
+
+
+@app.get("/internal/twin/erasures")
+def twin_erasures():
+    """The trace of erasures: when, by whom, type, counts, reason."""
+    person, err, code = require_person()
+    if err:
+        return err, code
+    _username, tenant_id, roles = person
+    if not set(roles) & {"tenant_admin", "server_admin"}:
+        return "the trace of erasures is the tenant_admin's to read", 403
+    conn = get_conn(tenant_id)
+    if conn is None:
+        return jsonify({"erasures": []})
+    try:
+        with conn:
+            rows = te.trace(conn)
+    finally:
+        conn.close()
+    return jsonify({"erasures": rows})
 
 
 @app.post("/internal/twin/unmerge")

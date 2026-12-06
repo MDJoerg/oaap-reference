@@ -13,6 +13,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # twin_values.py the value checks and periods (RFC-0120 stage 2),
 # twin_tree.py the relation tree read in bulk (RFC-0123 D26),
 # twin_share.py a partner's share, a client scoped to a subtree (RFC-0145),
+# twin_erase.py erasure, really gone with a trace (RFC-0090 §6, D6),
 # twin_share_in.py the partner's side: the incoming share and its replica,
 # twin_sync.py the door's writes (types, upsert, batch, retire, webhooks) and
 # hooks.py the webhook delivery, run by the 'hooks' service (RFC-0120 stage 3).
@@ -32,7 +33,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # gate_events.py hands the gates' events to the bus (RFC-0135 stage 2b):
 # the host runs it here when its outbox has something (docker exec).
 COPY app.py relay.py timeseries.py ts_admin.py fleet.py \
-     twin_write.py twin_read.py twin_values.py twin_sync.py twin_inbound.py twin_status.py twin_tree.py twin_share.py twin_share_in.py hooks.py semantic.py fleet_model.py fleet_twin.py fleet_sink.py \
+     twin_write.py twin_read.py twin_values.py twin_sync.py twin_inbound.py twin_status.py twin_tree.py twin_share.py twin_share_in.py twin_erase.py hooks.py semantic.py fleet_model.py fleet_twin.py fleet_sink.py \
      fleet_affected.py assets_model.py assets_twin.py assets_run.py mcp_door.py \
      shortlinks_model.py shortlinks_run.py \
      bus_model.py bus_door.py bus_push.py gate_events.py ./

@@ -488,6 +488,9 @@ PLATFORM_TYPES.update({
         "changed", "Objekt im Zwilling geändert",
         dict(_OBJ, change={"type": "string", "enum": _CHANGES}), ("type", "change")),
     "oaap.twin.object.retired.v1": _twin_type("retired", "Objekt im Zwilling stillgelegt", dict(_OBJ)),
+    # RFC-0090 §6: the object's details (and perhaps its hull) are gone; the
+    # event says only that and the type -- an app erases what it copied
+    "oaap.twin.object.erased.v1": _twin_type("erased", "Objekt im Zwilling gelöscht", dict(_OBJ)),
     "oaap.twin.object.statuschanged.v1": _twin_type(
         "statuschanged", "Status eines Objekts im Zwilling gewechselt",
         dict(_OBJ, **{"from": {"type": ["string", "null"], "maxLength": 80},
@@ -519,6 +522,7 @@ for _t, _p in PLATFORM_TYPES.items():
 
 _TWIN_KIND = {"object.created": "oaap.twin.object.created.v1",
               "object.retired": "oaap.twin.object.retired.v1",
+              "object.erased": "oaap.twin.object.erased.v1",
               "status.changed": "oaap.twin.object.statuschanged.v1"}
 _TWIN_KIND.update({k: "oaap.twin.object.changed.v1" for k in _CHANGES})
 
