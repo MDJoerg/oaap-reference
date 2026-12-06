@@ -44,6 +44,7 @@ import twin_write as tw
 LABEL_RE = re.compile(r"^[a-z][a-z0-9-]{1,19}$")
 POLL_S = 900                 # D1: without a ring, read every 15 minutes
 RESYNC_AT = 200              # more touched objects than this: read the export again
+BULK = True                  # the first load in a few statements (tests compare both ways)
 PAGE = 1000
 CHUNK = 500                  # objects per transaction of a load
 BELL_KINDS = []              # every kind rings
@@ -215,6 +216,14 @@ class NeedLoad(RuntimeError):
 def write_node(d, nm, node, periodic):
     """Upsert one provider object (export node or object read) without its
     relations -> replica id."""
+    body = node_body(nm, node, periodic)
+    if body is None:
+        return None
+    return d.upsert(_pid(node["id"]), body)["id"]
+
+
+def node_body(nm, node, periodic):
+    """The replica's {type, title, groups} of one provider object, or None."""
     ptype = node.get("type")
     tkey = nm["types"].get(ptype)
     if tkey is None:
@@ -234,8 +243,100 @@ def write_node(d, nm, node, periodic):
         if first is None:
             return None
         groups[first] = {"attributes": {}}
-    return d.upsert(_pid(node["id"]), {"type": tkey, "title": node.get("title") or "?",
-                                       "groups": groups})["id"]
+    return {"type": tkey, "title": node.get("title") or "?", "groups": groups}
+
+
+def bulk_first(conn, d, nm, nodes, edges, periodic):
+    """The first load into an empty replica in a few statements instead of
+    some twenty per object (0.1.465 measured 4 min for 11 111 objects
+    through `Door.upsert`). The same rows and events the door writes, the
+    same checks made once per group type and attribute type: type owned,
+    group active and on that type, attribute and relation named by the
+    group, values of their registered type -- a refusal stops the load as
+    the door's would."""
+    import psycopg2.extras
+    import uuid
+    import twin_values as tv
+    who = d.origin
+    bodies, gdefs = [], {}
+    for node in nodes:
+        b = node_body(nm, node, periodic)
+        if b is None:
+            continue
+        if b["type"] not in d.owns:
+            tsy._refuse(f"'{who}' may not create objects of '{b['type']}'", 403)
+        for g, c in b["groups"].items():
+            if (g, b["type"]) not in gdefs:
+                gdefs[(g, b["type"])] = d._group_type(g, b["type"])
+            allowed = gdefs[(g, b["type"])].get("attributes")
+            extra = [k for k in c["attributes"] if allowed and k not in allowed]
+            if extra:
+                tsy._refuse(f"group '{g}' has no attribute '{extra[0]}'")
+        bodies.append((tsy.source_key(_pid(node["id"])), b))
+    adefs = tv.attribute_types(conn, {k for _p, b in bodies for c in b["groups"].values()
+                                      for k in c["attributes"]})
+    objs, keys, grps, attrs, events, ids = [], [], [], [], [], {}
+    for pid, b in bodies:
+        oid = str(uuid.uuid4())
+        ids[pid] = (oid, b["type"])
+        title = tsy._title(b["title"], "") or "?"
+        core = next(iter(b["groups"]))
+        objs.append((oid, b["type"], title, who, who))
+        keys.append((oid, who, pid, who))
+        events.append(("object.created", oid, core, who))
+        for g, c in b["groups"].items():
+            grps.append((oid, g, who, who))
+            vals = []
+            for k, v in c["attributes"].items():
+                if tv.periodic(adefs.get(k)):
+                    raise tw.Refused(f"attribute '{k}' has periods", 400)
+                try:
+                    v = tv.check(k, adefs.get(k), v)
+                except tv.Wrong as e:
+                    raise tw.Refused(str(e), 400)
+                vals.append((oid, g, k, json.dumps(v), who))
+            attrs += vals
+            if vals or g != core:
+                events.append(("group.written", oid, g, who))
+    have_g = {(r[0], r[1]) for r in grps}
+    rels, rel_groups, rel_seen = [], set(), set()
+    back = {v: k for k, v in nm["types"].items()}
+    for e in edges:
+        src, tgt = ids.get(_pid(e["source"])), ids.get(_pid(e["target"]))
+        if src is None or tgt is None:
+            continue
+        trip = f"{back.get(src[1])}|{e['key']}|{back.get(tgt[1])}"
+        rk, home = nm["relations"].get(trip), (nm.get("home") or {}).get(trip)
+        if rk is None or home is None:
+            raise NeedLoad(f"relation {trip}")
+        gd = gdefs.get((home, src[1])) or d._group_type(home, src[1])
+        gdefs[(home, src[1])] = gd
+        if gd.get("relations") and rk not in gd["relations"]:
+            tsy._refuse(f"group '{home}' has no relation '{rk}'")
+        if (src[0], home, rk, tgt[0], who) in rel_seen:
+            continue
+        rel_seen.add((src[0], home, rk, tgt[0], who))
+        rels.append((src[0], home, rk, tgt[0], who))
+        if (src[0], home) not in have_g:
+            grps.append((src[0], home, who, who))
+            have_g.add((src[0], home))
+        rel_groups.add((src[0], home))
+    events += [("group.written", o, g, who) for o, g in sorted(rel_groups)]
+    with conn.cursor() as cur:
+        ex = psycopg2.extras.execute_values
+        ex(cur, "INSERT INTO objects (id, type_key, title, owner_origin, recorded_by) VALUES %s",
+           objs, page_size=1000)
+        ex(cur, "INSERT INTO source_keys (object_id, origin, source_key, recorded_by) VALUES %s",
+           keys, page_size=1000)
+        ex(cur, "INSERT INTO groups (object_id, group_key, origin, created_by) VALUES %s",
+           grps, page_size=1000)
+        ex(cur, "INSERT INTO attributes (object_id, group_key, attr_key, value, recorded_by) "
+                "VALUES %s", attrs, page_size=1000)
+        ex(cur, "INSERT INTO relations (object_id, group_key, rel_key, target_id, recorded_by) "
+                "VALUES %s", rels, page_size=1000)
+        ex(cur, "INSERT INTO events (kind, object_id, group_key, origin) VALUES %s",
+           events, page_size=1000)
+    return len(objs)
 
 
 def write_relations(conn, d, nm, pid, ptype, rels):
@@ -336,22 +437,26 @@ def load(conn, tenant_id, tenant_label, inc, fetch):
     d = door(conn, tenant_id, inc["label"], nm)
     periodic = _periodic(conn, {a for n in nodes for g in (n.get("groups") or {}).values()
                                 for a in (g.get("attributes") or {})})
-    for k in range(0, len(nodes), CHUNK):
-        for node in nodes[k:k + CHUNK]:
-            write_node(d, nm, node, periodic)
-        conn.commit()
-    rels = {}
-    for e in edges:
-        rels.setdefault(_pid(e["source"]), []).append((e["key"], _pid(e["target"])))
     tof = {_pid(n["id"]): n.get("type") for n in nodes}
     seen = set(tof)
     with conn.cursor() as cur:
         cur.execute("SELECT source_key FROM source_keys WHERE origin = %s", (d.origin,))
         have = {r["source_key"] for r in cur.fetchall()}
-    for k, pid in enumerate(sorted(seen)):
-        write_relations(conn, d, nm, pid, tof[pid], rels.get(pid, []))
-        if k % CHUNK == CHUNK - 1:
+    if not have and BULK:
+        bulk_first(conn, d, nm, nodes, edges, periodic)
+        conn.commit()
+    else:
+        for k in range(0, len(nodes), CHUNK):
+            for node in nodes[k:k + CHUNK]:
+                write_node(d, nm, node, periodic)
             conn.commit()
+        rels = {}
+        for e in edges:
+            rels.setdefault(_pid(e["source"]), []).append((e["key"], _pid(e["target"])))
+        for k, pid in enumerate(sorted(seen)):
+            write_relations(conn, d, nm, pid, tof[pid], rels.get(pid, []))
+            if k % CHUNK == CHUNK - 1:
+                conn.commit()
     _mark(conn, inc["id"], have - seen, True)
     _mark(conn, inc["id"], seen, False)
     return len(nodes)

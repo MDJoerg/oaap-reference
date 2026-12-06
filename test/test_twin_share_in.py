@@ -349,6 +349,52 @@ ok("Erstladung: kein personenbezogenes Feld, keine fremde Gruppe",
 ok("Erstladung: Typen des Partners t.pa.Muster…",
    {v[0] for v in rep.values()} == {"t.pa.MusterAccount", "t.pa.MusterSite", "t.pa.MusterRoom"},
    {v[0] for v in rep.values()})
+def signature(label):
+    """The replica of one share, its names made neutral: objects, groups,
+    attributes, relations, events -- to compare the bulk first load with
+    the door's object by object."""
+    o = "share:" + label
+    cap = label.capitalize()
+
+    def n(x):
+        return str(x).replace(cap, "L").replace(label, "l")
+    ob = sorted((r["source_key"], n(r["type_key"]), r["title"]) for r in q(
+        "SELECT s.source_key, o.type_key, o.title FROM twin_pa.objects o JOIN twin_pa.source_keys s "
+        "ON s.object_id = o.id AND s.origin = %s", o))
+    pid = {str(r["object_id"]): r["source_key"] for r in q(
+        "SELECT object_id, source_key FROM twin_pa.source_keys WHERE origin = %s", o)}
+    gr = sorted((pid[str(r["object_id"])], n(r["group_key"]), r["created_by"] == o) for r in q(
+        "SELECT object_id, group_key, created_by FROM twin_pa.groups WHERE origin = %s", o))
+    at = sorted((pid[str(r["object_id"])], n(r["group_key"]), r["attr_key"], json.dumps(r["value"]))
+                for r in q("SELECT a.* FROM twin_pa.current_attributes a JOIN twin_pa.source_keys s "
+                           "ON s.object_id = a.object_id AND s.origin = %s", o))
+    re_ = sorted((pid[str(r["object_id"])], n(r["group_key"]), n(r["rel_key"]),
+                  pid.get(str(r["target_id"])), r["valid_from"], r["valid_to"])
+                 for r in q("SELECT r.* FROM twin_pa.current_relations r JOIN twin_pa.source_keys s "
+                            "ON s.object_id = r.object_id AND s.origin = %s", o))
+    ev = sorted((r["kind"], n(r["group_key"])) for r in q(
+        "SELECT kind, group_key FROM twin_pa.events WHERE origin = %s", o))
+    return {"objects": ob, "groups": gr, "attributes": at, "relations": re_, "events": ev}
+
+
+with pa:
+    tuer = tsin.add(pa, "tuer", ADDRESS, "client:muster", {}, KEY["valid"], {}, "", "ta")
+    pa.cursor().execute("UPDATE share_in SET state = 'test' WHERE id = %s", (tuer["id"],))
+tsin.BULK = False
+try:
+    with pa:
+        with pa.cursor() as cur_:
+            cur_.execute("SELECT * FROM share_in WHERE id = %s", (tuer["id"],))
+            inc_t = cur_.fetchone()
+        tsin.load(pa, "pa", "pa", inc_t, fetch)
+finally:
+    tsin.BULK = True
+s_bulk, s_door = signature("muster"), signature("tuer")
+ok("Erstladung in Sammelschritten = dieselben Zeilen und Ereignisse wie Objekt für Objekt",
+   s_bulk == s_door and s_bulk["objects"] and s_bulk["relations"] and s_bulk["events"],
+   {k: (len(s_bulk[k]), len(s_door[k]),
+        sorted(set(map(str, s_bulk[k])) ^ set(map(str, s_door[k])))[:4]) for k in s_bulk})
+
 E = edges()
 want = {(IDS["A"], "spamusterAccountHasPartSite", IDS["A1"]),
         (IDS["A"], "spamusterAccountHasPartSite", IDS["A2"]),
@@ -359,7 +405,7 @@ want = {(IDS["A"], "spamusterAccountHasPartSite", IDS["A1"]),
 ok("Erstladung: die Beziehungen je Typenpaar (auch der Raum der Dublette hängt an Nord)",
    E == want, sorted(E ^ want))
 g = {r["key"] for r in q("SELECT key FROM oaap_model.type_definitions WHERE origin = 'tenant:pa' "
-                         "AND kind = 'group_types'")}
+                         "AND kind = 'group_types' AND key LIKE 'spamuster.%%'")}
 ok("Erstladung: Gruppen je Typ (eine Gruppe des Anbieters auf drei Typen)",
    g == {"spamuster.account.stock.loc", "spamuster.site.stock.loc", "spamuster.room.stock.loc"}, g)
 ok("Erstladung: Marke und Zustand", state()["state"] == "live" and state()["cursor"]
