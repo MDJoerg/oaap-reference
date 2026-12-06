@@ -103,7 +103,10 @@ def q(sql, *args):
 def typ(key, kind, d):
     q("INSERT INTO oaap_model.type_definitions (key, kind, origin, package, version, definition) "
       "VALUES (%s, %s, 'app:bestand', 'bestand', '0.1.0', %s)", key, kind, json.dumps(d))
-    q("INSERT INTO oaap_model.activations (tenant_id, type_key) VALUES ('ra', %s)", key)
+    if kind == "object_types":
+        # as an install does: only the object types are activated for the
+        # tenant, never the app's group types one by one (found 0.1.479)
+        q("INSERT INTO oaap_model.activations (tenant_id, type_key) VALUES ('ra', %s)", key)
 
 
 typ("StockNode", "object_types", {"key": "StockNode", "title": "Bestandsposition",

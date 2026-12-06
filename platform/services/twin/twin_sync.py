@@ -378,6 +378,14 @@ class Door:
             cur.execute("SELECT 1 FROM oaap_model.activations WHERE tenant_id = %s "
                         "AND type_key = %s", (self.tenant_id, gkey))
             active = cur.fetchone() is not None
+            if not active and row is not None and row["origin"] == self.origin:
+                # 0.24: an app's own group types are activated with their
+                # object type at install, not one by one -- the app writes
+                # its own group when the object type is active (found on
+                # oaap-test with sortiment 0.1.0, reference 0.1.479)
+                cur.execute("SELECT 1 FROM oaap_model.activations WHERE tenant_id = %s "
+                            "AND type_key = %s", (self.tenant_id, d.get("on")))
+                active = cur.fetchone() is not None
         if row is None or row["kind"] != "group_types" or not active:
             _refuse(f"group type '{gkey}' is not active for this tenant -- a client writes "
                     "groups its tenant has registered (POST /twin/v1/types)", 404)
