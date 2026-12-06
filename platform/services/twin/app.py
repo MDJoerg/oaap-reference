@@ -318,6 +318,13 @@ def _guard_internal_api():
     return None
 
 
+# Who may reach any '/internal/twin/*' person route at all -- the
+# portal's require_twin() plus server_admin (erasure of platform objects,
+# shares overview). 'partner' is deliberately absent (RFC-0145 §9).
+PERSON_READERS = frozenset({"user", "keyuser", "admin", "tenant_admin",
+                            "server_admin"})
+
+
 def require_person():
     """(username, tenant_id, roles) for a call the PORTAL makes on
     behalf of an already-verified person (RFC-0031 §6). Reachable only
@@ -332,6 +339,15 @@ def require_person():
         "X-OAAP-Person-Roles", "").split(",")))
     if not username or not tenant_id:
         return None, "missing person context (X-OAAP-Person-User/-Tenant)", 400
+    if not roles & PERSON_READERS:
+        # The second fence (RFC-0123 D21, RFC-0145 §9): the portal's
+        # require_twin() is the first; a person holding only 'partner'
+        # (a contact, RFC-0126) or no tenant role is refused here too,
+        # for reads as well as writes. Each route still checks its own
+        # narrower role on top.
+        return None, ("Zugriff verweigert: der Zwilling erfordert eine "
+                      "Mandantenrolle (user, keyuser, admin oder "
+                      "tenant_admin)."), 403
     return (username, tenant_id, roles), None, None
 
 
