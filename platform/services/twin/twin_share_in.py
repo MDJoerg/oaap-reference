@@ -420,6 +420,73 @@ def _get(fetch, inc, path):
     return doc
 
 
+def _replica_now(conn, origin, nm):
+    """The replica of one share as it stands, in four reads: {ids: pid ->
+    (oid, type, title), groups: {(oid, group)}, attrs: (oid, group) -> {key: value}, rels: oid ->
+    {group: {(rel, target oid)}}} -- current relations of the share's own
+    groups only."""
+    mine = set(nm["groups"].values())
+    ids, attrs, rels = {}, {}, {}
+    with conn.cursor() as cur:
+        cur.execute("SELECT s.source_key, o.id, o.type_key, o.title FROM source_keys s "
+                    "JOIN objects o ON o.id = s.object_id WHERE s.origin = %s", (origin,))
+        for r in cur.fetchall():
+            ids[r["source_key"]] = (str(r["id"]), r["type_key"], r["title"])
+        cur.execute("SELECT g.object_id, g.group_key FROM groups g JOIN source_keys s "
+                    "ON s.object_id = g.object_id AND s.origin = %s", (origin,))
+        groups = {(str(r["object_id"]), r["group_key"]) for r in cur.fetchall()}
+        cur.execute("SELECT a.object_id, a.group_key, a.attr_key, a.value FROM current_attributes a "
+                    "JOIN source_keys s ON s.object_id = a.object_id AND s.origin = %s", (origin,))
+        for r in cur.fetchall():
+            attrs.setdefault((str(r["object_id"]), r["group_key"]), {})[r["attr_key"]] = r["value"]
+        cur.execute("SELECT r.object_id, r.group_key, r.rel_key, r.target_id FROM current_relations r "
+                    "JOIN source_keys s ON s.object_id = r.object_id AND s.origin = %s "
+                    "WHERE r.valid_to IS NULL OR r.valid_to > now()", (origin,))
+        for r in cur.fetchall():
+            if r["group_key"] in mine:
+                rels.setdefault(str(r["object_id"]), {}).setdefault(r["group_key"], set()).add(
+                    (r["rel_key"], str(r["target_id"])))
+    return {"ids": ids, "groups": groups, "attrs": attrs, "rels": rels}
+
+
+def _same_node(now, pid, body):
+    """True when the replica already holds this body: same type and title,
+    every group there with every value equal. Anything else -> the door."""
+    have = now["ids"].get(pid)
+    if have is None or have[1] != body["type"] or have[2] != (tsy._title(body["title"], "") or "?"):
+        return False
+    for g, c in body["groups"].items():
+        if (have[0], g) not in now["groups"]:
+            return False
+        cur = now["attrs"].get((have[0], g)) or {}
+        for k, v in c["attributes"].items():
+            if k not in cur or json.dumps(cur[k], sort_keys=True) != json.dumps(
+                    v, sort_keys=True):
+                return False
+    return True
+
+
+def _same_relations(now, nm, pid, ptype, rels):
+    """True when the replica's current relations of this object are exactly
+    the provider's now (targets not in the replica left out, as
+    write_relations does)."""
+    have = now["ids"].get(pid)
+    if have is None:
+        return True                    # not in the replica: write_relations does nothing
+    back = {v: k for k, v in nm["types"].items()}
+    wanted = {}
+    for key, target in rels:
+        t = now["ids"].get(target)
+        if t is None:
+            continue
+        trip = f"{ptype}|{key}|{back.get(t[1])}"
+        rk, home = nm["relations"].get(trip), (nm.get("home") or {}).get(trip)
+        if rk is None or home is None:
+            return False               # write_relations raises NeedLoad
+        wanted.setdefault(home, set()).add((rk, t[0]))
+    return wanted == now["rels"].get(have[0], {})
+
+
 def load(conn, tenant_id, tenant_label, inc, fetch):
     """The export written into the replica -> number of objects. Objects
     in the replica the export no longer names are marked left."""
@@ -446,16 +513,30 @@ def load(conn, tenant_id, tenant_label, inc, fetch):
         bulk_first(conn, d, nm, nodes, edges, periodic)
         conn.commit()
     else:
-        for k in range(0, len(nodes), CHUNK):
-            for node in nodes[k:k + CHUNK]:
-                write_node(d, nm, node, periodic)
-            conn.commit()
+        # a filled replica: only what differs goes through the door (0.1.466
+        # measured 245 s for reading 11 111 objects again of which one had changed)
+        now = _replica_now(conn, d.origin, nm)
+        k = 0
+        for node in nodes:
+            body = node_body(nm, node, periodic)
+            if body is None or _same_node(now, _pid(node["id"]), body):
+                continue
+            write_node(d, nm, node, periodic)
+            k += 1
+            if k % CHUNK == 0:
+                conn.commit()
+        conn.commit()
         rels = {}
         for e in edges:
             rels.setdefault(_pid(e["source"]), []).append((e["key"], _pid(e["target"])))
-        for k, pid in enumerate(sorted(seen)):
+        now = _replica_now(conn, d.origin, nm)
+        k = 0
+        for pid in sorted(seen):
+            if _same_relations(now, nm, pid, tof[pid], rels.get(pid, [])):
+                continue
             write_relations(conn, d, nm, pid, tof[pid], rels.get(pid, []))
-            if k % CHUNK == CHUNK - 1:
+            k += 1
+            if k % CHUNK == 0:
                 conn.commit()
     _mark(conn, inc["id"], have - seen, True)
     _mark(conn, inc["id"], seen, False)

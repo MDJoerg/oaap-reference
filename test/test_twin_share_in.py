@@ -528,6 +528,46 @@ with pa:
 ok("erneut lesen: wieder fällig (und wieder abgelehnt, solange der Schlüssel nicht gilt)",
    run().get(IID) == "refused")
 
+# ------------------------------------------------------------- reading the export again
+def rows_of(label):
+    o = "share:" + label
+    return {t: q(f"SELECT count(*) AS n FROM twin_pa.{t} x JOIN twin_pa.source_keys s ON "
+                 f"s.object_id = x.object_id AND s.origin = %s", o)[0]["n"]
+            for t in ("attributes", "relations", "events", "groups")}
+
+
+def load_again(label):
+    with pa:
+        with pa.cursor() as cur_:
+            cur_.execute("UPDATE share_in SET key = %s WHERE label = %s", (KEY["valid"], label))
+            cur_.execute("SELECT * FROM share_in WHERE label = %s", (label,))
+            inc_ = cur_.fetchone()
+        tsin.load(pa, "pa", "pa", inc_, fetch)
+
+
+load_again("tuer")                    # catch up with what the provider changed meanwhile
+before = rows_of("tuer")
+DOOR_CALLS = []
+real_wn, real_wr = tsin.write_node, tsin.write_relations
+tsin.write_node = lambda *a, **k: DOOR_CALLS.append("node") or real_wn(*a, **k)
+tsin.write_relations = lambda *a, **k: DOOR_CALLS.append("rel") or real_wr(*a, **k)
+try:
+    load_again("tuer")
+finally:
+    tsin.write_node, tsin.write_relations = real_wn, real_wr
+ok("Export neu gelesen, nichts geändert: keine neue Zeile, kein Gang durch die Tür",
+   rows_of("tuer") == before and not DOOR_CALLS, (before, rows_of("tuer"), DOOR_CALLS))
+set_art("A1r1", "Lager neu", ago=5)
+load_again("tuer")
+after = rows_of("tuer")
+lager = q("SELECT a.value FROM twin_pa.current_attributes a JOIN twin_pa.source_keys s ON "
+          "s.object_id = a.object_id AND s.origin = 'share:tuer' AND s.source_key = %s "
+          "WHERE a.attr_key = 'art'", IDS["A1r1"])
+ok("Export neu gelesen, ein Wert geändert: genau diese Zeile und ein Ereignis",
+   after["attributes"] == before["attributes"] + 1 and after["events"] == before["events"] + 1
+   and after["relations"] == before["relations"] and lager and lager[0]["value"] == "Lager neu",
+   (before, after, lager))
+
 # ------------------------------------------------------------- registry only grows by INSERT
 import copy  # noqa: E402
 grown = copy.deepcopy(m)
