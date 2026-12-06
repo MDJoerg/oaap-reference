@@ -130,6 +130,28 @@ m.cmd_migrate_stream_close(None)
 ok("zweiter Lauf tut nichts (kein Neuladen, das selbst Streams kostet)",
    len(reloads) == 1)
 
+# 0.1.477, gefunden auf oaapx01 beim Flottenlauf: eine Instanz im
+# Standby leitet alle Routen an die Standby-Seite des Portals, ihre Seite
+# (Weckseite) hat also gar keinen App-Proxy und damit keine Verzoegerung. Die alte
+# Pruefung ("Marke fehlt") schrieb sie bei JEDEM Update neu und lud das
+# Gateway neu.
+reg = m.load_registry()
+reg["instances"]["ruht"] = {
+    "app_id": "gv", "app_name": "GV", "version": "1.0", "channel": "test",
+    "container": "oaap-ruht", "port": 8161, "svc_port": 4700,
+    "tenant": DEFAULT, "state": "standby",
+    "routes": [{"path": "/admin", "roles": ["admin"]},
+               {"path": "/", "roles": ["admin", "user"]}]}
+m.save_registry(reg)
+m.write_app_caddy("ruht", reg["instances"]["ruht"])
+ruht = open(os.path.join(m.CADDY_APPS_DIR, "ruht.caddy"),
+            encoding="utf-8").read()
+ok("Standby-Seite hat keinen App-Proxy (sonst prueft der Fall nichts)",
+   DELAY not in ruht and "reverse_proxy oaap-ruht" not in ruht, ruht)
+m.cmd_migrate_stream_close(None)
+ok("eine aktuelle Standby-Seite loest kein Neuladen aus",
+   len(reloads) == 1, len(reloads))
+
 print()
 print("Ein Plattform-Update laedt das Gateway neu, statt es neu zu starten (0.1.109)")
 

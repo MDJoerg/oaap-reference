@@ -8652,7 +8652,7 @@ def cmd_migrate_stream_close(_args):
         if not inst.get("routes") or not inst.get("svc_port"):
             continue
         body = _read_file(os.path.join(CADDY_APPS_DIR, f"{name}.caddy")) or ""
-        if marker not in body:
+        if marker not in body and body != app_caddy_text(name, inst):
             stale.append((name, inst))
     edge = _read_file(os.path.join(CADDY_APPS_DIR, "edge.caddy")) or ""
     edge_stale = bool(edge) and marker not in edge
@@ -25512,12 +25512,25 @@ def write_app_caddy(name, inst):
     """
     with open(os.path.join(CADDY_APPS_DIR, f"{name}.caddy"), "w",
               encoding="utf-8") as f:
-        f.write(caddy_site(inst["port"], inst["routes"], inst["container"],
-                           inst["svc_port"],
-                           (inst.get("visibility") or {}).get("groups"), name,
-                           throttle_plan(inst), services=route_targets(inst),
-                           tenant=instance_tenant_ref(inst),
-                           login_only=is_rehearsal(inst)))
+        f.write(app_caddy_text(name, inst))
+
+
+def app_caddy_text(name, inst):
+    """The site write_app_caddy writes for this instance today.
+
+    A migration step that asks "is this file stale?" compares against
+    this, not against a marker it expects in every file: a site whose
+    routes all show the portal's waking page (an instance in standby)
+    carries no app proxy and so no stream_close_delay, and was rewritten
+    -- and the gateway reloaded -- on every `oaap update` (0.1.477,
+    found on oaapx01).
+    """
+    return caddy_site(inst["port"], inst["routes"], inst["container"],
+                      inst["svc_port"],
+                      (inst.get("visibility") or {}).get("groups"), name,
+                      throttle_plan(inst), services=route_targets(inst),
+                      tenant=instance_tenant_ref(inst),
+                      login_only=is_rehearsal(inst))
 
 
 
