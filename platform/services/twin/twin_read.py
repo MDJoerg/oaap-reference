@@ -220,10 +220,12 @@ class Snapshot:
     """The visible part of one tenant's twin at one moment: objects of the
     bound types, the alias map, and (loaded on demand) the edges."""
 
-    def __init__(self, conn, types, at=None):
+    def __init__(self, conn, types, at=None, share=None):
         self.conn = conn
         self.types = sorted(types)
         self.at = at
+        # RFC-0145: a share sees its scope only (twin_share.in_share)
+        self.share = share
         self.moment = at or now()
         self.day = self.moment.date()
         self._edges = None
@@ -255,6 +257,11 @@ class Snapshot:
                     o = self.objects.get(str(r["object_id"]))
                     if o is not None:
                         o["title"] = r["old_title"]
+        if share is not None:
+            import twin_share as tsh
+            keep = tsh.in_share(conn, share, self.objects, at)
+            self.objects = {i: o for i, o in self.objects.items() if i in keep}
+            self._personal_out = None
 
     def canonical(self, i):
         seen = set()
@@ -300,6 +307,13 @@ class Snapshot:
         out = {i: {} for i in ids}
         if not ids:
             return out
+        if self.share is not None:
+            # RFC-0145 §3/§6: only the share's groups, personal attributes
+            # only those it names
+            if self.share["groups"] is not None:
+                only = (set(self.share["groups"]) & set(only) if only is not None
+                        else set(self.share["groups"]))
+            leave_out = set(leave_out) | self.personal_out()
         with self.conn.cursor() as cur:
             cur.execute("SELECT object_id, group_key, origin FROM groups "
                         "WHERE object_id = ANY(%s::uuid[]) AND created_at <= %s",
@@ -335,6 +349,16 @@ class Snapshot:
             if s and t in self.objects:
                 out[s[0]][s[1]]["relations"].append({"key": r["rel_key"], "target": urn(t)})
         return out
+
+    def personal_out(self):
+        if self._personal_out is None:
+            import twin_share as tsh
+            with self.conn.cursor() as cur:
+                cur.execute("SELECT key, definition FROM oaap_model.type_definitions "
+                            "WHERE kind = 'attribute_types'")
+                reg = {r["key"]: _defn(r["definition"]) for r in cur.fetchall()}
+            self._personal_out = tsh.personal_out(self.share, reg)
+        return self._personal_out
 
     def edges(self):
         """[(source, key, target, group)] among the visible objects."""
@@ -641,14 +665,20 @@ def graphml(snap, nodes, edges, reg):
     return "\n".join(out) + "\n"
 
 
-def changes(conn, types, since, limit):
+def changes(conn, types, since, limit, share=None):
     """(changes, next, more) -- events of objects of these types after the
-    event id `since`, in order. `since` = 'now' starts at the latest event."""
+    event id `since`, in order. `since` = 'now' starts at the latest event.
+    With a share (RFC-0145): only events of objects in its scope now, and
+    its own `share.left` / `share.entered` at their position; those carry
+    the position as `id` and their own `seq`."""
     with conn.cursor() as cur:
         cur.execute("SELECT coalesce(max(id), 0) AS m FROM events "
                     "WHERE recorded_at < now() - %s * interval '1 second'", (FEED_LAG_S,))
         settled = int(cur.fetchone()["m"])
         if since == "now":
+            if share is not None:
+                import twin_share as tsh
+                tsh.current(conn, share)
             return [], settled, False
         try:
             since = max(0, int(since or 0))
@@ -663,6 +693,11 @@ def changes(conn, types, since, limit):
         rows = cur.fetchall()
     more = len(rows) > limit
     rows = rows[:limit]
+    upto = rows[-1]["id"] if more else max(since, settled)
+    scope = None
+    if share is not None:
+        import twin_share as tsh
+        scope = tsh.current(conn, share)
     out = []
     for r in rows:
         oid = str(r["object_id"])
@@ -670,6 +705,8 @@ def changes(conn, types, since, limit):
         while oid in alias and oid not in seen:
             seen.add(oid)
             oid = alias[oid]
+        if scope is not None and oid not in scope:
+            continue
         c = {"id": int(r["id"]), "at": r["recorded_at"].isoformat().replace("+00:00", "Z"),
              "kind": r["kind"], "object": urn(oid), "type": r["type_key"],
              "group": r["group_key"] or None, "origin": r["origin"]}
@@ -683,5 +720,9 @@ def changes(conn, types, since, limit):
         for c in out:
             if c["id"] in found:
                 c["status"] = {"from": found[c["id"]]["from"], "to": found[c["id"]]["to"]}
-    nxt = out[-1]["id"] if more else max(since, settled)
-    return out, nxt, more
+    if share is not None:
+        own = [{"id": pos, "seq": seq, "at": _iso(at), "kind": kind, "object": urn(oid),
+                "type": None, "group": None, "origin": "share"}
+               for pos, seq, kind, oid, at in tsh.feed(conn, share, since, upto)]
+        out = sorted(out + own, key=lambda c: (c["id"], c.get("seq", 0)))
+    return out, upto, more

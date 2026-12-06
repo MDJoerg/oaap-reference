@@ -6681,6 +6681,31 @@ onsubmit="return confirm('Client und alle seine Schlüssel entfernen?')"><button
 {% endfor %}</table>
 {% else %}<p class="muted">Noch kein Client.</p>{% endif %}
 </div>
+<div class="card">
+<h2>Freigaben für Partner</h2>
+<p class="muted">Eine Freigabe ist ein Client, der nur einen Teilbaum liest: ab einem Objekt (etwa
+dem Konto eines Kunden) entlang der genannten Beziehungen nach unten, nur Objekte der Typen, die er
+liest. Alles andere -- andere Kunden, Artikel, Personen -- nennt ihm keine Tür, auch nicht der
+Änderungsstrom. Personenbezogene Felder gehen nicht mit. Fällt ein Objekt aus dem Teilbaum,
+meldet der Strom <code>share.left</code> (RFC-0145).</p>
+{% if shares %}
+<table><tr><th>Freigabe</th><th>ab</th><th>entlang</th><th>Objekte jetzt</th><th>zuletzt geprüft</th></tr>
+{% for s in shares %}<tr><td><code>{{ s.client }}</code><br><span class="muted">{{ s.types|join(', ') }}{% if s.groups %} · Gruppen {{ s.groups|join(', ') }}{% endif %}</span></td>
+<td>{% if s.root_title %}<a href="/zwilling/object/{{ s.root.split(':')[-1] }}">{{ s.root_title }}</a>{% else %}<strong>Wurzel fehlt</strong> <code>{{ s.root }}</code>{% endif %}</td>
+<td>{{ s.relations|join(', ') }}</td><td>{{ s.size }}</td>
+<td>{{ ((s.state or {}).checked_at or '–')[:16]|replace('T', ' ') }}</td></tr>
+{% endfor %}</table>
+{% else %}<p class="muted">Noch keine Freigabe.</p>{% endif %}
+<form method="post" action="/zugaenge/integration/neu">
+<input type="hidden" name="kind" value="share">
+<p><label>Name <input name="label" placeholder="muster-gmbh" pattern="[a-z0-9][a-z0-9-]{0,38}[a-z0-9]" required></label></p>
+<p><label>Ab Objekt <input name="share_root" placeholder="urn:oaap:obj:… (die Kennung auf der Objektseite)" style="min-width:24rem" required></label></p>
+<p><label>Entlang der Beziehungen <input name="share_relations" placeholder="hasPart, contains" style="min-width:24rem" required></label></p>
+<p><label>Liest die Typen <input name="reads" placeholder="t.{{ label }}.Knoten" style="min-width:24rem" required></label>
+<br><span class="muted">nur Objekte dieser Typen gehören dazu; ein Objekt eines anderen Typs beendet den Weg nach unten.</span></p>
+<p><label>Nur die Gruppen <input name="share_groups" placeholder="leer = alle Gruppen" style="min-width:24rem"></label></p>
+<p><button class="btn">Freigabe anlegen</button> <span class="muted">Danach stellst du oben den Schlüssel aus.</span></p>
+</form></div>
 {% if hooks %}<div class="card">
 <h2>Webhooks</h2>
 <p class="muted">Ein Client meldet hier eine Adresse an; jede Änderung, die er lesen darf, geht
@@ -6789,6 +6814,7 @@ def integration_page():
     known = {c["label"] for c in clients}
     return page(INTEGRATION_BODY, "Integration", "keys", label=label,
                 clients=clients, hooks=_integration_hooks(tid),
+                shares=_integration_twin(tid, "shares"),
                 receivers=[r for r in _integration_twin(tid, "receivers")
                            if r.get("client") in known],
                 job=_integration_job(request.args.get("job", "")))
@@ -6805,12 +6831,16 @@ def integration_new():
     name = (request.form.get("label") or "").strip().lower()[:40]
     reads = (request.form.get("reads") or "").replace(" ", "")[:600]
     writes = (request.form.get("writes") or "").replace(" ", "")[:600]
-    jid = management_api.enqueue(tid, role, "twin-client-add",
-                                 {"tenant": label, "label": name, "reads": reads,
-                                  "writes": writes,
-                                  "models": request.form.get("models") == "ja",
-                                  "events": request.form.get("events") == "ja"},
-                                 action="tenant-recipe")
+    args = {"tenant": label, "label": name, "reads": reads, "writes": writes,
+            "models": request.form.get("models") == "ja",
+            "events": request.form.get("events") == "ja"}
+    if request.form.get("kind") == "share":
+        # RFC-0145: a share reads only -- appctl refuses anything else
+        args = {"tenant": label, "label": name, "reads": reads,
+                "share_root": (request.form.get("share_root") or "").strip()[:60],
+                "share_relations": (request.form.get("share_relations") or "").replace(" ", "")[:300],
+                "share_groups": (request.form.get("share_groups") or "").replace(" ", "")[:300]}
+    jid = management_api.enqueue(tid, role, "twin-client-add", args, action="tenant-recipe")
     return redirect(f"/zugaenge/integration?job={jid}")
 
 

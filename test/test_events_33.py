@@ -83,7 +83,7 @@ if ac is not None:
        'pdt.add_argument("--events"' in src and "events=args.events" in src
        and 'clients[label]["events"] = True' in src)
     ok("Portal-Auftrag: events reicht bis twin_client_add", 'events = a.get("events") is True' in src
-       and "models=models,\n                            events=events)" in src.replace("\r\n", "\n"))
+       and "models=models,\n                            events=events, share=share)" in src.replace("\r\n", "\n"))
 portal = open(os.path.join(SERVICES, "portal", "app.py"), encoding="utf-8").read()
 ok("Portal: Kaestchen 'Nur Ereignisse', geht in den Auftrag, Liste zeigt es",
    'name="events" value="ja"' in portal and '"events": request.form.get("events") == "ja"' in portal

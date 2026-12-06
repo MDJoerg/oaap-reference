@@ -13866,13 +13866,16 @@ def tenant_recipe_job(req, act_tenant, role, actor):
                 return False, "the tenant's types could not be read: " + (LAST_DIE or "?"), {}
             writes, models = str(a.get("writes") or ""), a.get("models") is True
             events = a.get("events") is True
+            share = twin_share_record(str(a.get("share_root") or ""),
+                                      str(a.get("share_relations") or ""),
+                                      str(a.get("share_groups") or ""))
             why = twin_client_problem(name, tid, str(a.get("reads") or ""), active, writes,
-                                      models, events)
+                                      models, events, share)
             if why:
                 return False, why, {}
             twin_client_add(name, tid, str(a.get("reads") or ""), who=actor,
                             active_types=active, issue=False, writes=writes, models=models,
-                            events=events)
+                            events=events, share=share)
             return True, (f"Client „{name}“ angelegt. Den Schlüssel stellst du jetzt auf "
                           "dieser Seite aus -- er wird genau einmal gezeigt."), {"client": name}
         elif op in ("release", "unrelease"):
@@ -19482,6 +19485,33 @@ def _twin_ensure_tables(schema):
             delivered bigint NOT NULL DEFAULT 0,
             last_ok_at timestamptz
         );
+        -- A partner's share (oaap.data.twin 0.17 §2.28, RFC-0145 stage 1):
+        -- bookkeeping, not twin data. 'share_members' is the scope now
+        -- (recomputed when an event of the share's types came after
+        -- 'checked_upto'); 'share_feed' keeps share.left / share.entered at
+        -- the event id they were found after, so the feed answers them in
+        -- order and again on a second read.
+        CREATE TABLE IF NOT EXISTS "{schema}".share_state (
+            principal text PRIMARY KEY,
+            checked_upto bigint NOT NULL DEFAULT 0,
+            fingerprint text NOT NULL,
+            size integer NOT NULL DEFAULT 0,
+            checked_at timestamptz NOT NULL DEFAULT now()
+        );
+        CREATE TABLE IF NOT EXISTS "{schema}".share_members (
+            principal text NOT NULL,
+            object_id uuid NOT NULL,
+            PRIMARY KEY (principal, object_id)
+        );
+        CREATE TABLE IF NOT EXISTS "{schema}".share_feed (
+            id bigserial PRIMARY KEY,
+            principal text NOT NULL,
+            after_event bigint NOT NULL,
+            kind text NOT NULL,
+            object_id uuid NOT NULL,
+            recorded_at timestamptz NOT NULL DEFAULT now()
+        );
+        CREATE INDEX IF NOT EXISTS share_feed_pos ON "{schema}".share_feed (principal, after_event, id);
         CREATE OR REPLACE VIEW "{schema}".current_attributes AS
             SELECT * FROM "{schema}".attributes WHERE superseded_by IS NULL;
         CREATE OR REPLACE VIEW "{schema}".current_relations AS
@@ -23472,8 +23502,34 @@ def _type_list(raw):
     return sorted({t.strip() for t in (raw or "").split(",") if t.strip()})
 
 
+SHARE_UUID_RE = r"(?:urn:oaap:obj:)?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+SHARE_KEY_RE = r"[A-Za-z][A-Za-z0-9]*"
+SHARE_GROUP_RE = r"[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)+"
+
+
+def twin_share_record(root, relations, groups=""):
+    """The `share` of a client record (oaap.data.twin 0.17 §2.28, RFC-0145)
+    or None without a root; a sentence (str) when something is malformed."""
+    root = (root or "").strip()
+    if not root:
+        return None
+    if not re.fullmatch(SHARE_UUID_RE, root):
+        return "--share-root is an object id (urn:oaap:obj:<uuid> or the uuid)"
+    rels = _type_list(relations)
+    if not rels or not all(re.fullmatch(SHARE_KEY_RE, r) for r in rels):
+        return ("--share-relations names the relations followed down from the root, "
+                "comma-separated relation keys -- without them the share is the root alone")
+    out = {"root": root.rsplit(":", 1)[-1].lower(), "relations": rels}
+    gs = _type_list(groups)
+    if gs:
+        if not all(re.fullmatch(SHARE_GROUP_RE, g) for g in gs):
+            return "--share-groups names group keys (namespace.name), comma-separated"
+        out["groups"] = gs
+    return out
+
+
 def twin_client_problem(label, tid, reads, active_types, writes="", models=False,
-                        events=False):
+                        events=False, share=None):
     """'' or the sentence why this client cannot be made (RFC-0120 stage 0;
     stage 3: `writes` -- the types it creates objects of and writes its own
     groups on, `models` -- it may create types of its tenant, D8; RFC-0127
@@ -23490,6 +23546,11 @@ def twin_client_problem(label, tid, reads, active_types, writes="", models=False
     if not types and not wtypes and not models and not events:
         return ("name the types this client may read or write, let it model, or make it "
                 "a client for events only (--events) -- there is no default (RFC-0120)")
+    if isinstance(share, str):
+        return share
+    if share is not None and (wtypes or models or events or not types):
+        return ("a share (RFC-0145) reads only: it names the types it reads (--reads) and "
+                "neither writes, models nor takes events")
     if label in load_twin_clients():
         return f"an integration client '{label}' exists -- remove it first"
     missing = [t for t in types + wtypes if t not in active_types]
@@ -23500,7 +23561,7 @@ def twin_client_problem(label, tid, reads, active_types, writes="", models=False
 
 
 def twin_client_add(label, tid, reads, days=None, who="root", active_types=None, issue=True,
-                    writes="", models=False, events=False):
+                    writes="", models=False, events=False, share=None):
     """RFC-0120 stage 0: `client:<label>` in tenant `tid`, reading exactly
     `reads` (stage 3: writing `writes`, modelling with `models`). With
     `issue`, also a key scoped to the twin -> (secret, expires); without (the
@@ -23508,7 +23569,7 @@ def twin_client_add(label, tid, reads, days=None, who="root", active_types=None,
     portal straight from identity, shown once, never through a job's files."""
     if active_types is None:
         active_types = {t["key"] for t in model_types(tid)}
-    why = twin_client_problem(label, tid, reads, active_types, writes, models, events)
+    why = twin_client_problem(label, tid, reads, active_types, writes, models, events, share)
     if why:
         die(why)
     wtypes = _type_list(writes)
@@ -23557,11 +23618,15 @@ def twin_client_add(label, tid, reads, days=None, who="root", active_types=None,
         clients[label]["models"] = True
     if events:
         clients[label]["events"] = True
+    if share:
+        clients[label]["share"] = share
     save_twin_clients(clients)
     audit_tenant("twin.client.add", tid, subject=principal, who=who,
                  detail=("events only" if events else "reads " + (",".join(types) or "-"))
                  + (f", writes {','.join(wtypes)}" if wtypes else "")
-                 + (", models" if models else "") + f", key {res['id']}")
+                 + (", models" if models else "")
+                 + (f", share from {share['root']} along {','.join(share['relations'])}"
+                    if share else "") + f", key {res['id']}")
     return res["secret"], res["expires"]
 
 
@@ -23751,6 +23816,8 @@ def cmd_data_twin(args):
                   + (f"  writes {','.join(c['writes'])}" if c.get("writes") else "")
                   + ("  models" if c.get("models") else "")
                   + ("  events only" if c.get("events") else "")
+                  + (f"  share {c['share']['root'][:8]} along {','.join(c['share']['relations'])}"
+                     if c.get("share") else "")
                   + f"  key {c.get('key', '?')} until {c.get('expires', '?')}")
         return
     if args.action in ("add-client", "remove-client"):
@@ -23764,9 +23831,10 @@ def cmd_data_twin(args):
             die("this node's twin is not running (profile 'store') -- nothing to read")
         tid = resolve_tenant_arg(args.tenant) or die(
             "add-client needs --tenant (the tenant whose twin it reads)")
+        share = twin_share_record(args.share_root, args.share_relations, args.share_groups)
         key, expires = twin_client_add(label, tid, args.reads, args.days, who=who,
                                        writes=args.writes, models=args.models,
-                                       events=args.events)
+                                       events=args.events, share=share)
         if args.events:
             print(f"Integration client '{TWIN_CLIENT_PREFIX}{label}' of tenant "
                   f"'{tenant_label(tid) or tid}' for events only -- nothing in the twin "
@@ -52517,6 +52585,13 @@ def build_parser():
     pdt.add_argument("--events", action="store_true",
                      help="twin add-client: a client for events only -- webhooks and receivers "
                           "for granted event types, nothing in the twin (RFC-0127 D14)")
+    pdt.add_argument("--share-root", default="",
+                     help="twin add-client: a partner's share (RFC-0145) -- the root object; "
+                          "the client then reads only its subtree")
+    pdt.add_argument("--share-relations", default="",
+                     help="twin add-client: the relations followed down from --share-root")
+    pdt.add_argument("--share-groups", default="",
+                     help="twin add-client: the groups a share answers (default: all)")
     pdt.set_defaults(fn=cmd_data)
     pe = sub.add_parser("external",
                         help="the node's public hostname and TLS, also behind an edge (RFC-0006)")

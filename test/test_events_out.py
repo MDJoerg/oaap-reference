@@ -151,7 +151,7 @@ class Conn:
 hook = {"id": 7, "principal": "client:erp", "url": "https://erp.example/hook", "secret": "whsec_x",
         "cursor": 10, "bus_cursor": 5, "kinds": [], "own": False, "failures": 0,
         "format": "cloudevents", "handshake_at": None}
-hooks.tr.changes = lambda conn, types, since, limit: ([ch, dict(ch, id=43, kind="type.created")], 43, False)
+hooks.tr.changes = lambda conn, types, since, limit, share=None: ([ch, dict(ch, id=43, kind="type.created")], 43, False)
 ROW = {"seq": 9, "id": "01ABC", "type": P1["type"], "source_instance": "t1-pub", "source_app": "probe",
        "subject": "S-1", "time": "2026-11-24T10:00:01.000Z", "data": {"n": 1}, "semantic": None, "oaapto": None}
 hooks.bus_batch = lambda conn, principal, cursor, limit: ([ROW], 9)

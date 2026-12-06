@@ -106,6 +106,7 @@ import twin_inbound as tsi
 import bus_model as bm
 import twin_read as tr
 import twin_status as tst
+import twin_share as tsh
 import twin_tree as twin_tree_read
 import twin_sync as tsy
 import twin_values as tv
@@ -230,6 +231,22 @@ def tenant_record(tenant_id):
 
 def is_client(name):
     return name.startswith(CLIENT_PREFIX)
+
+
+def _share_of(name):
+    """RFC-0145: the share of an integration client, or None -- every read
+    of /twin/v1 passes it on to twin_share.in_share."""
+    if not is_client(name or ""):
+        return None
+    label = name[len(CLIENT_PREFIX):]
+    rec = (_load_json(CLIENTS_FILE, {}).get("clients") or {}).get(label)
+    return tsh.of(name, rec) if rec and rec.get("tenant") else None
+
+
+def _share_hides(conn, name, oid):
+    """True when the caller is a share and `oid` (canonical) is outside it."""
+    share = _share_of(name)
+    return share is not None and not tsh.in_share(conn, share, [oid])
 
 
 def reads_only(name):
@@ -891,7 +908,7 @@ def v1_objects(conn, tenant_id, name, readable):
     limit = tr.int_arg(request.args.get("limit"), tr.LIST_DEFAULT, 1, tr.LIST_MAX, "limit")
     cursor = tr.decode_cursor(request.args["cursor"]) if request.args.get("cursor") else None
     fields = tr.csv_arg(request.args.get("fields")) if "fields" in request.args else None
-    snap = tr.Snapshot(conn, readable, tr.parse_at(request.args.get("at")))
+    snap = tr.Snapshot(conn, readable, tr.parse_at(request.args.get("at")), _share_of(name))
     objs, nxt = tr.list_objects(snap, type_key, where, limit, cursor, fields)
     return jsonify({"v": 1, "at": snap.stamp(), "objects": objs, "next": nxt})
 
@@ -899,7 +916,7 @@ def v1_objects(conn, tenant_id, name, readable):
 @app.get("/twin/v1/objects/<oid>")
 @v1_read
 def v1_object(conn, tenant_id, name, readable, oid):
-    snap = tr.Snapshot(conn, readable, tr.parse_at(request.args.get("at")))
+    snap = tr.Snapshot(conn, readable, tr.parse_at(request.args.get("at")), _share_of(name))
     raw = tr.obj_id(oid)
     i = _visible(snap, oid)
     if i is None:
@@ -926,7 +943,7 @@ def _status_or_none(conn, oid, type_key, at=None):
 @v1_read
 def v1_object_status(conn, tenant_id, name, readable, oid):
     """The status and its history, newest first (oaap.data.twin 0.15 §2.27)."""
-    snap = tr.Snapshot(conn, readable, tr.parse_at(request.args.get("at")))
+    snap = tr.Snapshot(conn, readable, tr.parse_at(request.args.get("at")), _share_of(name))
     i = _visible(snap, oid)
     if i is None:
         return jsonify({"error": "no such object, or not of a type this key may read"}), 404
@@ -962,7 +979,7 @@ def _attribute_arg():
 @v1_read
 def v1_periods(conn, tenant_id, name, readable, oid):
     at = tr.parse_at(request.args.get("at"))
-    snap = tr.Snapshot(conn, readable, at)
+    snap = tr.Snapshot(conn, readable, at, _share_of(name))
     i = _visible(snap, oid)
     if i is None:
         return jsonify({"error": "no such object, or not of a type this key may read"}), 404
@@ -1031,15 +1048,15 @@ def v1_series(conn, tenant_id, name, readable):
     if not request.args.get("object"):
         raise tr.Bad("query needs '?object='")
     oid, type_key = _object_type(conn, request.args["object"])
-    if oid is None or type_key not in readable:
+    if oid is None or type_key not in readable or _share_hides(conn, name, oid):
         return jsonify({"error": NO_OBJECT}), 404
     return _ts_read(tenant_id, lambda drv: _series_list(conn, drv, oid))
 
 
-def _v1_series_of(conn, readable, drv, sid):
+def _v1_series_of(conn, readable, drv, sid, name=""):
     s = drv.get_series(sid)
     oid, type_key = _object_type(conn, s["object"])
-    if oid is None or type_key not in readable:
+    if oid is None or type_key not in readable or _share_hides(conn, name, oid):
         raise ts.NotFound(f"no series {sid}")
     return s
 
@@ -1048,7 +1065,7 @@ def _v1_series_of(conn, readable, drv, sid):
 @v1_read
 def v1_series_range(conn, tenant_id, name, readable, sid):
     def go(drv):
-        _v1_series_of(conn, readable, drv, sid)
+        _v1_series_of(conn, readable, drv, sid, name)
         return _series_range(drv, sid)
     return _ts_read(tenant_id, go)
 
@@ -1057,7 +1074,7 @@ def v1_series_range(conn, tenant_id, name, readable, sid):
 @v1_read
 def v1_series_latest(conn, tenant_id, name, readable, sid):
     def go(drv):
-        _v1_series_of(conn, readable, drv, sid)
+        _v1_series_of(conn, readable, drv, sid, name)
         return jsonify({"series": sid, "latest": drv.latest(sid)})
     return _ts_read(tenant_id, go)
 
@@ -1075,7 +1092,7 @@ def v1_graph(conn, tenant_id, name, readable, oid):
     depth = tr.int_arg(request.args.get("depth"), 2, 1, tr.GRAPH_DEPTH_MAX, "depth")
     types = _types_arg(readable, name)
     rels = set(tr.csv_arg(request.args.get("relations")))
-    snap = tr.Snapshot(conn, readable, tr.parse_at(request.args.get("at")))
+    snap = tr.Snapshot(conn, readable, tr.parse_at(request.args.get("at")), _share_of(name))
     i = _visible(snap, oid)
     if i is None:
         return jsonify({"error": "no such object, or not of a type this key may read"}), 404
@@ -1092,7 +1109,7 @@ def v1_paths(conn, tenant_id, name, readable):
     rels = set(tr.csv_arg(request.args.get("relations")))
     limit = tr.int_arg(request.args.get("max"), 3, 1, tr.PATHS_MAX, "max")
     length = tr.int_arg(request.args.get("length"), tr.PATH_LEN_MAX, 1, tr.PATH_LEN_MAX, "length")
-    snap = tr.Snapshot(conn, readable, tr.parse_at(request.args.get("at")))
+    snap = tr.Snapshot(conn, readable, tr.parse_at(request.args.get("at")), _share_of(name))
     a, b = _visible(snap, request.args["from"]), _visible(snap, request.args["to"])
     if a is None or b is None:
         return jsonify({"error": "no such object, or not of a type this key may read"}), 404
@@ -1113,7 +1130,7 @@ def v1_export(conn, tenant_id, name, readable):
         raise tr.Bad("'format' is json or graphml")
     attrs = (request.args.get("attributes") or "1") != "0"
     reg = tr.registry(conn, tenant_id)
-    snap = tr.Snapshot(conn, readable, tr.parse_at(request.args.get("at")))
+    snap = tr.Snapshot(conn, readable, tr.parse_at(request.args.get("at")), _share_of(name))
     nodes, edges, cut = tr.export(snap, types, rels, attrs, reg)
     if fmt == "graphml":
         return app.response_class(tr.graphml(snap, nodes, edges, reg),
@@ -1134,7 +1151,8 @@ def v1_export(conn, tenant_id, name, readable):
 def v1_changes(conn, tenant_id, name, readable):
     types = _types_arg(readable, name) or set(readable)
     limit = tr.int_arg(request.args.get("limit"), tr.CHANGES_DEFAULT, 1, tr.CHANGES_MAX, "limit")
-    out, nxt, more = tr.changes(conn, types, (request.args.get("since") or "0").strip(), limit)
+    out, nxt, more = tr.changes(conn, types, (request.args.get("since") or "0").strip(), limit,
+                                _share_of(name))
     return jsonify({"v": 1, "changes": out, "next": nxt, "more": more})
 
 
@@ -1218,7 +1236,7 @@ def v1_upsert(door, key):
 @v1_write
 def v1_by_key(door, key):
     oid, _o = door.resolve(None, key=key)
-    snap = tr.Snapshot(door.conn, door.readable, None)
+    snap = tr.Snapshot(door.conn, door.readable, None, _share_of(door.principal))
     if oid not in snap.objects:
         return jsonify({"error": "no such object, or not of a type this key may read"}), 404
     return jsonify(dict(snap.obj(oid, snap.groups([oid])[oid]), at=snap.stamp(), key=key))
@@ -2695,6 +2713,46 @@ def twin_webhooks_person():
             return jsonify({"webhooks": tsy.hooks_of(conn)})
     except psycopg2.errors.UndefinedTable:
         return jsonify({"webhooks": []})
+    finally:
+        conn.close()
+
+
+@app.get("/internal/twin/shares")
+def twin_shares_person():
+    """The shares among the tenant's clients (RFC-0145 stage 1): root, its
+    title, the scope's size now, when it was last checked -- the portal's
+    page *Integration*, section *Freigaben*."""
+    person, err, code = require_person()
+    if err:
+        return err, code
+    _u, tenant_id, roles = person
+    if not (roles & {"admin", "tenant_admin", "server_admin"}):
+        return "the shares are the tenant admin's page", 403
+    conn = get_conn(tenant_id)
+    if conn is None:
+        return jsonify({"shares": []})
+    out = []
+    try:
+        with conn:
+            for label, rec in sorted((_load_json(CLIENTS_FILE, {}).get("clients") or {}).items()):
+                share = (tsh.of(CLIENT_PREFIX + label, rec) if rec.get("tenant") == tenant_id
+                         else None)
+                if share is None:
+                    continue
+                size = len(tsh.current(conn, share))
+                with conn.cursor() as cur:
+                    cur.execute("SELECT title FROM objects WHERE id = %s", (share["root"],))
+                    r = cur.fetchone()
+                out.append({"client": CLIENT_PREFIX + label, "root": tr.urn(share["root"]),
+                            "root_title": r["title"] if r else None,
+                            "relations": sorted(share["relations"]),
+                            "types": sorted(share["types"]),
+                            "groups": sorted(share["groups"]) if share["groups"] is not None
+                            else None,
+                            "size": size, "state": tsh.status(conn, share["principal"])})
+        return jsonify({"shares": out})
+    except psycopg2.errors.UndefinedTable:
+        return jsonify({"shares": [], "error": "the twin's tables are older -- sudo oaap update"})
     finally:
         conn.close()
 

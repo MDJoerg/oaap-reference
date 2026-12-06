@@ -54,6 +54,7 @@ import psycopg2.extras
 
 import bus_model as bm
 import twin_read as tr
+import twin_share as tsh
 import twin_sync as tsy
 
 APPS = "/platform-apps"
@@ -226,8 +227,9 @@ def _record(conn, hook, err, n=0, cursor=None, bus_cursor=None, handshake=False)
         return "stopped" if f >= FAILURES_MAX else "failed"
 
 
-def deliver_ce(conn, hook, tenant_id, types, origin, now=None, send=post):
-    """One step of a webhook in the CloudEvents format (0.8)."""
+def deliver_ce(conn, hook, tenant_id, types, origin, now=None, send=post, share=None):
+    """One step of a webhook in the CloudEvents format (0.8). A share's
+    webhook (RFC-0145) gets only its scope and no bus events."""
     now = now or time.time()
     handshook = False
     if not hook.get("handshake_at"):
@@ -235,15 +237,18 @@ def deliver_ce(conn, hook, tenant_id, types, origin, now=None, send=post):
         if err:
             return _record(conn, hook, err)
         handshook = True
-    changes, nxt, _more = tr.changes(conn, types, hook["cursor"], BATCH) if types else (
+    changes, nxt, _more = tr.changes(conn, types, hook["cursor"], BATCH, share) if types else (
         [], hook["cursor"], False)
     kinds = set(hook["kinds"] or [])
     own = "client:" + hook["principal"].split(":", 1)[1]
     evs = [bm.twin_change_event(c, tenant_id) for c in changes
            if (not kinds or c["kind"] in kinds) and (hook["own"] or c["origin"] != own)]
     evs = [e for e in evs if e]
-    rows, bnext = bus_batch(conn, hook["principal"], int(hook.get("bus_cursor") or 0), BATCH)
-    evs += [bm.envelope(r, tenant_id, r["source_app"]) for r in rows]
+    if share is None:
+        rows, bnext = bus_batch(conn, hook["principal"], int(hook.get("bus_cursor") or 0), BATCH)
+        evs += [bm.envelope(r, tenant_id, r["source_app"]) for r in rows]
+    else:
+        bnext = int(hook.get("bus_cursor") or 0)
     if not evs:
         with conn.cursor() as cur:
             if handshook:
@@ -283,9 +288,10 @@ def deliver_one(conn, hook, client, tenant_id, closed, now=None, send=post, orig
     principal = hook["principal"]
     readable = {b["type_key"] for b in tsy.client_bindings(conn, tenant_id, principal, client)}
     types = set(hook["types"] or []) & readable if hook["types"] else readable
+    share = tsh.of(principal, client)
     if hook.get("format") == "cloudevents":
-        return deliver_ce(conn, hook, tenant_id, types, origin, now, send)
-    changes, nxt, _more = tr.changes(conn, types, hook["cursor"], BATCH) if types else (
+        return deliver_ce(conn, hook, tenant_id, types, origin, now, send, share)
+    changes, nxt, _more = tr.changes(conn, types, hook["cursor"], BATCH, share) if types else (
         [], hook["cursor"], False)
     kinds = set(hook["kinds"] or [])
     own = "client:" + principal.split(":", 1)[1]

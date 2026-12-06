@@ -52,7 +52,8 @@ BATCH_MAX = 500
 BATCH_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,100}$")
 HOOKS_PER_CLIENT = 5
 HOOK_KINDS = ("object.created", "group.written", "period.written", "object.retired",
-              "object.renamed", "object.merged", "object.unmerged", "status.changed")
+              "object.renamed", "object.merged", "object.unmerged", "status.changed",
+              "share.entered", "share.left")   # the last two: a share's own (RFC-0145)
 # what an attribute type means -- the same key with the same meaning is reused
 _ATTR_MEANING = ("value_type", "values", "unit", "periodic")
 
