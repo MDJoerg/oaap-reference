@@ -40,6 +40,10 @@ tenant's own twin:
   feed erases the copy whole (`erase_replica`), before anything else of the
   same read, with this twin's own trace. Once the share has ended the
   tenant admin may erase a copy by hand (`twin_erase.may`).
+- **Removing** (§13.4): the tenant admin removes an incoming share -- its
+  replica goes whole with one row in the trace, the share's row with it. A
+  live share's doorbell is unregistered at the provider first; from then on
+  the bell answers 410 for this share, which closes the provider's path.
 
 `fetch(method, url, key, body=None, ca=None)` -> (status, parsed JSON or
 None) is hooks.get_json in the service and a fake in the tests.
@@ -836,6 +840,51 @@ def again(conn, iid):
         return cur.fetchone() is not None
 
 
+REMOVE_REASON = "eingehende Freigabe entfernt (Freigabe {label})"
+
+
+def remove(conn, iid, who, confirm, fetch):
+    """The tenant admin removes an incoming share (RFC-0145 §13.4) -> {label,
+    erased, rows, bell}. The name typed as confirmation. A live share's
+    doorbell is unregistered at the provider first (`fetch` DELETE, a
+    failure only noted -- the provider learns it from the 410 at the next
+    ring); then the replica goes whole (`twin_erase.erase_all`, one row in
+    the trace) and the share's row with its key and bell secret. The
+    replica's types stay registered (the registry takes no UPDATE or
+    DELETE from a tenant). Raises ValueError (sentence, code)."""
+    import twin_erase as te
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM share_in WHERE id = %s", (iid,))
+        inc = cur.fetchone()
+        if inc is None:
+            raise ValueError("Diese eingehende Freigabe gibt es nicht.", 404)
+        if " ".join(str(confirm or "").split()) != inc["label"]:
+            raise ValueError("Zur Bestätigung den Namen der Freigabe genau eintippen.", 409)
+        cur.execute("SELECT pg_try_advisory_xact_lock(hashtext(%s)) AS got",
+                    (f"share_in:{iid}",))
+        if not cur.fetchone()["got"]:
+            raise ValueError("Die Freigabe wird gerade gelesen -- bitte gleich noch einmal.", 409)
+    bell = None
+    if inc["ended_at"] is None and inc.get("bell_hook") and fetch is not None:
+        try:
+            st, _doc = fetch("DELETE", inc["address"].rstrip("/") +
+                             f"/twin/v1/webhooks/{int(inc['bell_hook'])}", inc["key"],
+                             ca=(inc.get("trust") or {}).get("ca"))
+            bell = "abgemeldet" if st in (200, 204, 404) else f"nicht abgemeldet (HTTP {st})"
+        except Exception as e:          # noqa: BLE001 -- the 410 at the next ring stops it
+            bell = f"nicht abgemeldet ({e.__class__.__name__})"
+    o = origin(inc["label"])
+    with conn.cursor() as cur:
+        cur.execute("SELECT object_id FROM source_keys WHERE origin = %s", (o,))
+        oids = [str(r["object_id"]) for r in cur.fetchall()]
+    res = te.erase_all(conn, oids, who, o, REMOVE_REASON.format(label=inc["label"]), lock=o)
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM share_in_left WHERE share_in = %s", (iid,))
+        cur.execute("DELETE FROM share_in WHERE id = %s", (iid,))
+    return {"label": inc["label"], "erased": res["objects"], "rows": res["rows"],
+            "shares": res["shares"], "bell": bell}
+
+
 NOTE_IDS_MAX = 1000
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
@@ -847,8 +896,14 @@ def bell(conn, iid, header, raw, verify):
     for an ENDED share -- signed with the same secret, the ids looked up by
     source key among this share's copies only, each erased whole with its
     trace. A live share's erasures come through its feed: the note is
-    refused. An incoming share that is gone answers 410, which closes the
-    provider's path."""
+    refused. An incoming share that is gone answers 410 -- to a ring and to
+    a note --, which stops the provider's webhook and closes its path."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM share_in WHERE id = %s", (iid,))
+        inc = cur.fetchone()
+    if inc is None:
+        # a ring as well as a note: the provider stops ringing and closes its path (§13.4)
+        return 410, {"error": "no such incoming share -- it was removed"}
     try:
         note = json.loads(raw or b"{}")
     except ValueError:
@@ -857,11 +912,6 @@ def bell(conn, iid, header, raw, verify):
         if ring(conn, iid, header, raw, verify):
             return 200, {"ok": True}
         return 401, {"error": "the signature does not fit"}
-    with conn.cursor() as cur:
-        cur.execute("SELECT * FROM share_in WHERE id = %s", (iid,))
-        inc = cur.fetchone()
-    if inc is None:
-        return 410, {"error": "no such incoming share -- it was removed"}
     if not inc["bell_secret"] or not verify(inc["bell_secret"], header or "", raw):
         return 401, {"error": "the signature does not fit"}
     if inc["ended_at"] is None:

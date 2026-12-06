@@ -53,25 +53,39 @@ class Refused(Exception):
 def family(conn, oid):
     """(canonical id, [canonical + every id merged into it]) -- an alias
     resolves to its canonical first; `None` when the object does not exist."""
-    oid = str(oid).lower()
+    fams = families(conn, [oid])
+    return fams[0] if fams else (None, [])
+
+
+def families(conn, oids):
+    """[(canonical id, [canonical + every id merged into it])] for each of
+    `oids` that exists, each family once -- the aliases read once."""
     with conn.cursor() as cur:
         cur.execute("SELECT alias_id, canonical_id FROM aliases WHERE unmerged_at IS NULL")
         alias = {str(r["alias_id"]): str(r["canonical_id"]) for r in cur.fetchall()}
-        seen = set()
-        while oid in alias and oid not in seen:
-            seen.add(oid)
-            oid = alias[oid]
-        cur.execute("SELECT 1 FROM objects WHERE id = %s", (oid,))
-        if cur.fetchone() is None:
-            return None, []
+        canons = []
+        for oid in oids:
+            oid, seen = str(oid).lower(), set()
+            while oid in alias and oid not in seen:
+                seen.add(oid)
+                oid = alias[oid]
+            if oid not in canons:
+                canons.append(oid)
+        cur.execute("SELECT id FROM objects WHERE id = ANY(%s::uuid[])", (canons,))
+        there = {str(r["id"]) for r in cur.fetchall()}
     back = {}
     for a, c in alias.items():
         back.setdefault(c, []).append(a)
-    ids, level = [oid], [oid]
-    while level:
-        level = [a for c in level for a in back.get(c, ()) if a not in ids]
-        ids += level
-    return oid, ids
+    out = []
+    for oid in canons:
+        if oid not in there:
+            continue
+        ids, level = [oid], [oid]
+        while level:
+            level = [a for c in level for a in back.get(c, ()) if a not in ids]
+            ids += level
+        out.append((oid, ids))
+    return out
 
 
 def _head(conn, oid):
@@ -160,59 +174,118 @@ def erase(conn, oid, who, origin, reason, confirm=None, whole=False, check_title
     head = _head(conn, canon)
     if check_title and " ".join(str(confirm or "").split()) != " ".join(head["title"].split()):
         raise Refused("the confirmation is the object's title, typed exactly", 409)
-    urns = [f"urn:oaap:obj:{i}" for i in ids]
-    n = 0
     with conn.cursor() as cur:
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("erase:" + canon,))
-        cur.execute("SELECT DISTINCT group_key FROM events WHERE object_id = ANY(%s::uuid[]) "
-                    "AND group_key <> '' UNION SELECT group_key FROM groups "
-                    "WHERE object_id = ANY(%s::uuid[])", (ids, ids))
-        topics = sorted({r["group_key"] for r in cur.fetchall()})
-        cur.execute("SELECT DISTINCT principal FROM share_members "
-                    "WHERE object_id = ANY(%s::uuid[])", (ids,))
-        shares = sorted(r["principal"] for r in cur.fetchall())
-        # the rows of the history first (they refer to the groups), then the groups
-        for table, col in _OWN:
-            # an earlier erasure's own event stays: the relay and the feed still need it
-            keep = " AND kind <> 'object.erased'" if table == "events" else ""
-            cur.execute(f"DELETE FROM {table} WHERE {col} = ANY(%s::uuid[]){keep}", (ids,))
-            n += cur.rowcount
-        if whole:
-            for table, col in _POINTING:
-                cur.execute(f"DELETE FROM {table} WHERE {col} = ANY(%s::uuid[])", (ids,))
-                n += cur.rowcount
-        cur.execute("DELETE FROM groups WHERE object_id = ANY(%s::uuid[])", (ids,))
-        n += cur.rowcount
-        cur.execute("DELETE FROM bus_events WHERE subject = ANY(%s)", (urns,))
-        n += cur.rowcount
-        if whole:
-            cur.execute("DELETE FROM share_members WHERE object_id = ANY(%s::uuid[])", (ids,))
-            for table, col in (("aliases", "alias_id"), ("aliases", "canonical_id"),
-                               ("retirements", "object_id"), ("source_keys", "object_id"),
-                               ("objects", "id")):
-                cur.execute(f"DELETE FROM {table} WHERE {col} = ANY(%s::uuid[])", (ids,))
-                n += cur.rowcount
-        cur.execute("INSERT INTO events (kind, object_id, group_key, origin, type_key) "
-                    "VALUES (%s, %s, '', %s, %s) RETURNING id",
-                    (KIND, canon, origin, head["type_key"]))
-        eid = int(cur.fetchone()["id"])
-        for p in shares:
-            cur.execute("INSERT INTO share_feed (principal, after_event, kind, object_id) "
-                        "VALUES (%s, %s, %s, %s)", (p, eid, KIND, canon))
-        # the note to an ended share's bell (RFC-0145 §13): one per share webhook
-        # whose path is open; the hooks service decides at delivery
-        cur.execute("INSERT INTO erasure_notes (event_id, hook_id, principal, object_id) "
-                    "SELECT %s, id, principal, %s FROM webhooks WHERE principal = ANY(%s) "
-                    "AND removed_at IS NULL AND notes_closed_at IS NULL RETURNING principal",
-                    (eid, canon, shares))
-        noted = sorted({r["principal"] for r in cur.fetchall()})
-        cur.execute("INSERT INTO erasure_clear (event_id, object_id, type_key, groups) "
-                    "VALUES (%s, %s, %s, %s)", (eid, canon, head["type_key"], topics))
+        n, eids, shares, noted = _wipe(cur, [(canon, ids, head["type_key"])], origin, whole)
+        eid, shares = eids[canon], sorted(shares.get(canon, ()))
         cur.execute("INSERT INTO erasures (erased_by, origin, type_key, objects, rows, whole, "
                     "reason, event_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
                     (who, origin, head["type_key"], len(ids), n, bool(whole), reason, eid))
     return {"type": head["type_key"], "objects": len(ids), "rows": n, "whole": bool(whole),
-            "event": eid, "shares": len(shares), "share_list": shares, "noted": noted, "ids": ids}
+            "event": eid, "shares": len(shares), "share_list": shares, "noted": sorted(noted),
+            "ids": ids}
+
+
+def erase_all(conn, oids, who, origin, reason, lock, whole=True):
+    """Erase many objects at once -- an incoming share removed with its
+    replica (RFC-0145 §13.4): every object as `erase` would, each with its
+    own `object.erased` (so a share of the replica hears of it), but ONE
+    row in the trace for all of them. `lock` names what is erased (one
+    advisory lock, not one per object). -> as `erase`, `type` the most
+    frequent type (with how many others)."""
+    reason = check_reason(reason)
+    fams = families(conn, oids)
+    if not fams:
+        return {"type": None, "objects": 0, "rows": 0, "whole": bool(whole), "event": None,
+                "shares": 0, "share_list": [], "noted": [], "ids": []}
+    with conn.cursor() as cur:
+        cur.execute("SELECT id, type_key FROM objects WHERE id = ANY(%s::uuid[])",
+                    ([c for c, _ids in fams],))
+        tof = {str(r["id"]): r["type_key"] for r in cur.fetchall()}
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("erase:" + lock,))
+        n, eids, shares, noted = _wipe(cur, [(c, ids, tof[c]) for c, ids in fams], origin, whole)
+        count = {}
+        for t in tof.values():
+            count[t] = count.get(t, 0) + 1
+        top = sorted(count, key=lambda t: (-count[t], t))
+        tk = top[0] + (f" (+{len(top) - 1})" if len(top) > 1 else "")
+        last = max(eids.values())
+        everyone = sorted({p for ps in shares.values() for p in ps})
+        allids = [i for _c, ids in fams for i in ids]
+        cur.execute("INSERT INTO erasures (erased_by, origin, type_key, objects, rows, whole, "
+                    "reason, event_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                    (who, origin, tk, len(allids), n, bool(whole), reason, last))
+    return {"type": tk, "objects": len(allids), "rows": n, "whole": bool(whole), "event": last,
+            "shares": len(everyone), "share_list": everyone, "noted": sorted(noted),
+            "ids": allids}
+
+
+def _wipe(cur, fams, origin, whole):
+    """The one way rows go (`erase`, `erase_all`): fams = [(canonical, ids,
+    type)] -> (rows removed, {canonical: event id}, {canonical: {share}},
+    {share noted}). Per family one `object.erased`, its shares' feed rows,
+    the notes to their bells and the relay's topics to clear."""
+    import psycopg2.extras
+    ex = psycopg2.extras.execute_values
+    canon_of = {i: c for c, ids, _t in fams for i in ids}
+    ids = list(canon_of)
+    urns = [f"urn:oaap:obj:{i}" for i in ids]
+    n = 0
+    cur.execute("SELECT object_id, group_key FROM events WHERE object_id = ANY(%s::uuid[]) "
+                "AND group_key <> '' UNION SELECT object_id, group_key FROM groups "
+                "WHERE object_id = ANY(%s::uuid[])", (ids, ids))
+    topics = {}
+    for r in cur.fetchall():
+        topics.setdefault(canon_of[str(r["object_id"])], set()).add(r["group_key"])
+    cur.execute("SELECT DISTINCT object_id, principal FROM share_members "
+                "WHERE object_id = ANY(%s::uuid[])", (ids,))
+    shares = {}
+    for r in cur.fetchall():
+        shares.setdefault(canon_of[str(r["object_id"])], set()).add(r["principal"])
+    # the rows of the history first (they refer to the groups), then the groups
+    for table, col in _OWN:
+        # an earlier erasure's own event stays: the relay and the feed still need it
+        keep = " AND kind <> 'object.erased'" if table == "events" else ""
+        cur.execute(f"DELETE FROM {table} WHERE {col} = ANY(%s::uuid[]){keep}", (ids,))
+        n += cur.rowcount
+    if whole:
+        for table, col in _POINTING:
+            cur.execute(f"DELETE FROM {table} WHERE {col} = ANY(%s::uuid[])", (ids,))
+            n += cur.rowcount
+    cur.execute("DELETE FROM groups WHERE object_id = ANY(%s::uuid[])", (ids,))
+    n += cur.rowcount
+    cur.execute("DELETE FROM bus_events WHERE subject = ANY(%s)", (urns,))
+    n += cur.rowcount
+    if whole:
+        cur.execute("DELETE FROM share_members WHERE object_id = ANY(%s::uuid[])", (ids,))
+        for table, col in (("aliases", "alias_id"), ("aliases", "canonical_id"),
+                           ("retirements", "object_id"), ("source_keys", "object_id"),
+                           ("objects", "id")):
+            cur.execute(f"DELETE FROM {table} WHERE {col} = ANY(%s::uuid[])", (ids,))
+            n += cur.rowcount
+    got = ex(cur, "INSERT INTO events (kind, object_id, group_key, origin, type_key) VALUES %s "
+                  "RETURNING id, object_id", [(KIND, c, "", origin, t) for c, _i, t in fams],
+             template="(%s, %s::uuid, %s, %s, %s)", page_size=1000, fetch=True)
+    eids = {str(r["object_id"]): int(r["id"]) for r in got}
+    feed = [(p, eids[c], KIND, c) for c in eids for p in sorted(shares.get(c, ()))]
+    if feed:
+        ex(cur, "INSERT INTO share_feed (principal, after_event, kind, object_id) VALUES %s",
+           feed, template="(%s, %s, %s, %s::uuid)", page_size=1000)
+    # the note to an ended share's bell (RFC-0145 §13): one per share webhook
+    # whose path is open; the hooks service decides at delivery
+    noted = set()
+    if feed:
+        got = ex(cur, "INSERT INTO erasure_notes (event_id, hook_id, principal, object_id) "
+                      "SELECT v.e, w.id, w.principal, v.o FROM (VALUES %s) AS v(e, o, p) "
+                      "JOIN webhooks w ON w.principal = v.p AND w.removed_at IS NULL "
+                      "AND w.notes_closed_at IS NULL RETURNING principal",
+                 [(e, c, p) for p, e, _k, c in feed], template="(%s::bigint, %s::uuid, %s)",
+                 page_size=1000, fetch=True)
+        noted = {r["principal"] for r in got}
+    ex(cur, "INSERT INTO erasure_clear (event_id, object_id, type_key, groups) VALUES %s",
+       [(eids[c], c, t, sorted(topics.get(c, ()))) for c, _i, t in fams],
+       template="(%s, %s::uuid, %s, %s::text[])", page_size=1000)
+    return n, eids, shares, noted
 
 
 def note_paths(conn, principals):

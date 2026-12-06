@@ -259,7 +259,10 @@ def fetch(method, url, key, body=None, ca=None):
         return 401, {"error": "the key is not valid"}
     path = url[len(ADDRESS):]
     h = {"X-OAAP-User": who}
-    rv_ = client.post(path, json=body, headers=h) if method == "POST" else client.get(path, headers=h)
+    if method == "DELETE":
+        rv_ = client.delete(path, headers=h)
+    else:
+        rv_ = client.post(path, json=body, headers=h) if method == "POST" else client.get(path, headers=h)
     try:
         return rv_.status_code, rv_.get_json()
     except Exception:          # noqa: BLE001
@@ -993,6 +996,113 @@ h4 = q("SELECT * FROM twin_sh.webhooks WHERE id = %s", HOOK["id"])[0]
 ok("410 vom Partner: Nachricht 'gone', der Weg schließt sich",
    notes_of()[-1]["state"] == "gone" and h4["notes_closed_at"] and "410" in h4["notes_closed_why"],
    (notes_of()[-1], h4["notes_closed_why"]))
+# ------------------------------------------------------------- §13.4: the partner removes an incoming share
+HP = {"X-OAAP-Internal-Key": "share-in-test-key", "X-OAAP-Person-User": "pa-chef",
+      "X-OAAP-Person-Tenant": FAKE, "X-OAAP-Person-Roles": "tenant_admin"}
+
+
+def copies(label):
+    return {r["source_key"] for r in q("SELECT source_key FROM twin_pa.source_keys "
+                                       "WHERE origin = %s", "share:" + label)}
+
+
+m_before, p_before, t_before = copies("muster"), copies("pers"), copies("tuer")
+rv = client.post(f"/internal/twin/incoming/{IID}/remove", headers=HP, json={"confirm": "musterx"})
+ok("Entfernen: falscher Name 409, nichts gelöscht", rv.status_code == 409
+   and copies("muster") == m_before, (rv.status_code, rv.get_data(as_text=True)))
+rv = client.post(f"/internal/twin/incoming/{IID}/remove",
+                 headers=dict(HP, **{"X-OAAP-Person-Roles": "admin"}), json={"confirm": "muster"})
+ok("Entfernen: nur tenant_admin (Löschen, RFC-0090 D6)", rv.status_code == 403
+   and copies("muster") == m_before, rv.status_code)
+holder = get_conn("pa")
+with holder.cursor() as cur:
+    cur.execute("SELECT pg_advisory_lock(hashtext(%s))", (f"share_in:{IID}",))
+rv = client.post(f"/internal/twin/incoming/{IID}/remove", headers=HP, json={"confirm": "muster"})
+holder.close()
+ok("Entfernen: während eines Lesens 409, nichts gelöscht", rv.status_code == 409
+   and copies("muster") == m_before, (rv.status_code, rv.get_data(as_text=True)))
+ev_before = q("SELECT count(*) AS n FROM twin_pa.events WHERE kind = 'object.erased'")[0]["n"]
+er_before = q("SELECT count(*) AS n FROM twin_pa.erasures")[0]["n"]
+CALLS.clear()
+rv = client.post(f"/internal/twin/incoming/{IID}/remove", headers=HP, json={"confirm": " muster "})
+doc = rv.get_json() or {}
+ok("Entfernen der beendeten Freigabe: 200, alle Objekte der Kopie gelöscht, keine Klingel abzumelden",
+   rv.status_code == 200 and doc.get("erased") == len(m_before) and len(m_before) > 0
+   and doc.get("bell") is None and not CALLS, (rv.status_code, doc, CALLS))
+ok("Entfernen: die Kopie ist leer, Zeile und Austrittsmarken weg",
+   not copies("muster") and not q("SELECT 1 FROM twin_pa.share_in WHERE id = %s", IID)
+   and not q("SELECT 1 FROM twin_pa.share_in_left WHERE share_in = %s", IID)
+   and not q("SELECT 1 FROM twin_pa.objects WHERE owner_origin = 'share:muster'"))
+ok("Köder: die andere Kopie und das eigene Objekt bleiben",
+   copies("pers") == p_before and q("SELECT 1 FROM twin_pa.objects WHERE id = %s", own_id))
+tr_r = q("SELECT * FROM twin_pa.erasures ORDER BY id DESC LIMIT 1")[0]
+ev_n = q("SELECT count(*) AS n FROM twin_pa.events WHERE kind = 'object.erased'")[0]["n"]
+ok("Spur: genau eine Zeile, von der Person, ganz, mit Grund und Zahl, ohne Titel",
+   q("SELECT count(*) AS n FROM twin_pa.erasures")[0]["n"] == er_before + 1
+   and tr_r["erased_by"] == "pa-chef" and tr_r["whole"] and tr_r["objects"] == len(m_before)
+   and tr_r["reason"] == "eingehende Freigabe entfernt (Freigabe muster)"
+   and not any(t in json.dumps(tr_r, default=str) for t in ("Kunde Muster", "Raum")), tr_r)
+ok("je Objekt ein object.erased (wer die Kopie weiterliest, erfährt es)",
+   ev_n - ev_before == len(m_before), (ev_before, ev_n))
+st, doc = bell(IID, NOTE, HOOK["secret"])
+ok("Klingel der entfernten Freigabe: eine Löschnachricht bekommt 410", st == 410, (st, doc))
+raw = b'{"hook": 1, "events": []}'
+with pa:
+    st, doc = tsin.bell(pa, IID, hooks.sign(HOOK["secret"], int(time.time()), raw), raw,
+                        hooks.verify)
+ok("Klingel der entfernten Freigabe: auch ein Klingeln bekommt 410", st == 410, (st, doc))
+
+# the provider: a ring answered 410 stops the webhook at once and closes its path
+q("UPDATE twin_sh.webhooks SET url = %s, stopped_at = NULL, ended_at = NULL, failures = 0, "
+  "notes_closed_at = NULL, notes_closed_why = NULL, cursor = 0, next_try_at = NULL WHERE id = %s",
+  HOOK["url"], HOOK["id"])
+q("INSERT INTO twin_sh.erasure_notes (event_id, hook_id, principal, object_id) "
+  "VALUES (4, %s, 'client:muster', %s)", HOOK["id"], IDS["A2"])
+hk = q("SELECT * FROM twin_sh.webhooks WHERE id = %s", HOOK["id"])[0]
+with get_conn("sh") as c:
+    word = hooks.deliver_one(c, hk, CLIENTS["clients"]["muster"], "sh", False, send=send_bell)
+h5 = q("SELECT * FROM twin_sh.webhooks WHERE id = %s", HOOK["id"])[0]
+ok("Anbieter: Klingeln mit 410 beantwortet -> Webhook steht still, beendet, Weg zu, Nachrichten 'gone'",
+   word == "gone" and h5["stopped_at"] and h5["ended_at"] and h5["notes_closed_at"]
+   and "410" in h5["notes_closed_why"] and int(h5["failures"] or 0) == 0
+   and notes_of()[-1]["state"] == "gone" and notes_of()[-1]["object_id"] is None,
+   (word, h5["last_error"], notes_of()[-1]))
+
+# a live share: its bell is unregistered at the provider first
+st, hdoc = fetch("POST", ADDRESS + "/twin/v1/webhooks", KEY["pers"],
+                 body={"url": f"https://pa.partner.example/twin/v1/inbound/share/{FAKE}/{PID}",
+                       "kinds": []})
+ok("vorher: die laufende Freigabe pers hat eine Klingel beim Anbieter", st in (200, 201)
+   and hdoc.get("id"), (st, hdoc))
+q("UPDATE twin_pa.share_in SET bell_hook = %s, bell_secret = %s WHERE id = %s",
+  hdoc["id"], hdoc["secret"], PID)
+real_get_json = hooks.get_json
+hooks.get_json = fetch
+CALLS.clear()
+rv = client.post(f"/internal/twin/incoming/{PID}/remove", headers=HP, json={"confirm": "pers"})
+hooks.get_json = real_get_json
+doc = rv.get_json() or {}
+hp_ = q("SELECT removed_at FROM twin_sh.webhooks WHERE id = %s", hdoc["id"])[0]
+ok("Entfernen einer laufenden Freigabe: Klingel abgemeldet (DELETE beim Anbieter), Kopie gelöscht",
+   rv.status_code == 200 and doc.get("bell") == "abgemeldet"
+   and ("DELETE", f"{ADDRESS}/twin/v1/webhooks/{hdoc['id']}") in CALLS
+   and hp_["removed_at"] is not None and not copies("pers") and doc.get("erased") == len(p_before),
+   (rv.status_code, doc, CALLS))
+ok("danach: das eigene Objekt bleibt, die Freigabe pers ist weg, andere bleiben",
+   q("SELECT 1 FROM twin_pa.objects WHERE id = %s", own_id)
+   and not q("SELECT 1 FROM twin_pa.share_in WHERE id = %s", PID)
+   and copies("tuer") == t_before and q("SELECT 1 FROM twin_pa.share_in"))
+with pa:
+    again_ = tsin.add(pa, "muster", ADDRESS, "client:muster", {}, KEY["valid"], {},
+                      "https://pa.partner.example/twin/v1/inbound/share/pa", "ta")
+ok("derselbe Name nach dem Entfernen: wieder einlösbar", again_["state"] == "new", again_)
+rv = client.post(f"/internal/twin/incoming/{again_['id']}/remove", headers=HP,
+                 json={"confirm": "muster"})
+ok("eine leere Freigabe entfernen: 200, 0 Objekte, keine Spurzeile",
+   rv.status_code == 200 and (rv.get_json() or {}).get("erased") == 0
+   and q("SELECT count(*) AS n FROM twin_pa.erasures")[0]["n"] == er_before + 2,
+   rv.get_data(as_text=True))
+
 twin.get_conn = _gc
 with open(twin.CLIENTS_FILE, "w") as f:
     json.dump(CLIENTS, f)

@@ -3101,6 +3101,36 @@ def twin_incoming_again(iid):
     return (jsonify({"ok": True}), 200) if ok else (jsonify({"error": "no such share"}), 404)
 
 
+@app.post("/internal/twin/incoming/<int:iid>/remove")
+def twin_incoming_remove(iid):
+    """The tenant admin removes an incoming share (RFC-0145 §13.4): the name
+    typed, the replica erased whole (one row in the trace), a live share's
+    bell unregistered at the provider. Erasing is a tenant_admin action
+    (RFC-0090 D6)."""
+    user, tenant_id, fail = _incoming_person()
+    if fail:
+        return fail
+    if not (require_person()[0][2] & {"tenant_admin", "server_admin"}):
+        return jsonify({"error": "removing erases the copy -- a tenant_admin action "
+                                 "(RFC-0090 D6)"}), 403
+    body = request.get_json(silent=True) or {}
+    conn = get_conn(tenant_id)
+    if conn is None:
+        return jsonify({"error": "no twin"}), 404
+    try:
+        import hooks as _hooks
+        with conn:
+            res = tsin.remove(conn, iid, user, body.get("confirm"), _hooks.get_json)
+    except ValueError as e:
+        code = e.args[1] if len(e.args) > 1 else 400
+        return jsonify({"error": str(e.args[0])}), code
+    except te.Refused as e:
+        return jsonify({"error": str(e)}), e.code
+    finally:
+        conn.close()
+    return jsonify({"ok": True, **res})
+
+
 @app.get("/internal/twin/receivers")
 def twin_receivers_person():
     """The receivers of the tenant's clients with their state -- the portal's

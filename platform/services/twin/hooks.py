@@ -44,7 +44,8 @@ is gone (key revoked, feed unread) this service posts
 `{"kind": "share.erased", "share", "ids", "at"}` -- the ids only -- to the
 webhook's URL with the same signature, address checks and backoff; the
 partner's bell erases its copies and answers `{erased, unknown}`. A 410
-(the partner removed the incoming share) closes the path. For a live share
+(the partner removed the incoming share) closes the path -- to a ring of a
+live share as well: the webhook stops at once (RFC-0145 §13.4). For a live share
 the feed carries the erasure: its note is dropped once the bell's cursor
 has passed the event. A removed client's webhook stays (stopped, `ended_at`)
 so that the path outlives the share, as D11 wants.
@@ -80,6 +81,7 @@ ALLOW = tuple(h.strip().lower() for h in os.environ.get("OAAP_TWIN_HOOK_ALLOW", 
 BATCH = 50
 TIMEOUT_S = 5
 FAILURES_MAX = 10
+GONE_WHY = "der Partner hat die Freigabe entfernt (410)"
 BACKOFF_MAX_S = 3600
 IDLE_S = 2
 USER_AGENT = "oaap-twin-hooks/1"
@@ -379,6 +381,7 @@ def deliver_one(conn, hook, client, tenant_id, closed, now=None, send=post, orig
                "X-OAAP-Signature": sign(hook["secret"], ts, body),
                "X-OAAP-Hook": str(hook["id"]), "X-OAAP-Event-Ids":
                f"{events[0]['id']}-{events[-1]['id']}"}
+    status = None
     try:
         status, text = send(hook["url"], body, headers)
         err = None if 200 <= status < 300 else f"HTTP {status}: {text[:120]}"
@@ -390,6 +393,16 @@ def deliver_one(conn, hook, client, tenant_id, closed, now=None, send=post, orig
                         "failures = 0, last_ok_at = now(), last_error = NULL, next_try_at = NULL "
                         "WHERE id = %s", (nxt, len(events), hook["id"]))
             return f"sent {len(events)}"
+        if status == 410 and share is not None:
+            # the partner removed its incoming share (RFC-0145 §13.4): no more
+            # rings, no more notes -- not ten failures first
+            cur.execute("UPDATE webhooks SET stopped_at = now(), ended_at = coalesce(ended_at, "
+                        "now()), notes_closed_at = coalesce(notes_closed_at, now()), "
+                        "notes_closed_why = coalesce(notes_closed_why, %s), last_error = %s "
+                        "WHERE id = %s", (GONE_WHY, GONE_WHY, hook["id"]))
+            cur.execute("UPDATE erasure_notes SET state = 'gone', object_id = NULL "
+                        "WHERE hook_id = %s AND state = 'pending'", (hook["id"],))
+            return "gone"
         n = int(hook["failures"] or 0) + 1
         wait = min(2 ** n, BACKOFF_MAX_S)
         cur.execute("UPDATE webhooks SET failures = %s, last_error = %s, next_try_at = now() + "
@@ -506,7 +519,7 @@ def deliver_notes(conn, tenant_id, clients, closed, now=None, send=post):
         if status == 410:
             with conn.cursor() as cur:
                 cur.execute("UPDATE webhooks SET notes_closed_at = now(), notes_closed_why = %s "
-                            "WHERE id = %s", ("der Partner hat die Freigabe entfernt (410)", hid))
+                            "WHERE id = %s", (GONE_WHY, hid))
             _notes_done(conn, [n["id"] for n in notes], "gone")
             out.append((hid, "gone"))
             continue

@@ -6735,6 +6735,16 @@ die Klingel des Anbieters, sonst alle 15 Minuten (RFC-0145).</p>
 <td>{{ i.objects }}{% if i.left_count %}<br><span class="muted">{{ i.left_count }} ausgetreten</span>{% endif %}{% if i.personal %}<br><span class="muted">personenbezogen: {% for k, w in i.personal.items() %}<code>{{ k }}</code> ({{ w or 'ohne Begründung' }}){% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}</td>
 <td>{{ (i.read_at or '–')[:16]|replace('T', ' ') }}</td></tr>
 {% endfor %}</table>
+{% if may_erase %}<details><summary>Eingehende Freigabe entfernen</summary>
+<p class="muted">Entfernen löscht die Kopie hier ganz -- jedes Objekt mit seiner Geschichte, in der
+Spur unter <em>Zwilling → Löschungen</em> eine Zeile. Läuft die Freigabe noch, meldet diese Plattform
+die Klingel beim Anbieter ab; sein Schlüssel bleibt bei ihm gültig, bis er die Freigabe beendet. Die
+Typen der Kopie bleiben registriert.</p>
+{% for i in incoming %}<form method="post" action="/zugaenge/integration/eingehend/{{ i.id }}/entfernen" style="margin:.3rem 0">
+<code>{{ i.label }}</code> ({{ i.objects }} Objekte{% if i.state != 'refused' %}, läuft{% endif %})
+<input type="text" name="confirm" placeholder="{{ i.label }}" autocomplete="off" required>
+<button class="danger">Freigabe und Kopie entfernen</button></form>{% endfor %}
+</details>{% endif %}
 {% endif %}
 <form method="post" action="/zugaenge/integration/eingehend">
 <p><label>Name hier <input name="label" placeholder="muster" pattern="[a-z][a-z0-9-]{1,19}" required></label>
@@ -7003,6 +7013,39 @@ def integration_incoming_again(iid):
     return redirect("/zugaenge/integration")
 
 
+@app.post("/zugaenge/integration/eingehend/<int:iid>/entfernen")
+def integration_incoming_remove(iid):
+    """RFC-0145 §13.4: remove an incoming share with its replica, the name
+    typed as confirmation -- erasing, so the tenant_admin's (RFC-0090 D6)."""
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    tid, _label, _role = sc
+    if not set(caller_roles()) & {"tenant_admin", "server_admin"}:
+        return redirect("/zugaenge/integration?error=" + quote(
+            "Entfernen löscht die Kopie -- das darf nur ein tenant_admin."))
+    try:
+        r = TWIN_INTERNAL.post(f"{TWIN}/internal/twin/incoming/{iid}/remove", timeout=150,
+                               json={"confirm": request.form.get("confirm") or ""}, headers={
+            "X-OAAP-Person-User": caller_name(), "X-OAAP-Person-Tenant": tid,
+            "X-OAAP-Person-Roles": ",".join(caller_roles())})
+        doc = r.json() or {}
+    except (requests.RequestException, ValueError) as e:
+        return redirect("/zugaenge/integration?error=" + quote(
+            f"Der Zwilling antwortet nicht ({type(e).__name__})."))
+    if r.status_code != 200:
+        return redirect("/zugaenge/integration?error=" + quote(
+            doc.get("error") or f"HTTP {r.status_code}"))
+    bell = {"abgemeldet": " Die Klingel beim Anbieter ist abgemeldet."}.get(
+        doc.get("bell"), f" Klingel beim Anbieter {doc['bell']} -- sie hört beim nächsten "
+                         "Klingeln auf (410)." if doc.get("bell") else "")
+    return redirect("/zugaenge/integration?msg=" + quote(
+        f"Freigabe „{doc.get('label')}“ entfernt, {doc.get('erased', 0)} Objekte der Kopie "
+        f"gelöscht.{bell}"))
+
+
 @app.get("/zugaenge/integration")
 def integration_page():
     sc = _integration_scope()
@@ -7015,6 +7058,7 @@ def integration_page():
                 clients=clients, hooks=_integration_hooks(tid),
                 shares=_integration_twin(tid, "shares"),
                 incoming=_integration_twin(tid, "incoming"),
+                may_erase=bool(set(caller_roles()) & {"tenant_admin", "server_admin"}),
                 windows=coupling.WINDOW_CHOICES, error=request.args.get("error"),
                 msg=request.args.get("msg"),
                 receivers=[r for r in _integration_twin(tid, "receivers")
