@@ -182,6 +182,43 @@ ok("an alias claimed by two DIFFERENT types (neither is the word itself) "
    sorted(m.bind_candidates("Kunde", INDEX)) == ["Account", "Customer"])
 ok("no match at all is an empty list, not an exception",
    m.bind_candidates("Nonexistent", INDEX) == [])
+CASES = [{"key": "stockArticle", "aliases": []}, {"key": "StockArticle", "aliases": []}]
+ok("0.1.481: the key with the same case wins over one equal but for case",
+   m.bind_candidates("StockArticle", CASES) == ["StockArticle"]
+   and m.bind_candidates("stockArticle", CASES) == ["stockArticle"])
+ok("0.1.481: two keys equal but for case, none the same: both, never guessed",
+   m.bind_candidates("STOCKARTICLE", CASES) == ["StockArticle", "stockArticle"])
+ok("0.1.481: the type index holds object types only",
+   "kind = 'object_types'" in open(m.__file__, encoding="utf-8").read().split(
+       "def model_type_index")[1].split("def model_show")[0])
+
+print("\n=== 0.1.481: bindings nobody declares any more go ===")
+_sql = []
+_saved = (m._store_psql, m.model_type_index, m._model_ensure_schema)
+class _R:
+    stdout = ""
+m._store_psql = lambda q: (_sql.append(q), _R())[1]
+m.model_type_index = lambda: [{"key": "StockArticle", "aliases": []}]
+m._model_ensure_schema = lambda: None
+try:
+    m.model_bind_declarations("inv1-bestand", "inv1", [],
+                              [{"type": "StockArticle"}])
+    dele = [q for q in _sql if q.startswith("DELETE FROM oaap_model.bindings")]
+    ok("a redeploy deletes the instance's rows outside what it bound now",
+       len(dele) == 1 and "instance = 'inv1-bestand'" in dele[0]
+       and "NOT ((type_key = 'StockArticle' AND direction = 'consumes'))" in dele[0],
+       str(dele))
+    _sql.clear()
+    m.model_unbind("inv1-inv1-sortiment")
+    ok("model_unbind drops every binding of the instance, nothing else",
+       _sql == ["DELETE FROM oaap_model.bindings WHERE instance = 'inv1-inv1-sortiment';"],
+       str(_sql))
+finally:
+    m._store_psql, m.model_type_index, m._model_ensure_schema = _saved
+_rm = open(m.__file__, encoding="utf-8").read().split(
+    "def remove_instance")[1].split("\ndef ")[0]
+ok("remove_instance unbinds the instance (best effort)",
+   "model_unbind(name)" in _rm)
 
 print("\n=== declaration_text: the sentence shown before install (D7) ===")
 ok("built from the manifest alone -- CRM example",

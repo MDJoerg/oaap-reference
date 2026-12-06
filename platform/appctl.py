@@ -18768,10 +18768,18 @@ def bind_candidates(word, type_index):
     case-insensitive alias match is a candidate; zero or more than one
     is what the caller turns into a refusal.
     """
-    word_l = word.strip().lower()
-    for t in type_index:
-        if t["key"].lower() == word_l:
-            return [t["key"]]
+    word_s = word.strip()
+    word_l = word_s.lower()
+    # 0.1.481: the key with the SAME case wins; before, the first key equal
+    # but for case did -- bestand's attribute 'stockArticle' took the word
+    # 'StockArticle' meant for sortiment's object type (found on oaap-test).
+    # Two keys equal but for case, and none the same: ambiguous, --bind.
+    same = [t["key"] for t in type_index if t["key"] == word_s]
+    if same:
+        return same[:1]
+    loose = sorted({t["key"] for t in type_index if t["key"].lower() == word_l})
+    if loose:
+        return loose
     return sorted({t["key"] for t in type_index
                    for a in t.get("aliases", []) if a.lower() == word_l})
 
@@ -18878,7 +18886,10 @@ def model_type_index():
     """[{"key":, "aliases": [...]}, ...] for bind_candidates() -- one
     query pass, not one alias lookup per candidate."""
     _model_ensure_schema()
-    keys = _store_psql("SELECT key FROM oaap_model.type_definitions ORDER BY key").stdout
+    # only object types: a manifest binds an object type ('contributes' /
+    # 'consumes' type), never an attribute or group type (0.1.481)
+    keys = _store_psql("SELECT key FROM oaap_model.type_definitions "
+                       "WHERE kind = 'object_types' ORDER BY key").stdout
     return [{"key": k, "aliases": _model_aliases_of(k)}
             for k in (l.strip() for l in keys.splitlines()) if k]
 
@@ -19044,7 +19055,23 @@ def model_bind_declarations(instance, tenant_id, contributes, consumes, explicit
             "declared_as = EXCLUDED.declared_as, role = EXCLUDED.role, "
             "group_key = EXCLUDED.group_key, fields = EXCLUDED.fields, "
             "bound_at = now();")
+    # A redeploy whose declarations changed (or a binding that resolved
+    # to the wrong type before a fix) leaves rows nobody declares any
+    # more: they would keep granting the instance read access it no
+    # longer asks for. What this deploy did not bind goes.
+    keep = " OR ".join(f"(type_key = {_sql_lit(k)} AND direction = {_sql_lit(d)})"
+                       for d, _e, k in resolved) or "FALSE"
+    _store_psql("DELETE FROM oaap_model.bindings "
+                f"WHERE instance = {_sql_lit(instance)} AND NOT ({keep});")
     return resolved
+
+
+def model_unbind(instance):
+    """Drop every binding of a removed instance (its activations stay:
+    they belong to the tenant, not to the instance)."""
+    _model_ensure_schema()
+    _store_psql("DELETE FROM oaap_model.bindings "
+                f"WHERE instance = {_sql_lit(instance)};")
 
 
 def model_bindings_of(instance):
@@ -35444,6 +35471,14 @@ def remove_instance(reg, name, purge):
     except (Exception, SystemExit) as e:        # noqa: BLE001
         print(f"WARNING: could not retire the keys of '{local}': {e}. "
               "The next `oaap update` clears them (RFC-0062 D4).")
+    # RFC-0031 D7: the instance's data-model bindings go with it, or a
+    # later instance of the same name inherits its read grants. Best
+    # effort, like the keys.
+    if has_profile("store") and _store_running():
+        try:
+            model_unbind(name)
+        except (Exception, SystemExit) as e:    # noqa: BLE001
+            print(f"WARNING: the data-model bindings of '{local}' stay: {e}.")
     # RFC-0073 stage 3 / oaap.core.tenant 2.9.1: the gateway's sign-in
     # clients are disabled, never deleted. Best effort, like the keys.
     try:
