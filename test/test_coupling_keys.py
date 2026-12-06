@@ -632,6 +632,13 @@ eh3 = tpl("TWIN_ERASE_BODY").render(pv=dict(PV, shares_live=[], shares_ended=["c
 ok("Löschen: eine beendete Freigabe -- ihr Partner erfährt es nicht, keine laufende genannt",
    "client:alt" in eh3 and "erfahren von der Löschung nichts" in eh3
    and "laufenden Freigabe" not in eh3, eh3[:600])
+eh4 = tpl("TWIN_ERASE_BODY").render(pv=dict(PV, shares_live=[], shares_ended=["client:alt", "client:zu"],
+                                             shares_noted=["client:alt"]), bare_id="1", rows_labels=[])
+ok("Löschen (RFC-0145 §13): beendete Freigabe mit offenem Weg bekommt die Löschnachricht, "
+   "eine mit geschlossenem Weg erfährt nichts",
+   "Löschnachricht an ihre Klingel" in eh4 and "client:alt" in eh4.split("Löschnachricht")[0]
+   and "der Weg zu ihnen ist geschlossen" in eh4
+   and "client:zu" in eh4.split("der Weg zu ihnen")[0].split("Löschnachricht")[-1], eh4[:900])
 eh2 = tpl("TWIN_ERASE_BODY").render(pv=dict(PV, allowed=False, why="erasing is a tenant_admin action"),
                                     bare_id="1", rows_labels=[])
 ok("Löschen: nicht erlaubt -> der Satz, kein Formular",
@@ -641,6 +648,27 @@ th = tpl("TWIN_ERASURES_BODY").render(rows=[{"at": "2026-12-06T18:00:00Z", "by":
                                              "reason": "Auskunft und Löschung"}], msg=None, error=None)
 ok("Löschen: die Spur mit Typ, Zahlen, Grund", "Kunde" in th and "17" in th
    and "Auskunft und Löschung" in th and "bleibt" in th, th[:400])
+th2 = tpl("TWIN_ERASURES_BODY").render(rows=[], msg=None, error=None, notes=[
+    {"event": 9, "share": "client:alt", "state": "sent", "word": "Kopie beim Partner gelöscht",
+     "since": "2026-12-06T18:00:00Z", "sent_at": "2026-12-06T18:00:09Z", "erased": 1,
+     "failures": 0, "last_error": None},
+    {"event": 9, "share": "client:lauf", "state": "feed", "word": "über den Strom",
+     "since": "2026-12-06T18:00:00Z", "sent_at": None, "erased": 0, "failures": 0,
+     "last_error": None}],
+    paths=[{"hook": 7, "share": "client:alt", "live": False, "ended_at": "2026-12-01T00:00:00Z",
+            "closed_at": None, "closed_why": None, "notes": 1},
+           {"hook": 8, "share": "client:zu", "live": False, "ended_at": "2026-11-01T00:00:00Z",
+            "closed_at": "2026-12-02T00:00:00Z", "closed_why": "geschlossen von tenant:jo", "notes": 0},
+           {"hook": 9, "share": "client:lauf", "live": True, "ended_at": None, "closed_at": None,
+            "closed_why": None, "notes": 1}])
+ok("Löschungen (§13): Nachrichten an beendete Freigaben mit Stand, nicht die über den Strom",
+   "Löschnachrichten an beendete Freigaben" in th2 and "Kopie beim Partner gelöscht" in th2
+   and "über den Strom" not in th2, th2[:900])
+ok("Löschungen (§13): Wege zu beendeten Freigaben, offen mit Knopf und Name zum Tippen, "
+   "geschlossen mit Grund, laufende nicht",
+   "/zwilling/loeschungen/weg/7/schliessen" in th2 and 'placeholder="alt"' in th2
+   and "/weg/8/schliessen" not in th2 and "geschlossen von tenant:jo" in th2
+   and "client:lauf" not in th2.split("Wege zu beendeten")[1], th2[th2.find("Wege"):][:700])
 
 print("")
 print("ALL PASS" if not fails else f"{fails} FAILURES")

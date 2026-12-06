@@ -37,6 +37,17 @@ the CloudEvents webhook spec's abuse protection says: `OPTIONS` with
 is that origin or `*` lets delivery start -- otherwise it counts as a failure
 and is asked again after the backoff. The old body (`oaap-v1`) stays for the
 existing webhooks.
+
+**The note to an ended share's bell** (RFC-0145 §13, D10-D13): an erasure
+queues a row per share webhook in `erasure_notes`. For a share whose client
+is gone (key revoked, feed unread) this service posts
+`{"kind": "share.erased", "share", "ids", "at"}` -- the ids only -- to the
+webhook's URL with the same signature, address checks and backoff; the
+partner's bell erases its copies and answers `{erased, unknown}`. A 410
+(the partner removed the incoming share) closes the path. For a live share
+the feed carries the erasure: its note is dropped once the bell's cursor
+has passed the event. A removed client's webhook stays (stopped, `ended_at`)
+so that the path outlives the share, as D11 wants.
 """
 import hashlib
 import hmac
@@ -335,7 +346,8 @@ def deliver_one(conn, hook, client, tenant_id, closed, now=None, send=post, orig
     now = now or time.time()
     with conn.cursor() as cur:
         if client is None:
-            cur.execute("UPDATE webhooks SET stopped_at = now(), last_error = %s WHERE id = %s",
+            cur.execute("UPDATE webhooks SET stopped_at = now(), last_error = %s, "
+                        "ended_at = coalesce(ended_at, now()) WHERE id = %s",
                         ("the client was removed", hook["id"]))
             return "stopped"
         if closed:
@@ -410,6 +422,108 @@ def run_tenant(conn, tenant_id, clients, closed, origin="oaap"):
     return out
 
 
+NOTE_IDS_MAX = 200
+
+
+def _notes_done(conn, ids, state, answer=None):
+    with conn.cursor() as cur:
+        cur.execute("UPDATE erasure_notes SET state = %s, object_id = NULL, answer = %s, "
+                    "sent_at = CASE WHEN %s = 'sent' THEN now() END, last_error = NULL "
+                    "WHERE id = ANY(%s)", (state, json.dumps(answer) if answer else None,
+                                           state, ids))
+
+
+def deliver_notes(conn, tenant_id, clients, closed, now=None, send=post):
+    """One step of every share webhook with notes waiting (RFC-0145 §13).
+    -> [(hook id, word)]."""
+    now = now or time.time()
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('erasure_notes') IS NOT NULL AS ok")
+        if not cur.fetchone()["ok"]:
+            return []
+        cur.execute("SELECT n.id, n.hook_id, n.event_id, n.object_id, n.failures, w.principal, "
+                    "w.url, w.secret, w.cursor, w.removed_at, w.notes_closed_at "
+                    "FROM erasure_notes n JOIN webhooks w ON w.id = n.hook_id "
+                    "WHERE n.state = 'pending' AND (n.next_try_at IS NULL OR "
+                    "n.next_try_at <= now()) ORDER BY n.hook_id, n.id")
+        rows = cur.fetchall()
+    by_hook = {}
+    for r in rows:
+        by_hook.setdefault(r["hook_id"], []).append(r)
+    out = []
+    for hid, notes in by_hook.items():
+        h = notes[0]
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_xact_lock(hashtext(%s)) AS got", (f"note:{hid}",))
+            if not cur.fetchone()["got"]:
+                continue
+        if h["removed_at"] or h["notes_closed_at"]:
+            _notes_done(conn, [n["id"] for n in notes], "closed")
+            out.append((hid, "closed"))
+            continue
+        label = h["principal"].split(":", 1)[1]
+        client = clients.get(label)
+        if client is not None and client.get("tenant") != tenant_id:
+            client = None
+        if client is not None:
+            # a live share: its feed carries the erasure; done once the bell passed it
+            done = [n["id"] for n in notes if int(h["cursor"] or 0) >= int(n["event_id"])]
+            if done:
+                _notes_done(conn, done, "feed")
+                out.append((hid, f"feed {len(done)}"))
+            continue
+        if closed:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE erasure_notes SET last_error = %s, next_try_at = now() + "
+                            "interval '60 seconds' WHERE id = ANY(%s)",
+                            ("the tenant's outbound traffic is closed (RFC-0068)",
+                             [n["id"] for n in notes]))
+            out.append((hid, "waiting"))
+            continue
+        batch = notes[:NOTE_IDS_MAX]
+        ids = sorted({str(n["object_id"]) for n in batch if n["object_id"]})
+        body = json.dumps({"kind": "share.erased", "share": label, "ids": ids,
+                           "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))},
+                          separators=(",", ":")).encode()
+        ts = int(now)
+        headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT,
+                   "X-OAAP-Signature": sign(h["secret"], ts, body), "X-OAAP-Hook": str(hid)}
+        try:
+            status, text = send(h["url"], body, headers)
+        except (Refused, OSError, http.client.HTTPException, ssl.SSLError) as e:
+            status, text = None, str(e)[:200] or e.__class__.__name__
+        nids = [n["id"] for n in batch]
+        if status is not None and 200 <= status < 300:
+            try:
+                ans = json.loads(text or "{}")
+            except ValueError:
+                ans = {}
+            ans = {k: int(ans[k]) for k in ("erased", "unknown")
+                   if isinstance(ans, dict) and isinstance(ans.get(k), int)}
+            _notes_done(conn, nids, "sent", ans or None)
+            out.append((hid, f"note sent ({len(ids)} id(s))"))
+            continue
+        if status == 410:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE webhooks SET notes_closed_at = now(), notes_closed_why = %s "
+                            "WHERE id = %s", ("der Partner hat die Freigabe entfernt (410)", hid))
+            _notes_done(conn, [n["id"] for n in notes], "gone")
+            out.append((hid, "gone"))
+            continue
+        err = text if status is None else f"HTTP {status}: {(text or '')[:120]}"
+        f = int(h["failures"] or 0) + 1
+        with conn.cursor() as cur:
+            if f >= FAILURES_MAX:
+                cur.execute("UPDATE erasure_notes SET state = 'given_up', object_id = NULL, "
+                            "failures = %s, last_error = %s WHERE id = ANY(%s)", (f, err, nids))
+            else:
+                cur.execute("UPDATE erasure_notes SET failures = %s, last_error = %s, "
+                            "next_try_at = now() + %s * interval '1 second' WHERE id = ANY(%s)",
+                            (f, err, min(2 ** f, BACKOFF_MAX_S), nids))
+        out.append((hid, "note given up" if f >= FAILURES_MAX else "note failed"))
+    return out
+
+
 def connect(schema, creds):
     return psycopg2.connect(host=STORE_HOST, port=STORE_PORT, dbname="postgres",
                             user=creds["role"], password=creds["password"],
@@ -442,6 +556,9 @@ def main():
                     for hid, what in run_tenant(conn, tid, clients, closed,
                                                 hook_origin(tid, tenants)):
                         if what not in ("nothing", "waiting"):
+                            log(f"{schema} webhook {hid}: {what}")
+                    for hid, what in deliver_notes(conn, tid, clients, closed):
+                        if what != "waiting":
                             log(f"{schema} webhook {hid}: {what}")
                 for iid, what in run_incoming(conn, tid, tenants, closed):
                     if what not in ("nothing", "busy"):

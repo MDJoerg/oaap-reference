@@ -610,7 +610,7 @@ def catch_up(conn, tenant_id, tenant_label, inc, fetch):
     return n, cursor
 
 
-def erase_replica(conn, inc, pids):
+def erase_replica(conn, inc, pids, reason=None):
     """The provider erased these objects (RFC-0145 §6, RFC-0090 §6): their
     copies go too, whole -- with the trace in this twin's own `erasures`
     and an `object.erased` of its own, so whoever reads this replica further
@@ -621,7 +621,8 @@ def erase_replica(conn, inc, pids):
     for pid in sorted(pids):
         oid = tw.find_by_source_key(conn, o, pid)
         if oid is not None:
-            te.erase(conn, oid, o, o, f"beim Anbieter gelöscht (Freigabe {inc['label']})",
+            te.erase(conn, oid, o, o,
+                     reason or f"beim Anbieter gelöscht (Freigabe {inc['label']})",
                      whole=True, check_title=False)
             k += 1
     with conn.cursor() as cur:
@@ -833,6 +834,44 @@ def again(conn, iid):
         cur.execute("UPDATE share_in SET state = CASE WHEN cursor IS NULL THEN 'new' ELSE 'live' "
                     "END, next_at = now(), last_error = NULL WHERE id = %s RETURNING id", (iid,))
         return cur.fetchone() is not None
+
+
+NOTE_IDS_MAX = 1000
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def bell(conn, iid, header, raw, verify):
+    """The bell route's whole answer -> (status, body). A plain ring of a
+    live share makes the next loop read (`ring`). An erasure note
+    (RFC-0145 §13: `{"kind": "share.erased", "ids": [...]}`) is taken only
+    for an ENDED share -- signed with the same secret, the ids looked up by
+    source key among this share's copies only, each erased whole with its
+    trace. A live share's erasures come through its feed: the note is
+    refused. An incoming share that is gone answers 410, which closes the
+    provider's path."""
+    try:
+        note = json.loads(raw or b"{}")
+    except ValueError:
+        note = None
+    if not (isinstance(note, dict) and note.get("kind") == "share.erased"):
+        if ring(conn, iid, header, raw, verify):
+            return 200, {"ok": True}
+        return 401, {"error": "the signature does not fit"}
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM share_in WHERE id = %s", (iid,))
+        inc = cur.fetchone()
+    if inc is None:
+        return 410, {"error": "no such incoming share -- it was removed"}
+    if not inc["bell_secret"] or not verify(inc["bell_secret"], header or "", raw):
+        return 401, {"error": "the signature does not fit"}
+    if inc["ended_at"] is None:
+        return 409, {"error": "the share is live -- its feed carries erasures"}
+    ids = note.get("ids")
+    if not isinstance(ids, list) or not ids or len(ids) > NOTE_IDS_MAX             or not all(isinstance(i, str) and _UUID.match(i) for i in ids):
+        return 400, {"error": f"'ids' is a list of 1 to {NOTE_IDS_MAX} object ids"}
+    k = erase_replica(conn, inc, set(ids),
+                      f"beim Anbieter nach Ende der Freigabe gelöscht (Freigabe {inc['label']})")
+    return 200, {"erased": k, "unknown": len(set(ids)) - k}
 
 
 def ring(conn, iid, header, raw, verify):

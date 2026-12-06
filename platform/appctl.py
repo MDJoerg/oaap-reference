@@ -19594,6 +19594,32 @@ def _twin_ensure_tables(schema):
             groups text[] NOT NULL DEFAULT '{{}}',
             recorded_at timestamptz NOT NULL DEFAULT now()
         );
+        -- The note to an ended share's bell (RFC-0145 §13, D10-D13): a
+        -- share's webhook keeps its URL and secret after the end
+        -- ('ended_at' when the hooks service saw the client gone); the path
+        -- closes on the partner's 410 or by the tenant_admin
+        -- ('notes_closed_at'). 'erasure_notes' is the outbox, one row per
+        -- erasure and share webhook; 'object_id' is dropped once the note is
+        -- delivered, carried by the feed, given up or closed.
+        ALTER TABLE "{schema}".webhooks
+            ADD COLUMN IF NOT EXISTS ended_at timestamptz,
+            ADD COLUMN IF NOT EXISTS notes_closed_at timestamptz,
+            ADD COLUMN IF NOT EXISTS notes_closed_why text;
+        CREATE TABLE IF NOT EXISTS "{schema}".erasure_notes (
+            id bigserial PRIMARY KEY,
+            event_id bigint NOT NULL,
+            hook_id bigint NOT NULL,
+            principal text NOT NULL,
+            object_id uuid,
+            state text NOT NULL DEFAULT 'pending',
+            failures integer NOT NULL DEFAULT 0,
+            next_try_at timestamptz,
+            last_error text,
+            answer jsonb,
+            sent_at timestamptz,
+            created_at timestamptz NOT NULL DEFAULT now()
+        );
+        CREATE INDEX IF NOT EXISTS erasure_notes_due ON "{schema}".erasure_notes (state, hook_id, id);
         CREATE OR REPLACE VIEW "{schema}".current_attributes AS
             SELECT * FROM "{schema}".attributes WHERE superseded_by IS NULL;
         CREATE OR REPLACE VIEW "{schema}".current_relations AS
@@ -23933,6 +23959,12 @@ def twin_erase_cli(args, who):
         die("this node's twin is not running (profile 'store')")
     tid = resolve_tenant_arg(args.tenant) or die(f"'data twin {args.action}' needs --tenant")
     if args.action == "erasures":
+        if getattr(args, "close_path", None) is not None:
+            doc = _twin_erase_call({"tenant": tid, "close": args.close_path, "who": who})
+            if doc.get("error"):
+                die(doc["error"])
+            print(f"Path to {doc['closed']} closed: later erasures no longer reach its copy.")
+            return
         doc = _twin_erase_call({"tenant": tid, "trace": True})
         rows = doc.get("erasures") or []
         if not rows:
@@ -23941,6 +23973,20 @@ def twin_erase_cli(args, who):
             print(f"  {e['at'][:19]}  {e['by']:<24} {e['type']:<28} {e['objects']} object(s), "
                   f"{e['rows']} rows, {e['series']} series, "
                   f"{'whole' if e['whole'] else 'hull kept'}  -- {e['reason']}")
+        notes = [n for n in doc.get("notes") or [] if n["state"] != "feed"]
+        if notes:
+            print("Erasure notes to ended shares (RFC-0145 §13):")
+        for n in notes:
+            print(f"  {n['since'][:19]}  {n['share']:<24} {n['state']:<9}"
+                  + (f" erased {n['erased']}" if n["state"] == "sent" else "")
+                  + (f"  -- {n['last_error']}" if n.get("last_error") else ""))
+        ended = [w for w in doc.get("paths") or [] if not w["live"]]
+        if ended:
+            print("Paths to ended shares:")
+        for w in ended:
+            print(f"  webhook {w['hook']:<5} {w['share']:<24} "
+                  + (f"closed {w['closed_at'][:10]} ({w.get('closed_why') or ''})"
+                     if w.get("closed_at") else "open  (--close-path " + str(w["hook"]) + ")"))
         return
     obj = args.arg1 or die("'data twin erase' needs the object id")
     req = {"tenant": tid, "object": obj, "who": who}
@@ -23962,9 +24008,15 @@ def twin_erase_cli(args, who):
         if live:
             print(f"  live shares holding it: {', '.join(live)} -- their partners erase "
                   "their copy too")
-        if ended:
-            print(f"  ended shares that held it: {', '.join(ended)} -- their partners do not "
-                  "hear of it, their copy stays")
+        paths = set(doc.get("note_paths") or [])
+        noted = [p for p in ended if p in paths]
+        closed = [p for p in ended if p not in paths]
+        if noted:
+            print(f"  ended shares that held it: {', '.join(noted)} -- an erasure note goes "
+                  "to their bell, their partners erase the copy (RFC-0145 §13)")
+        if closed:
+            print(f"  ended shares whose path is closed: {', '.join(closed)} -- their partners "
+                  "do not hear of it, their copy stays")
         print("Backups made before today keep it until they expire; an archive the vault "
               "already pulled is out of this node's reach.")
         print("To erase:  sudo oaap data twin erase " + obj + " --tenant " + args.tenant
@@ -23973,6 +24025,9 @@ def twin_erase_cli(args, who):
     print(f"Erased: {doc['objects']} object(s) of type {doc['type']}, {doc['rows']} rows, "
           f"{doc.get('series', 0)} series, {'whole' if doc['whole'] else 'the hull kept'}"
           + (f"; {doc['shares']} share(s) told" if doc.get("shares") else "")
+          + (lambda n: f" ({n} ended, by a note to the bell)" if n else "")(
+              len([p for p in doc.get("note_paths") or []
+                   if p.split(":", 1)[-1] not in load_twin_clients()]))
           + ". The trace keeps no title, key or value.")
 
 
@@ -52783,6 +52838,9 @@ def build_parser():
                      help="twin erase: why, 8-200 characters, no names -- the trace keeps it")
     pdt.add_argument("--whole", action="store_true",
                      help="twin erase: the hull too (object row, title, source keys)")
+    pdt.add_argument("--close-path", dest="close_path", type=int, default=None,
+                     help="twin erasures: close the path to an ended share (its webhook id); "
+                          "later erasures no longer reach that copy (RFC-0145 §13 D11)")
     pdt.set_defaults(fn=cmd_data)
     pe = sub.add_parser("external",
                         help="the node's public hostname and TLS, also behind an edge (RFC-0006)")

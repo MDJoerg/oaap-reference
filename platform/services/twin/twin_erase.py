@@ -28,6 +28,13 @@ Distinct from retiring (the object stays in the history) and from archiving
 - **Shares** (RFC-0145 §6): every share whose scope held the object gets
   `object.erased` in its own feed at the event's position, so the partner's
   replica erases it too -- whatever the scope says afterwards.
+- **After a share's end** (RFC-0145 §13, D10-D13): the share's key is
+  revoked and its feed unread, but its doorbell's URL and secret stay in
+  `webhooks`. Every erasure therefore also queues one row per share webhook
+  in `erasure_notes`; the `hooks` service sends it to an ended share's bell
+  as a signed note with the ids only, and drops it for a live share once the
+  bell has passed the event (the feed carried it). A path closes when the
+  partner answers 410 or the provider's tenant_admin closes it (`close_path`).
 """
 import json
 
@@ -111,7 +118,8 @@ def preview(conn, oid):
     owner = head["owner_origin"]
     return {"object": f"urn:oaap:obj:{canon}", "type": head["type_key"], "title": head["title"],
             "owner": owner, "merged": len(ids) - 1, "rows": rows, "pointing": pointing,
-            "shares": shares, "platform": owner.startswith(PLATFORM_PREFIX),
+            "shares": shares, "note_paths": sorted(note_paths(conn, shares)),
+            "platform": owner.startswith(PLATFORM_PREFIX),
             "replica": owner[len(SHARE_PREFIX):] if owner.startswith(SHARE_PREFIX) else None}
 
 
@@ -191,13 +199,94 @@ def erase(conn, oid, who, origin, reason, confirm=None, whole=False, check_title
         for p in shares:
             cur.execute("INSERT INTO share_feed (principal, after_event, kind, object_id) "
                         "VALUES (%s, %s, %s, %s)", (p, eid, KIND, canon))
+        # the note to an ended share's bell (RFC-0145 §13): one per share webhook
+        # whose path is open; the hooks service decides at delivery
+        cur.execute("INSERT INTO erasure_notes (event_id, hook_id, principal, object_id) "
+                    "SELECT %s, id, principal, %s FROM webhooks WHERE principal = ANY(%s) "
+                    "AND removed_at IS NULL AND notes_closed_at IS NULL RETURNING principal",
+                    (eid, canon, shares))
+        noted = sorted({r["principal"] for r in cur.fetchall()})
         cur.execute("INSERT INTO erasure_clear (event_id, object_id, type_key, groups) "
                     "VALUES (%s, %s, %s, %s)", (eid, canon, head["type_key"], topics))
         cur.execute("INSERT INTO erasures (erased_by, origin, type_key, objects, rows, whole, "
                     "reason, event_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
                     (who, origin, head["type_key"], len(ids), n, bool(whole), reason, eid))
     return {"type": head["type_key"], "objects": len(ids), "rows": n, "whole": bool(whole),
-            "event": eid, "shares": len(shares), "share_list": shares, "ids": ids}
+            "event": eid, "shares": len(shares), "share_list": shares, "noted": noted, "ids": ids}
+
+
+def note_paths(conn, principals):
+    """The shares among `principals` an erasure note can still reach: a
+    webhook with an open path (RFC-0145 §13)."""
+    if not principals:
+        return set()
+    with conn.cursor() as cur:
+        cur.execute("SELECT DISTINCT principal FROM webhooks WHERE principal = ANY(%s) "
+                    "AND removed_at IS NULL AND notes_closed_at IS NULL", (sorted(principals),))
+        return {r["principal"] for r in cur.fetchall()}
+
+
+NOTE_WORDS = {"pending": "unterwegs", "sent": "Kopie beim Partner gelöscht",
+              "feed": "über den Strom der laufenden Freigabe", "gone":
+              "Partner hat die Freigabe entfernt", "given_up": "nicht erreicht",
+              "closed": "Weg geschlossen, Kopie bleibt"}
+
+
+def notes(conn, limit=100):
+    """The newest notes per erasure and share: state, ids erased/unknown at
+    the partner, the last error -- never an id."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT n.event_id, n.principal, n.state, max(n.sent_at) AS sent_at, "
+                    "max(n.last_error) AS last_error, max(n.failures) AS failures, "
+                    "min(n.created_at) AS created_at, "
+                    "sum(coalesce((n.answer->>'erased')::int, 0)) AS erased "
+                    "FROM erasure_notes n GROUP BY n.event_id, n.principal, n.state "
+                    "ORDER BY n.event_id DESC, n.principal LIMIT %s", (limit,))
+        return [{"event": int(r["event_id"]), "share": r["principal"], "state": r["state"],
+                 "word": NOTE_WORDS.get(r["state"], r["state"]),
+                 "since": r["created_at"].isoformat().replace("+00:00", "Z"),
+                 "sent_at": r["sent_at"].isoformat().replace("+00:00", "Z")
+                 if r["sent_at"] else None, "erased": int(r["erased"] or 0),
+                 "failures": int(r["failures"] or 0), "last_error": r["last_error"]}
+                for r in cur.fetchall()]
+
+
+def paths(conn, live):
+    """The paths to shares (one per share webhook): open or closed, and
+    whether the share is live (`live(principal)`) -- the tenant_admin
+    closes an ended one's path (D11)."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT w.id, w.principal, w.ended_at, w.notes_closed_at, w.notes_closed_why, "
+                    "(SELECT count(*) FROM erasure_notes n WHERE n.hook_id = w.id) AS notes "
+                    "FROM webhooks w WHERE w.removed_at IS NULL AND EXISTS (SELECT 1 FROM "
+                    "share_members m WHERE m.principal = w.principal UNION SELECT 1 FROM "
+                    "erasure_notes n WHERE n.hook_id = w.id) ORDER BY w.principal, w.id")
+        return [{"hook": int(r["id"]), "share": r["principal"], "live": bool(live(r["principal"])),
+                 "ended_at": r["ended_at"].isoformat().replace("+00:00", "Z")
+                 if r["ended_at"] else None,
+                 "closed_at": r["notes_closed_at"].isoformat().replace("+00:00", "Z")
+                 if r["notes_closed_at"] else None, "closed_why": r["notes_closed_why"],
+                 "notes": int(r["notes"])} for r in cur.fetchall()]
+
+
+def close_path(conn, hook_id, who, live):
+    """The tenant_admin closes the path to an ended share (D11): later
+    erasures no longer reach its copy; notes still waiting go with it."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT principal, notes_closed_at FROM webhooks WHERE id = %s "
+                    "AND removed_at IS NULL", (hook_id,))
+        r = cur.fetchone()
+        if r is None:
+            raise Refused("no such path", 404)
+        if live(r["principal"]):
+            raise Refused("the share is live -- its feed carries erasures; end the share first",
+                          409)
+        if r["notes_closed_at"] is None:
+            cur.execute("UPDATE webhooks SET notes_closed_at = now(), notes_closed_why = %s "
+                        "WHERE id = %s", (f"geschlossen von {who}", hook_id))
+            cur.execute("UPDATE erasure_notes SET state = 'closed', object_id = NULL "
+                        "WHERE hook_id = %s AND state = 'pending'", (hook_id,))
+    return r["principal"]
 
 
 def erase_series(drv, ids, who):
@@ -236,12 +325,13 @@ def topics(tenant_id, type_key, object_id, groups, segment_ok):
 
 
 def dumps(result):
-    return json.dumps({k: v for k, v in result.items() if k not in ("ids", "share_list")})
+    return json.dumps({k: v for k, v in result.items()
+                       if k not in ("ids", "share_list", "noted")})
 
 
 def main(stdin, out):
     """`oaap data twin erase` on the node: one JSON request on stdin
-    {tenant, object, who, confirm?, reason?, whole?, trace?} -> one JSON
+    {tenant, object, who, confirm?, reason?, whole?, trace?, close?} -> one JSON
     answer on stdout. Without `confirm` it answers the preview."""
     import app as m
     req = json.loads(stdin.read() or "{}")
@@ -252,8 +342,18 @@ def main(stdin, out):
     who = f"operator:{req.get('who') or 'root'}"
     try:
         with conn:
+            live = lambda p: m.resolve_client(p.split(":", 1)[-1])  # noqa: E731
+            if req.get("close"):
+                try:
+                    share = close_path(conn, int(req["close"]), who, live)
+                except (Refused, ValueError) as e:
+                    out.write(json.dumps({"error": str(e), "code": getattr(e, "code", 400)}))
+                    return 1
+                out.write(json.dumps({"closed": share}))
+                return 0
             if req.get("trace"):
-                out.write(json.dumps({"erasures": trace(conn)}))
+                out.write(json.dumps({"erasures": trace(conn), "notes": notes(conn),
+                                      "paths": paths(conn, live)}))
                 return 0
             try:
                 if req.get("confirm") is None:
@@ -281,6 +381,7 @@ def main(stdin, out):
             finally:
                 conn.close()
     res["series"] = n
+    res["note_paths"] = res.get("noted") or []
     out.write(dumps(res))
     return 0
 

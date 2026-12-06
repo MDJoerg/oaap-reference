@@ -1414,8 +1414,10 @@ def v1_share_bell(tenant_id, iid):
     """The doorbell of an incoming share (RFC-0145 stage 2): the provider's
     webhook posts here, signed with the secret it gave when the puller
     registered it; a fitting signature makes the next loop read. No key --
-    the gateway's inbound block, like the receivers; the body is not read
-    beyond the signature (the feed is read with the share's key)."""
+    the gateway's inbound block, like the receivers; a ring's body is not
+    read beyond the signature (the feed is read with the share's key). After
+    the share's end the same bell takes the provider's erasure note
+    (RFC-0145 §13) and erases the copies it names (`tsin.bell`)."""
     nothing = jsonify({"error": "no such receiver"}), 404
     if not re.match(r"^[0-9a-f-]{36}$", tenant_id or ""):
         return nothing
@@ -1428,15 +1430,13 @@ def v1_share_bell(tenant_id, iid):
     try:
         import hooks as _hooks
         with conn:
-            ok = tsin.ring(conn, iid, request.headers.get("X-OAAP-Signature"), raw,
-                           _hooks.verify)
+            status, doc = tsin.bell(conn, iid, request.headers.get("X-OAAP-Signature"), raw,
+                                    _hooks.verify)
     except psycopg2.errors.UndefinedTable:
         return nothing
     finally:
         conn.close()
-    if not ok:
-        return jsonify({"error": "the signature does not fit"}), 401
-    return jsonify({"ok": True})
+    return jsonify(doc), status
 
 
 @app.post("/twin/v1/inbound/<label>/<name>")
@@ -2493,8 +2493,10 @@ def twin_erase_preview(obj_id):
         finally:
             drv.conn.close()
     live, ended = _live_shares(pv["shares"])
+    noted = [p for p in ended if p in set(pv.get("note_paths") or [])]
     return jsonify({**pv, "series": series, "allowed": why is None,
-                    "why": why[0] if why else None, "shares_live": live, "shares_ended": ended})
+                    "why": why[0] if why else None, "shares_live": live, "shares_ended": ended,
+                    "shares_noted": noted})
 
 
 def _live_shares(principals):
@@ -2534,7 +2536,9 @@ def twin_erase_object(obj_id):
         conn.close()
     res["series"] = _erase_series(tenant_id, res, username)
     live, ended = _live_shares(res.pop("share_list", []))
+    noted = set(res.pop("noted", []))
     res["shares_live"], res["shares_ended"] = len(live), len(ended)
+    res["shares_noted"] = len([p for p in ended if p in noted])
     out = {k: v for k, v in res.items() if k != "ids"}
     return jsonify(out)
 
@@ -2570,13 +2574,52 @@ def twin_erasures():
         return "the trace of erasures is the tenant_admin's to read", 403
     conn = get_conn(tenant_id)
     if conn is None:
-        return jsonify({"erasures": []})
+        return jsonify({"erasures": [], "notes": [], "paths": []})
     try:
         with conn:
             rows = te.trace(conn)
+            notes = te.notes(conn)
+            paths = te.paths(conn, _share_live)
     finally:
         conn.close()
-    return jsonify({"erasures": rows})
+    return jsonify({"erasures": rows, "notes": notes, "paths": paths})
+
+
+def _share_live(principal):
+    return bool(resolve_client(principal.split(":", 1)[-1]))
+
+
+@app.post("/internal/twin/erasure-paths/<int:hook_id>/close")
+def twin_erasure_path_close(hook_id):
+    """The tenant_admin closes the path to an ended share (RFC-0145 §13
+    D11): later erasures no longer reach that partner's copy. The share's
+    label typed as confirmation."""
+    person, err, code = require_person()
+    if err:
+        return err, code
+    username, tenant_id, roles = person
+    if not set(roles) & {"tenant_admin", "server_admin"}:
+        return "closing the path to a share is the tenant_admin's (RFC-0145 §13)", 403
+    body = request.get_json(silent=True) or {}
+    conn = get_conn(tenant_id)
+    if conn is None:
+        return "this tenant has no twin schema yet", 409
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT principal FROM webhooks WHERE id = %s", (hook_id,))
+                r = cur.fetchone()
+            if r is None:
+                return "no such path", 404
+            if (body.get("confirm") or "").strip() != r["principal"].split(":", 1)[-1]:
+                return "the confirmation is the share's name, typed exactly", 409
+            try:
+                share = te.close_path(conn, hook_id, f"tenant:{username}", _share_live)
+            except te.Refused as e:
+                return str(e), e.code
+    finally:
+        conn.close()
+    return jsonify({"closed": share})
 
 
 @app.post("/internal/twin/unmerge")

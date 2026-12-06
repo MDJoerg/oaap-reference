@@ -16008,9 +16008,16 @@ Zeilen und dein Grund (RFC-0090 §6).</p>
 {% if live %}<p><strong>In {{ live|length }} laufenden Freigabe(n) für Partner</strong>
 ({% for s in live %}<code>{{ s }}</code>{% if not loop.last %}, {% endif %}{% endfor %}):
 die Partner löschen ihre Kopie mit.</p>{% endif %}
-{% if pv.shares_ended %}<p class="muted">{{ pv.shares_ended|length }} beendete Freigabe(n) hielten es
-auch ({% for s in pv.shares_ended %}<code>{{ s }}</code>{% if not loop.last %}, {% endif %}{% endfor %}):
-deren Partner erfahren von der Löschung nichts, ihre Kopie bleibt -- bitte sie, sie selbst zu löschen.</p>{% endif %}
+{% set noted = pv.shares_noted or [] %}
+{% if noted %}<p><strong>{{ noted|length }} beendete Freigabe(n)</strong>
+({% for s in noted %}<code>{{ s }}</code>{% if not loop.last %}, {% endif %}{% endfor %}):
+deren Partner bekommen eine signierte Löschnachricht an ihre Klingel und löschen ihre Kopie
+(RFC-0145 §13); ob sie angekommen ist, steht danach unter „Löschungen“.</p>{% endif %}
+{% set unreached = (pv.shares_ended or [])|reject('in', noted)|list %}
+{% if unreached %}<p class="muted">{{ unreached|length }} beendete Freigabe(n) hielten es
+auch ({% for s in unreached %}<code>{{ s }}</code>{% if not loop.last %}, {% endif %}{% endfor %}),
+der Weg zu ihnen ist geschlossen: deren Partner erfahren von der Löschung nichts, ihre Kopie bleibt
+-- bitte sie, sie selbst zu löschen.</p>{% endif %}
 <p class="muted">Was Löschen nicht erreicht: Sicherungen von vor heute behalten das Objekt, bis sie
 ablaufen{% if backup_until %} (hier etwa bis {{ backup_until }}){% endif %}; eine Sicherung, die der
 Tresor schon abgeholt hat, liegt außerhalb dieses Knotens; was jemand kopiert hat, gehört ihm.</p>
@@ -16049,6 +16056,30 @@ TWIN_ERASURES_BODY = """
 <td>{{ 'gelöscht' if e.whole else 'bleibt' }}</td><td>{{ e.reason }}</td></tr>{% endfor %}
 </table>
 {% else %}<p>Noch keine Löschung.</p>{% endif %}
+{% set ended_notes = notes|rejectattr('state', 'equalto', 'feed')|list %}
+{% if ended_notes %}
+<h2>Löschnachrichten an beendete Freigaben</h2>
+<p class="muted">Nach dem Ende einer Freigabe erreicht eine Löschung den Partner über eine signierte
+Nachricht an seine Klingel, nur mit den Kennungen (RFC-0145 §13).</p>
+<table><tr><th>Seit</th><th>Freigabe</th><th>Stand</th><th>beim Partner gelöscht</th><th>Fehler</th></tr>
+{% for n in ended_notes %}<tr><td class="muted">{{ n.since[:16]|replace('T', ' ') }}</td>
+<td><code>{{ n.share }}</code></td><td>{{ n.word }}{% if n.state == 'pending' and n.failures %}
+({{ n.failures }} Fehlversuch(e)){% endif %}</td><td>{{ n.erased if n.state == 'sent' else '' }}</td>
+<td class="muted">{{ n.last_error or '' }}</td></tr>{% endfor %}
+</table>{% endif %}
+{% set ended_paths = paths|rejectattr('live')|list %}
+{% if ended_paths %}
+<h2>Wege zu beendeten Freigaben</h2>
+<p class="muted">Solange ein Weg offen ist, erreicht jede Löschung die Kopie des Partners. Schließt du
+ihn, bleiben spätere Löschungen bei dir -- die Kopie beim Partner behält sie.</p>
+<table><tr><th>Freigabe</th><th>beendet</th><th>Weg</th><th></th></tr>
+{% for w in ended_paths %}<tr><td><code>{{ w.share }}</code></td>
+<td class="muted">{{ (w.ended_at or '')[:10] }}</td>
+<td>{% if w.closed_at %}geschlossen {{ w.closed_at[:10] }}{% if w.closed_why %} ({{ w.closed_why }}){% endif %}{% else %}offen{% endif %}</td>
+<td>{% if not w.closed_at %}<form method="post" action="/zwilling/loeschungen/weg/{{ w.hook }}/schliessen">
+<input type="text" name="confirm" placeholder="{{ w.share.split(':', 1)[1] }}" autocomplete="off" required>
+<button class="danger">Weg schließen</button></form>{% endif %}</td></tr>{% endfor %}
+</table>{% endif %}
 """
 
 ERASE_ROWS = (("groups", "Gruppen"), ("attributes", "Werte samt Geschichte"),
@@ -16120,8 +16151,11 @@ def twin_object_erase(obj_id):
            + (", samt Hülle" if d.get("whole") else ", die Hülle bleibt")
            + (f"; {d['shares_live']} laufende Freigabe(n) benachrichtigt"
               if d.get("shares_live") else "")
-           + (f"; {d['shares_ended']} beendete Freigabe(n) erfahren es nicht"
-              if d.get("shares_ended") else "") + ".")
+           + (f"; {d['shares_noted']} beendete Freigabe(n) bekommen eine Löschnachricht"
+              if d.get("shares_noted") else "")
+           + (f"; {d['shares_ended'] - (d.get('shares_noted') or 0)} beendete Freigabe(n) "
+              "erfahren es nicht (Weg geschlossen)"
+              if (d.get("shares_ended") or 0) > (d.get("shares_noted") or 0) else "") + ".")
     return redirect("/zwilling/loeschungen?msg=" + quote(msg), code=303)
 
 
@@ -16133,12 +16167,33 @@ def twin_erasures_page():
     try:
         r = _twin_call("GET", "/internal/twin/erasures")
     except requests.RequestException as e:
-        return page(TWIN_ERASURES_BODY, "Löschungen", "twin", rows=[],
+        return page(TWIN_ERASURES_BODY, "Löschungen", "twin", rows=[], notes=[], paths=[],
                     error=f"Der Zwilling antwortet nicht ({type(e).__name__}).")
-    rows = r.json().get("erasures", []) if r.status_code == 200 else []
+    doc = r.json() if r.status_code == 200 else {}
+    rows = doc.get("erasures", [])
     return page(TWIN_ERASURES_BODY, "Löschungen", "twin", rows=rows,
+                notes=doc.get("notes", []), paths=doc.get("paths", []),
                 msg=request.args.get("msg"),
                 error=None if r.status_code == 200 else (r.text or f"HTTP {r.status_code}"))
+
+
+@app.post("/zwilling/loeschungen/weg/<int:hook_id>/schliessen")
+def twin_erasure_path_close(hook_id):
+    """Close the path to an ended share (RFC-0145 §13 D11), the share's name
+    typed as confirmation."""
+    denied = require_twin_erase()
+    if denied:
+        return denied
+    try:
+        r = _twin_call("POST", f"/internal/twin/erasure-paths/{hook_id}/close",
+                       json={"confirm": request.form.get("confirm") or ""})
+    except requests.RequestException as e:
+        msg = f"Der Zwilling antwortet nicht ({type(e).__name__})."
+    else:
+        msg = (f"Weg zu {r.json().get('closed')} geschlossen: spätere Löschungen erreichen "
+               "diese Kopie nicht mehr." if r.status_code == 200
+               else (r.text or f"HTTP {r.status_code}"))
+    return redirect("/zwilling/loeschungen?msg=" + quote(msg), code=303)
 
 
 @app.get("/zwilling/object/<obj_id>")

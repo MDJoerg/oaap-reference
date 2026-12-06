@@ -814,6 +814,189 @@ ok("beim Anbieter: die Spur nennt weder Titel noch Wert",
    not any(t in json.dumps(q("SELECT * FROM twin_sh.erasures"), default=str, ensure_ascii=False)
            for t in ("Raum N2", "Kunde Muster", "Frau Muster", "Köder-Raum")))
 
+# ------------------------------------------------------------- §13: the note after the end
+# 'muster' ended at the partner long ago (revocation above): its replica still
+# holds Raum N2 and Kunde Muster, both erased at the provider since. Its
+# webhook (the bell) kept URL and secret; each erasure queued a note.
+FAKE = str(uuid.uuid4())                     # the partner's tenant id on the bell route
+_gc = twin.get_conn
+
+
+def gc(tid):
+    if tid == FAKE:
+        c = get_conn("pa")
+        with c.cursor() as cur_:
+            cur_.execute('SET ROLE "twin_pa"')
+        return c
+    return _gc(tid)
+
+
+twin.get_conn = gc
+SENT = []
+
+
+def send_bell(url, body, headers):
+    """The network to the partner: its real bell route."""
+    SENT.append(json.loads(body))
+    iid = url.rstrip("/").rsplit("/", 1)[1]
+    rv_ = client.post(f"/twin/v1/inbound/share/{FAKE}/{iid}", data=body,
+                      headers={"X-OAAP-Signature": headers["X-OAAP-Signature"],
+                               "Content-Type": "application/json"})
+    return rv_.status_code, rv_.get_data(as_text=True)
+
+
+def deliver(clients):
+    with get_conn("sh") as c:
+        return hooks.deliver_notes(c, "sh", clients["clients"], False, send=send_bell)
+
+
+def notes_of(state=None):
+    return q("SELECT * FROM twin_sh.erasure_notes" + (" WHERE state = %s" if state else "")
+             + " ORDER BY id", *([state] if state else []))
+
+
+HOOK = q("SELECT * FROM twin_sh.webhooks WHERE principal = 'client:muster'")[0]
+pend = notes_of("pending")
+ok("Löschnachricht: je Löschung eine Zeile für den Webhook der Freigabe, keine für den Köder",
+   sorted(str(n["object_id"]) for n in pend) == sorted([IDS["A1r2"], IDS["A"]])
+   and all(n["hook_id"] == HOOK["id"] for n in pend), pend)
+ok("vorher: die beendete Kopie hält Raum N2 und Kunde Muster",
+   {IDS["A1r2"], IDS["A"]} <= set(replica()), sorted(replica()))
+
+# while the share is live (client present) nothing is sent; the feed carries it
+SENT.clear()
+deliver(CLIENTS)
+ok("laufende Freigabe: keine Nachricht, solange die Klingel das Ereignis nicht hinter sich hat",
+   not SENT and len(notes_of("pending")) == 2, (SENT, notes_of()))
+q("INSERT INTO twin_sh.erasure_notes (event_id, hook_id, principal, object_id) "
+  "VALUES (1, %s, 'client:muster', %s)", HOOK["id"], IDS["A1"])
+q("UPDATE twin_sh.webhooks SET cursor = 1 WHERE id = %s", HOOK["id"])
+deliver(CLIENTS)
+q("UPDATE twin_sh.webhooks SET cursor = %s WHERE id = %s", HOOK["cursor"], HOOK["id"])
+fd = notes_of("feed")
+ok("laufende Freigabe: hat die Klingel das Ereignis hinter sich, ist die Nachricht erledigt "
+   "(über den Strom), ohne Kennung", not SENT and len(fd) == 1 and fd[0]["object_id"] is None
+   and len(notes_of("pending")) == 2, (SENT, notes_of()))
+
+# the client removed: the hooks service stops the webhook and dates its end
+ENDED_CLIENTS = json.loads(json.dumps(CLIENTS))
+del ENDED_CLIENTS["clients"]["muster"]
+with get_conn("sh") as c:
+    hooks.run_tenant(c, "sh", ENDED_CLIENTS["clients"], False)
+h2 = q("SELECT * FROM twin_sh.webhooks WHERE id = %s", HOOK["id"])[0]
+ok("Client entfernt: der Webhook steht still, mit Ende, URL und Geheimnis bleiben",
+   h2["stopped_at"] and h2["ended_at"] and h2["secret"] == HOOK["secret"] and h2["url"] == HOOK["url"],
+   h2)
+with open(twin.CLIENTS_FILE, "w") as f:
+    json.dump(ENDED_CLIENTS, f)
+pv = client.get(f"/internal/twin/objects/{IDS['A1r1']}/erase", headers=HS).get_json() or {}
+ok("Vorschau: die beendete Freigabe bekommt eine Löschnachricht",
+   pv.get("shares_ended") == ["client:muster"] and pv.get("shares_noted") == ["client:muster"], pv)
+
+# the forged ones first: nothing erased
+before = set(replica())
+
+
+def bell(iid, note, secret, ts=None):
+    raw = json.dumps(note).encode()
+    with pa:
+        return tsin.bell(pa, iid, hooks.sign(secret, int(ts or time.time()), raw), raw, hooks.verify)
+
+
+NOTE = {"kind": "share.erased", "share": "muster", "ids": [IDS["A1r2"], IDS["A"]]}
+st, doc = bell(IID, NOTE, "falsch")
+ok("Köder: falsches Geheimnis -> 401, nichts gelöscht", st == 401 and set(replica()) == before,
+   (st, doc))
+st, doc = bell(IID, NOTE, HOOK["secret"], ts=time.time() - 1000)
+ok("Köder: veraltete Zeit -> 401, nichts gelöscht", st == 401 and set(replica()) == before,
+   (st, doc))
+q("UPDATE twin_pa.share_in SET bell_secret = 'pers-geheim' WHERE id = %s", PID)
+pers_before = pers_titles()
+st, doc = bell(PID, dict(NOTE, share="persoenlich", ids=[IDS["A1r1"]]), "pers-geheim")
+q("UPDATE twin_pa.share_in SET bell_secret = NULL WHERE id = %s", PID)
+ok("Köder: Nachricht an eine laufende Freigabe -> 409, ihre Kopie bleibt",
+   st == 409 and pers_titles() == pers_before, (st, doc))
+st, doc = bell(IID, dict(NOTE, ids=["kein-uuid"]), HOOK["secret"])
+ok("Köder: keine Kennung -> 400", st == 400, (st, doc))
+st, doc = bell(IID, {"kind": "share.erased", "ids": [str(own_id)]}, HOOK["secret"])
+ok("Köder: die Kennung eines eigenen Objekts des Partners -> unbekannt, es bleibt",
+   st == 200 and doc == {"erased": 0, "unknown": 1}
+   and q("SELECT 1 FROM twin_pa.objects WHERE id = %s", own_id), (st, doc))
+
+# the real note, through the hooks service and the bell route
+SENT.clear()
+words = deliver(ENDED_CLIENTS)
+sent = notes_of("sent")
+ok("Nachricht gesendet: eine, nur Art, Freigabe, Kennungen, Zeit",
+   len(SENT) == 1 and set(SENT[0]) == {"kind", "share", "ids", "at"}
+   and sorted(SENT[0]["ids"]) == sorted([IDS["A1r2"], IDS["A"]]), (SENT, words))
+ok("beim Anbieter: gesendet, Antwort mit Zahlen, die Kennungen verworfen",
+   len(sent) == 2 and all(n["object_id"] is None and n["answer"] == {"erased": 2, "unknown": 0}
+                          for n in sent), sent)
+ok("beim Partner: Raum N2 und Kunde Muster aus der beendeten Kopie weg, der Rest bleibt",
+   not {IDS["A1r2"], IDS["A"]} & set(replica()) and IDS["A1r1"] in replica(), sorted(replica()))
+tr_m = q("SELECT erased_by, whole, reason FROM twin_pa.erasures WHERE erased_by = 'share:muster'")
+ok("beim Partner: die eigene Spur, ganz, 'nach Ende der Freigabe'",
+   len(tr_m) == 2 and all(t["whole"] and "nach Ende der Freigabe" in t["reason"] for t in tr_m), tr_m)
+st, doc = bell(IID, NOTE, HOOK["secret"])
+ok("dieselbe Nachricht noch einmal: löscht nichts", st == 200 and doc == {"erased": 0, "unknown": 2},
+   (st, doc))
+pers_before = pers_titles()
+st, doc = bell(IID, dict(NOTE, ids=[IDS["A1r1"]]), HOOK["secret"])
+ok("eine Kennung, die beide Kopien halten: nur die der beendeten Freigabe geht",
+   st == 200 and doc["erased"] == 1 and IDS["A1r1"] not in replica()
+   and "Raum N1" in pers_titles() and pers_titles() == pers_before, (st, doc))
+
+# the page's data, closing the path
+HS_ = dict(HS)
+d = client.get("/internal/twin/erasures", headers=HS_).get_json() or {}
+ok("Spur: Nachrichten je Löschung und Freigabe, ohne Kennung",
+   any(n["share"] == "client:muster" and n["state"] == "sent" and n["erased"] == 2
+       for n in d.get("notes", []))
+   and IDS["A1r2"] not in json.dumps(d), d.get("notes"))
+ok("Spur: der Weg zur beendeten Freigabe, offen",
+   [(w["share"], w["live"], w["closed_at"]) for w in d.get("paths", [])] == [("client:muster", False, None)],
+   d.get("paths"))
+rv = client.post(f"/internal/twin/erasure-paths/{HOOK['id']}/close", headers=HS_,
+                 json={"confirm": "falsch"})
+ok("Weg schließen: falscher Name 409", rv.status_code == 409, rv.status_code)
+rv = client.post(f"/internal/twin/erasure-paths/{HOOK['id']}/close",
+                 headers=dict(HS_, **{"X-OAAP-Person-Roles": "user"}), json={"confirm": "muster"})
+ok("Weg schließen: nur tenant_admin", rv.status_code == 403, rv.status_code)
+with open(twin.CLIENTS_FILE, "w") as f:
+    json.dump(CLIENTS, f)
+rv = client.post(f"/internal/twin/erasure-paths/{HOOK['id']}/close", headers=HS_,
+                 json={"confirm": "muster"})
+ok("Weg schließen: bei laufender Freigabe 409", rv.status_code == 409, rv.get_data(as_text=True))
+with open(twin.CLIENTS_FILE, "w") as f:
+    json.dump(ENDED_CLIENTS, f)
+q("INSERT INTO twin_sh.erasure_notes (event_id, hook_id, principal, object_id) "
+  "VALUES (2, %s, 'client:muster', %s)", HOOK["id"], IDS["A2"])
+rv = client.post(f"/internal/twin/erasure-paths/{HOOK['id']}/close", headers=HS_,
+                 json={"confirm": "muster"})
+h3 = q("SELECT * FROM twin_sh.webhooks WHERE id = %s", HOOK["id"])[0]
+ok("Weg schließen: geschlossen, wartende Nachrichten mit, ohne Kennung",
+   rv.status_code == 200 and h3["notes_closed_at"] and "tenant:jo" in h3["notes_closed_why"]
+   and not notes_of("pending") and notes_of("closed")[-1]["object_id"] is None,
+   (rv.get_data(as_text=True), h3["notes_closed_why"]))
+pv = client.get(f"/internal/twin/objects/{IDS['A2r1']}/erase", headers=HS).get_json() or {}
+ok("nach dem Schließen: die beendete Freigabe bekommt keine Nachricht mehr",
+   pv.get("shares_ended") == ["client:muster"] and pv.get("shares_noted") == [], pv)
+
+# 410: the partner removed its incoming share -> the path closes
+q("UPDATE twin_sh.webhooks SET notes_closed_at = NULL, notes_closed_why = NULL, url = %s "
+  "WHERE id = %s", HOOK["url"].rsplit("/", 1)[0] + "/99999", HOOK["id"])
+q("INSERT INTO twin_sh.erasure_notes (event_id, hook_id, principal, object_id) "
+  "VALUES (3, %s, 'client:muster', %s)", HOOK["id"], IDS["A2"])
+deliver(ENDED_CLIENTS)
+h4 = q("SELECT * FROM twin_sh.webhooks WHERE id = %s", HOOK["id"])[0]
+ok("410 vom Partner: Nachricht 'gone', der Weg schließt sich",
+   notes_of()[-1]["state"] == "gone" and h4["notes_closed_at"] and "410" in h4["notes_closed_why"],
+   (notes_of()[-1], h4["notes_closed_why"]))
+twin.get_conn = _gc
+with open(twin.CLIENTS_FILE, "w") as f:
+    json.dump(CLIENTS, f)
+
 pa.close()
 print(f"\n{'OK' if not fails else 'FEHLER'}: {fails} Fehler")
 for f_ in FAILED:
