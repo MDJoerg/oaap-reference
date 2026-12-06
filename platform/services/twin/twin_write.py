@@ -107,6 +107,47 @@ def checked_attributes(conn, origin, attrs):
     return out
 
 
+def relation_annotations(conn, rel_key):
+    """The annotation keys the relation type `rel_key` declares (RFC-0125
+    §8), [] when it declares none or is not registered."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT definition FROM oaap_model.type_definitions "
+                    "WHERE kind = 'relation_types' AND key = %s", (rel_key,))
+        row = cur.fetchone()
+    ann = tv.defn(row["definition"]).get("annotations") if row else None
+    return [a for a in ann if isinstance(a, str)] if isinstance(ann, list) else []
+
+
+def checked_annotations(conn, rel_key, ann):
+    """The annotations of one relation, checked before anything is written
+    (RFC-0125 §8, D6; oaap.data.twin 0.24): an object {attribute key: value};
+    a key the relation type does not declare is refused with its name (before,
+    RFC-0123 S3, anything on a relation was dropped without a word); each value
+    is checked against its attribute type like any attribute. None when the
+    relation carries none."""
+    if ann is None or ann == {}:
+        return None
+    if not isinstance(ann, dict):
+        raise Refused("'annotations' of a relation is an object {key: value}", 400)
+    declared = relation_annotations(conn, rel_key)
+    wrong = sorted(k for k in ann if k not in declared)
+    if wrong:
+        raise Refused(f"relation '{rel_key}' declares no annotation "
+                      + ", ".join(f"'{k}'" for k in wrong)
+                      + (f" (it declares: {', '.join(declared)})" if declared
+                         else " (it declares none)"), 400)
+    defs = tv.attribute_types(conn, list(ann))
+    out = {}
+    for k, v in ann.items():
+        if tv.periodic(defs.get(k)):
+            raise Refused(f"annotation '{k}' is a periodic attribute -- not on a relation", 400)
+        try:
+            out[k] = tv.check(k, defs.get(k), v)
+        except tv.Wrong as e:
+            raise Refused(str(e), 400)
+    return out
+
+
 def write_group_content(conn, obj_id, group_key, origin, recorded_by, payload):
     """Append the attribute/relation/activity rows a group PUT (or the
     creating POST) carries. Superseding only compares to the CURRENT
@@ -146,20 +187,23 @@ def write_group_content(conn, obj_id, group_key, origin, recorded_by, payload):
             if not rel_key or not m or not KEY_RE.match(rel_key):
                 continue
             target_id = canonical_of(conn, m.group(1))
+            ann = checked_annotations(conn, rel_key, rel.get("annotations"))
             cur.execute(
-                "SELECT id, valid_from, valid_to FROM current_relations WHERE object_id = %s "
-                "AND group_key = %s AND rel_key = %s AND target_id = %s",
+                "SELECT id, valid_from, valid_to, annotations FROM current_relations "
+                "WHERE object_id = %s AND group_key = %s AND rel_key = %s AND target_id = %s",
                 (obj_id, group_key, rel_key, target_id))
             current = cur.fetchone()
             if current and _same(current["valid_from"], rel.get("valid_from")) \
-                    and _same(current["valid_to"], rel.get("valid_to")):
+                    and _same(current["valid_to"], rel.get("valid_to")) \
+                    and _same(current.get("annotations") or None, ann):
                 continue
             cur.execute(
                 "INSERT INTO relations (object_id, group_key, rel_key, "
-                "target_id, valid_from, valid_to, recorded_by) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                "target_id, valid_from, valid_to, recorded_by, annotations) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
                 (obj_id, group_key, rel_key, target_id,
-                 rel.get("valid_from"), rel.get("valid_to"), recorded_by))
+                 rel.get("valid_from"), rel.get("valid_to"), recorded_by,
+                 json.dumps(ann) if ann else None))
             new_id = cur.fetchone()["id"]
             n += 1
             if current:

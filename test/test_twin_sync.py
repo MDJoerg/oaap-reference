@@ -504,7 +504,11 @@ ok("51 KÖDER derselbe Schlüssel bei einem anderen Client ist ein anderes Objek
    st == 400 and "type" in err(b), (st, b))
 rv = c.post("/twin/v1/batch", headers={"X-OAAP-User": "instance:esg"},
             json={"id": "a", "operations": []})
-ok("52 KÖDER eine App schreibt nicht über die Tür der Clients: 403", rv.status_code == 403)
+rv2 = c.post("/twin/v1/types", headers={"X-OAAP-User": "instance:esg"}, json={"key": "X"})
+# 0.24 (RFC-0123 §7.2): an app writes objects, groups, status and batches of
+# its own types at this door too; types and webhooks stay a client's
+ok("52 KÖDER eine App darf an die Tür (leeres Sammelschreiben: 400), Typen aber nicht: 403",
+   rv.status_code == 400 and rv2.status_code == 403, (rv.status_code, rv2.status_code))
 
 print("")
 if FAILED:

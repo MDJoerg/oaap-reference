@@ -342,12 +342,17 @@ class Snapshot:
                 g = out[s[0]][s[1]]
                 g["attributes"][a] = r["value"]
                 g.setdefault("periods", {})[a] = period_meta(r)
-        for r in self._rows("relations", "r.object_id, r.group_key, r.rel_key, r.target_id",
-                            mem):
+        for r in self._rows("relations", "r.object_id, r.group_key, r.rel_key, r.target_id, "
+                            "r.annotations", mem):
             s = slot.get((str(r["object_id"]), r["group_key"]))
             t = self.canonical(str(r["target_id"]))
             if s and t in self.objects:
-                out[s[0]][s[1]]["relations"].append({"key": r["rel_key"], "target": urn(t)})
+                rel = {"key": r["rel_key"], "target": urn(t)}
+                ann = {k: v for k, v in (_defn(r.get("annotations")) or {}).items()
+                       if k not in leave_out}
+                if ann:
+                    rel["annotations"] = ann   # RFC-0125 §8
+                out[s[0]][s[1]]["relations"].append(rel)
         return out
 
     def personal_out(self):

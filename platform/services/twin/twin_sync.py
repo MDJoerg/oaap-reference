@@ -401,7 +401,8 @@ class Door:
                 tid, _t = self.resolve(None, key=r["target_key"])
             else:
                 tid, _t = self.resolve(r.get("target"))
-            out.append({k: v for k, v in r.items() if k in ("key", "valid_from", "valid_to")}
+            out.append({k: v for k, v in r.items()
+                        if k in ("key", "valid_from", "valid_to", "annotations")}
                        | {"target": tr.urn(tid)})
         return out
 

@@ -18664,6 +18664,11 @@ def validate_data_model_sections(m):
                 if not str(entry.get("from", "")).strip() or not str(entry.get("to", "")).strip():
                     errs.append(f"data_model.relation_types.{key}: 'from' and 'to' "
                                 "(object type keys) are required")
+                ann = entry.get("annotations")
+                if ann is not None and (not isinstance(ann, list) or not all(
+                        isinstance(a, str) and _MODEL_KEY_RE.fullmatch(a) for a in ann)):
+                    errs.append(f"data_model.relation_types.{key}: 'annotations' is a list "
+                                "of attribute type keys (RFC-0125 §8)")
     for i, c in enumerate(m.get("contributes") or []):
         if not str((c or {}).get("type", "")).strip():
             errs.append(f"contributes[{i}]: 'type' is required")
@@ -19637,6 +19642,11 @@ def _twin_ensure_tables(schema):
         CREATE INDEX IF NOT EXISTS renames_object ON "{schema}".renames (object_id);
         CREATE OR REPLACE VIEW "{schema}".current_attributes AS
             SELECT * FROM "{schema}".attributes WHERE superseded_by IS NULL;
+        -- Attributes on relations (RFC-0125 §8, D6; oaap.data.twin 0.24):
+        -- the values of the annotations the relation type declares, NULL
+        -- for a plain relation. The view is replaced after the column so
+        -- its '*' carries it.
+        ALTER TABLE "{schema}".relations ADD COLUMN IF NOT EXISTS annotations jsonb;
         CREATE OR REPLACE VIEW "{schema}".current_relations AS
             SELECT * FROM "{schema}".relations WHERE superseded_by IS NULL;
         CREATE OR REPLACE VIEW "{schema}".current_activities AS

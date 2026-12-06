@@ -526,7 +526,7 @@ def _load_object(conn, requested_id, at=None):
                                              **tr.period_meta(r)}
     with conn.cursor() as cur:
         cur.execute("SELECT object_id, group_key, rel_key, target_id, valid_from, "
-                   "valid_to FROM current_relations "
+                   "valid_to, annotations FROM current_relations "
                    "WHERE object_id = ANY(%s::uuid[])", (member_ids,))
         for r in cur.fetchall():
             if not _row_open(r, at):
@@ -536,10 +536,13 @@ def _load_object(conn, requested_id, at=None):
                 # A relation's target may itself have been merged away
                 # since it was written -- resolve forward, so the tree
                 # and the object page always point at the live object.
-                groups[disp]["relations"].append({
+                rel = {
                     "key": r["rel_key"],
                     "target": f"urn:oaap:obj:{_canonical_of(conn, str(r['target_id']))}",
-                    "valid_from": r["valid_from"], "valid_to": r["valid_to"]})
+                    "valid_from": r["valid_from"], "valid_to": r["valid_to"]}
+                if r.get("annotations"):
+                    rel["annotations"] = r["annotations"]   # RFC-0125 §8
+                groups[disp]["relations"].append(rel)
     with conn.cursor() as cur:
         cur.execute("SELECT object_id, group_key, activity_key, target_id, status, "
                    "planned_start, planned_end, started_at, finished_at "
@@ -1245,21 +1248,26 @@ def v1_openapi():
 
 
 # ------------------------------------------------ RFC-0120 stage 3: sync writes
-def v1_write(fn):
-    """The frame of every write of the door: an integration client only (an
-    app writes through its own routes, a remote reader reads), its tenant's
+def v1_write(fn, apps=False):
+    """The frame of every write of the door: an integration client -- and,
+    with `apps`, an app instance for the types its manifest binds it to
+    (oaap.data.twin 0.24: upsert by its own key, groups, periods, status,
+    retire, batch; RFC-0123 §7.2) -- never a remote reader; its tenant's
     connection, one transaction -- a refusal anywhere rolls all of it back
-    and answers its sentence as JSON."""
+    and answers its sentence as JSON. Types and webhooks stay a client's."""
     @functools.wraps(fn)
     def wrapper(*a, **k):
         caller, err, code = require_caller()
         if err:
             return jsonify({"error": err}), code
         name, tenant_id, origin = caller
-        if not is_client(name):
-            return jsonify({"error": "the writes of /twin/v1 are an integration client's; an "
-                                     "app writes through /twin/objects, a remote reader "
-                                     "reads only"}), 403
+        if is_remote(name) or not (is_client(name) or apps):
+            return jsonify({"error": "this write of /twin/v1 is an integration client's"
+                                     + ("" if is_remote(name) else
+                                        "; an app writes objects, groups, status and "
+                                        "batches here, but not types or webhooks")
+                                     + ("; a remote reader reads only" if is_remote(name)
+                                        else "")}), 403
         conn = get_conn(tenant_id)
         if conn is None:
             return jsonify({"error": "this tenant has no twin yet"}), 409
@@ -1274,6 +1282,11 @@ def v1_write(fn):
         finally:
             conn.close()
     return wrapper
+
+
+def v1_write_app(fn):
+    """v1_write that admits an app instance too (0.24)."""
+    return v1_write(fn, apps=True)
 
 
 def _body():
@@ -1300,14 +1313,14 @@ def v1_create_types(door):
 
 
 @app.put("/twin/v1/objects/by-key/<path:key>")
-@v1_write
+@v1_write_app
 def v1_upsert(door, key):
     res = door.upsert(key, _body())
     return jsonify(res), (201 if res["created"] else 200)
 
 
 @app.get("/twin/v1/objects/by-key/<path:key>")
-@v1_write
+@v1_write_app
 def v1_by_key(door, key):
     oid, _o = door.resolve(None, key=key)
     snap = tr.Snapshot(door.conn, door.readable, None, _share_of(door.principal))
@@ -1317,7 +1330,7 @@ def v1_by_key(door, key):
 
 
 @app.put("/twin/v1/objects/<oid>/groups/<group_key>")
-@v1_write
+@v1_write_app
 def v1_write_group(door, oid, group_key):
     i, o = door.resolve(oid)
     if not tr.GROUP_RE.match(group_key):
@@ -1326,7 +1339,7 @@ def v1_write_group(door, oid, group_key):
 
 
 @app.post("/twin/v1/objects/<oid>/groups/<group_key>/periods")
-@v1_write
+@v1_write_app
 def v1_write_period(door, oid, group_key):
     i, o = door.resolve(oid)
     if not tr.GROUP_RE.match(group_key):
@@ -1336,7 +1349,7 @@ def v1_write_period(door, oid, group_key):
 
 
 @app.post("/twin/v1/objects/<oid>/retire")
-@v1_write
+@v1_write_app
 def v1_retire(door, oid):
     i, o = door.resolve(oid)
     b = request.get_json(silent=True) or {}
@@ -1344,7 +1357,7 @@ def v1_retire(door, oid):
 
 
 @app.post("/twin/v1/objects/<oid>/status")
-@v1_write
+@v1_write_app
 def v1_set_status(door, oid):
     """A status change along a declared transition (§2.27)."""
     i, o = door.resolve(oid)
@@ -1353,7 +1366,7 @@ def v1_set_status(door, oid):
 
 
 @app.post("/twin/v1/batch")
-@v1_write
+@v1_write_app
 def v1_batch(door):
     b = _body()
     return jsonify(door.batch(b.get("id"), b.get("operations")))
