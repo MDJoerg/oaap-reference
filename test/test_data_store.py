@@ -218,6 +218,35 @@ ok("die read_only-Liste in main() kennt 'data status/schemas' -- ohne "
    "list' und 'node show' (gefunden beim Prüfen auf oaap-test)",
    '"data"' in main_body and '"status", "schemas"' in main_body)
 
+print("\n=== 'drop' nimmt der Rolle zuerst ihre Rechte außerhalb des Schemas ===")
+# Gefunden auf oaap-demo (RFC-0145, 2026-12-06): eine Zwilling-Rolle hält
+# Rechte in oaap_model; DROP ROLE verweigert dann, und der Abbau blieb
+# nach DROP SCHEMA stehen -- Rolle und ihr Geheimnis blieben zurück.
+from types import SimpleNamespace  # noqa: E402
+_sql, _saved = [], []
+_orig = {k: getattr(m, k) for k in ("has_profile", "_store_running", "store_schemas",
+                                    "_store_psql", "_twin_secrets_load", "_twin_secrets_save")}
+m.has_profile = lambda p: True
+m._store_running = lambda: True
+m.store_schemas = lambda: [{"schema": "twin_x", "role": "twin_x", "purpose": "twin",
+                            "tenant_id": "x"}]
+m._store_psql = lambda sql, database="postgres": (
+    _sql.append(sql) or SimpleNamespace(stdout="1\n" if sql.startswith("SELECT 1") else ""))
+m._twin_secrets_load = lambda: {"twin_x": "geheim", "twin_y": "bleibt"}
+m._twin_secrets_save = lambda d: _saved.append(sorted(d))
+try:
+    exited, out = call(m.cmd_data, object="store", action="drop", arg1="twin_x", arg2=None,
+                       yes=True)
+finally:
+    for k, v in _orig.items():
+        setattr(m, k, v)
+_pos = {s.split(" \"")[0]: i for i, s in enumerate(_sql)}
+ok("Reihenfolge: DROP SCHEMA, DROP OWNED BY, DROP ROLE",
+   not exited and _pos.get("DROP SCHEMA", 99) < _pos.get("DROP OWNED BY", -1)
+   < _pos.get("DROP ROLE IF EXISTS", -2), _sql)
+ok("das Geheimnis der Rolle ist weg, das andere bleibt",
+   _saved == [["twin_y"]], _saved)
+
 print(f"\n{ok_n} bestanden, {fail_n} fehlgeschlagen")
 print("ALLE PRUEFUNGEN BESTANDEN" if not fail_n else "FEHLGESCHLAGEN")
 sys.exit(1 if fail_n else 0)

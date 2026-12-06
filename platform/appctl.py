@@ -17944,6 +17944,16 @@ def cmd_data(args):
             die(f"dropping '{schema}' deletes its data permanently — "
                 "pass --yes to confirm. Nothing was changed.")
         _store_psql(f'DROP SCHEMA "{schema}" CASCADE;')
+        # A twin role holds grants outside its schema (USAGE/SELECT and
+        # INSERT in oaap_model, default privileges there): DROP ROLE
+        # refuses while any remain, and the drop stopped right here --
+        # schema gone, role and its credential left behind (found
+        # measuring RFC-0145 across two nodes, oaap-demo, 2026-12-06).
+        # DROP OWNED BY takes those grants back; the role owns nothing
+        # else any more, the schema went first.
+        if _store_psql("SELECT 1 FROM pg_roles WHERE rolname = "
+                       f"'{schema}'").stdout.strip() == "1":
+            _store_psql(f'DROP OWNED BY "{schema}";')
         _store_psql(f'DROP ROLE IF EXISTS "{schema}";')
         # The credential of a role that no longer exists: left behind, the
         # time-series job tried it every minute and the twin answered 503
