@@ -21,7 +21,8 @@ from datetime import datetime, timezone
 
 PREFIX = "OAAP-COUPLE1."
 VERSION = 1
-KINDS = ("gate-access", "platform-key")  # stage 1 (D6), stage 2; fleet-node later
+KINDS = ("gate-access", "platform-key", "twin-share")  # stage 1 (D6), stage 2; RFC-0145
+KEY_KINDS = ("platform-key", "twin-share")   # a key for a principal that was there before
 WINDOW_DEFAULT_MIN = 15                # D3
 WINDOW_MAX_MIN = 7 * 24 * 60           # D3: up to 7 days for a hand-over by mail
 WINDOW_CHOICES = ((15, "15 Minuten"), (60, "1 Stunde"), (24 * 60, "1 Tag"),
@@ -157,6 +158,26 @@ def key_ticket(detail, code, link):
            "redeem": detail.get("redeem") or "", "code": code,
            "until": detail.get("until") or "", "key_days": detail.get("key_days"),
            "links": {"browser": (detail.get("browser") or "") + link},
+           "issuer": detail.get("issuer") or "", "issued": detail.get("issued") or ""}
+    if detail.get("pin"):
+        doc["pin"] = detail["pin"]
+    if detail.get("ca"):
+        doc["ca"] = detail["ca"]
+    return doc
+
+
+def share_ticket(detail, code):
+    """The ticket of a partner's share (RFC-0145 stage 2, D5): a platform
+    key for the share's client, scoped to the twin, redeemed by the
+    partner's platform on its page „Eingehende Freigaben“ -- no browser
+    link (the key would be shown to a person). It says what is shared
+    before anyone redeems it."""
+    addr = detail.get("address") or ""
+    doc = {"v": VERSION, "kind": "twin-share", "address": addr,
+           "label": detail.get("label") or "", "user": detail.get("principal") or "",
+           "redeem": detail.get("redeem") or "", "code": code,
+           "until": detail.get("until") or "", "key_days": detail.get("key_days"),
+           "twin": addr + "/twin/v1" if addr else "", "share": detail.get("share") or {},
            "issuer": detail.get("issuer") or "", "issued": detail.get("issued") or ""}
     if detail.get("pin"):
         doc["pin"] = detail["pin"]

@@ -113,7 +113,8 @@ def _when(ts):
     return (ts or "")[:16].replace("T", " ")
 
 
-KIND_TITLES = {"gate-access": "Zugang zu einem Tor", "platform-key": "Plattformschlüssel"}
+KIND_TITLES = {"gate-access": "Zugang zu einem Tor", "platform-key": "Plattformschlüssel",
+               "twin-share": "Freigabe für einen Partner"}
 VIA_TITLES = {"code": "Programm (Code)", "link": "Mensch (Link)"}
 
 

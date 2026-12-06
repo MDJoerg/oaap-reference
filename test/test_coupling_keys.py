@@ -465,5 +465,122 @@ kh = tpl("KEYS_LIST_BODY").render(keys=[], root="", scope_note="", msg=None, err
 ok("die Seite Zugänge verweist auf die Kopplungen", 'href="/kopplungen"' in kh)
 
 print("")
+print("=== eine Freigabe für einen Partner (RFC-0145 Stufe 2, twin-share) ===")
+with ident.users_rw() as us:
+    us.append(user("client:muster", ["user"], KUNDE, "machine"))
+    ident.save_users(us)
+SUMMARY = {"root": "urn:oaap:obj:1", "root_title": "Kunde Muster", "relations": ["hasPart"],
+           "types": ["t.kunde.Knoten"], "groups": None, "personal": False, "geheim": "x"}
+
+
+def make_share(principal="client:muster", instance="oaap.twin", roles=("user",), actor="karin"):
+    code, link = cp.new_code(), cp.new_link()
+    r = cl.post("/internal/couplings", headers=H, json={
+        "actor": actor, "principal": principal, "roles": list(roles), "instance": instance,
+        "label": "Freigabe client:muster", "days": "365", "window": "1440", "kind": "twin-share",
+        "share": SUMMARY, "code_hash": cp.digest(code), "link_hash": cp.digest(link)})
+    return r.status_code, (r.get_json() or {}), code, link
+
+
+st, j, code6, link6 = make_share()
+c6 = j.get("coupling") or {}
+ok("201: eine Kopplung der Art twin-share für den Client der Freigabe, mit dem, was geteilt wird",
+   st == 201 and c6.get("kind") == "twin-share" and c6.get("share", {}).get("root_title")
+   == "Kunde Muster" and "geheim" not in c6.get("share", {}), j)
+for args, why in ((dict(principal="m-lager", instance=""), "ein Prinzipal, der kein Client ist"),
+                  (dict(instance=""), "ohne Begrenzung auf den Zwilling"),
+                  (dict(roles=("user", "keyuser")), "mit einer Rolle mehr")):
+    st_, j_, _c, _l = make_share(**args)
+    ok(f"twin-share {why}: 400", st_ == 400 and "Freigabe" in j_.get("error", ""), (st_, j_))
+g = cl.get(f"/couple-door/{link6}", headers={"X-OAAP-Couple-Tenant": KUNDE})
+p = cl.post(f"/couple-door/{link6}", headers={"X-OAAP-Couple-Tenant": KUNDE})
+ok("der Browser-Link einer Freigabe: Satz statt Knopf, Klick ohne Schlüssel, Ticket bleibt offen",
+   g.status_code == 400 and "Eingehende Freigaben" in g.get_data(as_text=True)
+   and p.status_code == 400 and "oaapk_" not in p.get_data(as_text=True)
+   and next(x for x in ident.load_couplings() if x["id"] == c6["id"])["state"] == "open",
+   (g.status_code, p.status_code))
+res = redeem(code6)
+a6 = res.get_json() or {}
+ok("einlösen mit dem Code: der Schlüssel des Clients, begrenzt auf den Zwilling, mit Zwilling und Freigabe",
+   res.status_code == 200 and a6.get("kind") == "twin-share" and a6.get("principal") == "client:muster"
+   and a6.get("instance") == "oaap.twin" and a6.get("twin") == "https://kunde.node.example/twin/v1"
+   and a6.get("share", {}).get("root_title") == "Kunde Muster"
+   and [k["instance"] for k in keys_of("client:muster")] == ["oaap.twin"], a6)
+make_share()
+ok("... eine offene auf der Seite Kopplungen als „Freigabe für einen Partner“",
+   "Freigabe für einen Partner" in tpl("COUPLINGS_BODY").render(
+       v=gv.coupling_view(listed("karin")["couplings"], KUNDE), label="kunde", q="", msg=None,
+       error=None))
+
+# the portal: provider issues, partner redeems
+portal._integration_scope = lambda: (KUNDE, "kunde", "tenant_admin")
+SHARES = [{"client": "client:muster", "root": "urn:oaap:obj:1", "root_title": "Kunde Muster",
+           "relations": ["hasPart"], "types": ["t.kunde.Knoten"], "groups": None, "personal": [],
+           "size": 3, "state": None}]
+INCOMING = []
+portal._integration_twin = lambda tid, what: {"shares": SHARES, "incoming": INCOMING}.get(what, [])
+with portal.app.test_request_context("/zugaenge/integration/freigabe-koppeln", method="POST",
+                                     data={"client": "client:muster", "window": "60"},
+                                     headers={"X-OAAP-User": "karin", "X-OAAP-Roles": "tenant_admin,user"}):
+    body = text_of(portal.integration_share_couple())
+line7 = _html.unescape((re.search(r"OAAP-COUPLE1\.[A-Za-z0-9_-]+", body) or [""])[0])
+tk7 = cp.decode(line7) if line7 else {}
+ok("Portal: „Kopplung erzeugen“ an der Freigabe -> Ticket twin-share mit Zwilling, ohne Browser-Link",
+   tk7.get("kind") == "twin-share" and tk7.get("user") == "client:muster"
+   and tk7.get("twin") == "https://kunde.node.example/twin/v1" and "links" not in tk7
+   and "Eingehende Freigaben" in body and "Kunde Muster" in body, (tk7, body[:300]))
+KEPT = {}
+
+
+def twin_post(url, json=None, headers=None, timeout=None, **_kw):
+    KEPT.update(json or {}, url=url)
+    return Resp(201, {"ok": True, "incoming": {"label": (json or {}).get("label")}})
+
+
+def couple_post(url, json=None, timeout=None, verify=True, allow_redirects=False, **_kw):
+    r = redeem((json or {}).get("code", ""))
+    return Resp(r.status_code, r.get_json(silent=True))
+
+
+portal.TWIN_INTERNAL.post = twin_post
+portal.requests.post = couple_post
+portal._place_url = lambda label, path="": "https://partner.example" + path
+with portal.app.test_request_context("/zugaenge/integration/eingehend", method="POST",
+                                     data={"label": "muster", "ticket": line7},
+                                     headers={"X-OAAP-User": "anna", "X-OAAP-Roles": "tenant_admin,user"}):
+    r = portal.integration_incoming_add()
+loc = unquote(r.headers.get("Location", ""))
+ok("Portal des Partners: einlösen, den Schlüssel an den eigenen Zwilling, niemandem zeigen",
+   r.status_code == 302 and "eingelöst" in loc and KEPT.get("key", "").startswith("oaapk_")
+   and KEPT["key"] not in loc and KEPT.get("label") == "muster"
+   and KEPT.get("address") == "https://kunde.node.example"
+   and KEPT.get("bell_base") == f"https://partner.example/twin/v1/inbound/share/{KUNDE}"
+   and KEPT.get("summary", {}).get("root_title") == "Kunde Muster", (loc, {k: v for k, v in KEPT.items() if k != "key"}))
+with portal.app.test_request_context("/zugaenge/integration/eingehend", method="POST",
+                                     data={"label": "zwei", "ticket": line7},
+                                     headers={"X-OAAP-User": "anna", "X-OAAP-Roles": "tenant_admin,user"}):
+    r = portal.integration_incoming_add()
+ok("... dasselbe Ticket ein zweites Mal: der Satz des Anbieters", "abgelaufen oder schon eingelöst"
+   in unquote(r.headers.get("Location", "")), r.headers.get("Location"))
+with portal.app.test_request_context("/zugaenge/integration/eingehend", method="POST",
+                                     data={"label": "drei", "ticket": line_},
+                                     headers={"X-OAAP-User": "anna", "X-OAAP-Roles": "tenant_admin,user"}):
+    r = portal.integration_incoming_add()
+ok("... das Ticket eines Plattformschlüssels: kein Ticket einer Freigabe",
+   "kein Ticket einer Freigabe" in unquote(r.headers.get("Location", "")))
+INCOMING.append({"id": 1, "label": "muster", "address": "https://kunde.node.example",
+                 "principal": "client:muster", "summary": {"root_title": "Kunde Muster",
+                                                           "types": ["t.kunde.Knoten"]},
+                 "state": "refused", "objects": 7, "left_count": 2, "read_at": "2026-12-06T10:00:00Z",
+                 "last_error": "Der Anbieter lehnt das Lesen ab (HTTP 401)", "bell": True})
+ih = tpl("INTEGRATION_BODY").render(label="kunde", clients=[], hooks=[], shares=SHARES,
+                                     incoming=INCOMING, receivers=[], job=None,
+                                     windows=cp.WINDOW_CHOICES, error=None, msg=None)
+ok("Seite Integration: Freigabe mit „Kopplung erzeugen“, eingehende mit Zustand und „erneut lesen“",
+   "/zugaenge/integration/freigabe-koppeln" in ih and "Eingehende Freigaben" in ih
+   and "vom Anbieter abgelehnt" in ih and "2 ausgetreten" in ih and "erneut lesen" in ih
+   and "oaapk_" not in ih, ih[ih.find("Eingehende"):][:600])
+
+print("")
 print("ALL PASS" if not fails else f"{fails} FAILURES")
 sys.exit(1 if fails else 0)

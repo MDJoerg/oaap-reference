@@ -1,0 +1,579 @@
+"""An incoming share: the partner's side of RFC-0145 (stage 2,
+oaap.data.twin 0.18 §2.30).
+
+A tenant redeemed a provider's `twin-share` coupling; its twin keeps the
+share's key in `share_in` and this module -- run by the `hooks` service --
+reads the provider's `/twin/v1` with it and writes a **replica** into the
+tenant's own twin:
+
+- **The model** (`GET /twin/v1/model`) becomes types of this tenant: the
+  provider's object type `t.prov.Knoten` arrives as `t.<tenant>.<Label>Knoten`,
+  its groups as `<ns>.<group>`, its relations as `<ns><Relation>` -- `ns` from
+  the tenant and the share's label, so two shares do not collide on one node
+  (group and relation keys are node-wide). Attribute keys stay: the same key
+  with the same meaning is reused, another meaning refuses the share with a
+  sentence (`twin_sync.create_types`).
+- **Objects** are upserted under the origin `share:<label>`, the provider's
+  id as source key (`twin_sync.Door`): the same read twice writes nothing.
+  The owner is `share:<label>`; every other origin is refused
+  (`twin_write.replica_refusal`) -- the replica is read-only.
+- **First load** from `export`, the cursor taken BEFORE it
+  (`changes?since=now`), so nothing that happens during the load is lost;
+  then `changes?since=<cursor>` -- at least once, the cursor moves only after
+  the replica's transaction committed.
+- **Leaving**: `share.left` (or a 404 for an object read again) marks the
+  object in `share_in_left`; it stays in the replica as it was. The relation
+  that led to it ends with its parent's next write, so the replica's tree
+  drops it as the provider's did. `share.entered` takes the mark away.
+- **Refused**: 401/403 from the provider (key revoked, share removed) ends
+  the reading: state `refused`, the sentence on the page; nothing more is
+  read until the tenant admin asks again.
+
+`fetch(method, url, key, body=None, ca=None)` -> (status, parsed JSON or
+None) is hooks.get_json in the service and a fake in the tests.
+"""
+import datetime
+import json
+import re
+
+import twin_sync as tsy
+import twin_write as tw
+
+LABEL_RE = re.compile(r"^[a-z][a-z0-9-]{1,19}$")
+POLL_S = 900                 # D1: without a ring, read every 15 minutes
+RESYNC_AT = 200              # more touched objects than this: read the export again
+PAGE = 1000
+CHUNK = 500                  # objects per transaction of a load
+BELL_KINDS = []              # every kind rings
+
+
+def origin(label):
+    return f"share:{label}"
+
+
+def _alnum(s):
+    return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
+
+
+def prefix(label):
+    """'muster-gmbh' -> 'MusterGmbh': the start of the replica's type keys."""
+    return "".join(p[:1].upper() + p[1:] for p in str(label).split("-") if p)
+
+
+def ns(tenant_label, label):
+    """The node-wide namespace of the replica's group and relation keys."""
+    return "s" + _alnum(tenant_label) + _alnum(label)
+
+
+def local(type_key):
+    return str(type_key).rsplit(".", 1)[-1]
+
+
+def _cap(s):
+    return s[:1].upper() + s[1:]
+
+
+def _base(gkey):
+    """A merged duplicate's group reads as 'stock.loc+<id>' -- the group is 'stock.loc'."""
+    return str(gkey).split("+", 1)[0]
+
+
+def observed(nodes, edges):
+    """What the data uses: {(type, group)} and {(source type, relation, target type)}."""
+    tof = {_pid(n["id"]): n.get("type") for n in nodes}
+    groups = {(n.get("type"), _base(g)) for n in nodes for g in (n.get("groups") or {})}
+    rels = {(tof.get(_pid(e["source"])), e["key"], tof.get(_pid(e["target"])))
+            for e in edges}
+    return groups, {r for r in rels if r[0] and r[2]}
+
+
+def names(tenant_label, label, model, groups_seen=(), rels_seen=()):
+    """{types, groups, relations}: provider key -> replica key. A group of
+    the provider may sit on several types and a relation run between
+    several -- the replica's are per type (`<ns>.<type>.<group>`) and per
+    pair (`<ns><Source><Relation><Target>`), because a group type of the
+    node attaches to one type and a relation type joins one pair."""
+    n, p = ns(tenant_label, label), prefix(label)
+    types = {t["key"]: tsy.tenant_type_key(tenant_label, p + local(t["key"]))
+             for t in model.get("types") or []}
+    mg, mr = model.get("groups") or {}, model.get("relations") or {}
+    gpairs = {(g["on"], k) for k, g in mg.items() if g.get("on")} | set(groups_seen)
+    rtrip = {(r["from"], k, r["to"]) for k, r in mr.items() if r.get("from") and r.get("to")}
+    rtrip |= set(rels_seen)
+    out = {"types": types, "groups": {}, "relations": {}}
+    for t, g in sorted(gpairs):
+        if t in types and g in mg:
+            out["groups"][f"{t}|{g}"] = f"{n}.{_alnum(local(t))}.{g}"
+    for a, k, b in sorted(rtrip):
+        if a in types and b in types and k in mr:
+            key = n + _cap(local(a)) + _cap(k) + _cap(local(b))
+            if len(key) > 63:
+                import hashlib
+                key = n + "R" + hashlib.sha256(f"{a}|{k}|{b}".encode()).hexdigest()[:12]
+            out["relations"][f"{a}|{k}|{b}"] = key
+    return out
+
+
+def _attrs(g):
+    return [{k: a[k] for k in ("key", "title", "value_type", "values", "unit", "periodic",
+                               "personal") if k in a}
+            for a in g.get("attributes") or []]
+
+
+def apply_model(conn, tenant_id, tenant_label, label, model, groups_seen=(), rels_seen=()):
+    """Register the replica's types -> the names. Two passes: types with
+    their groups' attributes, then the relations (their targets exist)."""
+    nm = names(tenant_label, label, model, groups_seen, rels_seen)
+    who = origin(label)
+    mine = set(nm["types"].values())
+    mg, mr = model.get("groups") or {}, model.get("relations") or {}
+
+    def may(t):
+        return t in mine
+
+    def group_doc(t, g, rels=()):
+        d = {"key": nm["groups"][f"{t}|{g}"], "title": mg[g].get("title") or g,
+             "attributes": _attrs(mg[g])}
+        if rels:
+            d["relations"] = list(rels)
+        return d
+
+    for t in model.get("types") or []:
+        tk = t["key"]
+        body = {"object_type": {"key": prefix(label) + local(tk),
+                                "title": t.get("title") or local(tk)},
+                "groups": [group_doc(tk, k.split("|", 1)[1]) for k in nm["groups"]
+                           if k.split("|", 1)[0] == tk]}
+        if t.get("semantic_id"):
+            body["object_type"]["semantic_id"] = t["semantic_id"]
+        tsy.create_types(conn, tenant_id, tenant_label, who, body, may)
+    # relations: a provider relation goes into the replica group of its
+    # source type that lists it -- or, when no group of the type lists it,
+    # into the type's first replica group
+    for t in model.get("types") or []:
+        tk = t["key"]
+        mine_g = [k.split("|", 1)[1] for k in nm["groups"] if k.split("|", 1)[0] == tk]
+        if not mine_g:
+            continue
+        per = {}
+        for trip, rkey in nm["relations"].items():
+            a, k, b = trip.split("|")
+            if a != tk:
+                continue
+            home = next((g for g in mine_g if k in (mg[g].get("relations") or [])), mine_g[0])
+            per.setdefault(home, []).append({"key": rkey, "to": nm["types"][b],
+                                             "title": mr[k].get("title") or k})
+        groups = [group_doc(tk, g, rels) for g, rels in sorted(per.items())]
+        if groups:
+            tsy.create_types(conn, tenant_id, tenant_label, who, {"on": nm["types"][tk],
+                                                                  "groups": groups}, may)
+    nm["home"] = {}
+    for t in model.get("types") or []:
+        tk = t["key"]
+        mine_g = [k.split("|", 1)[1] for k in nm["groups"] if k.split("|", 1)[0] == tk]
+        for trip in nm["relations"]:
+            a, k, _b = trip.split("|")
+            if a == tk and mine_g:
+                home = next((g for g in mine_g if k in (mg[g].get("relations") or [])),
+                            mine_g[0])
+                nm["home"][trip] = nm["groups"][f"{tk}|{home}"]
+    return nm
+
+
+def door(conn, tenant_id, label, nm):
+    b = [{"type_key": t, "direction": "contributes", "role": "owner", "group_key": None,
+          "declared_as": "incoming share"} for t in sorted(set(nm["types"].values()))]
+    return tsy.Door(conn, tenant_id, origin(label), origin(label), b)
+
+
+def _pid(urn):
+    return str(urn).rsplit(":", 1)[-1].lower()
+
+
+def _periodic(conn, keys):
+    import twin_values as tv
+    defs = tv.attribute_types(conn, list(keys))
+    return {k for k, d in defs.items() if tv.periodic(d)}
+
+
+class NeedLoad(RuntimeError):
+    """The data uses a group or relation the replica has not registered --
+    read the model and the export again."""
+
+
+def write_node(d, nm, node, periodic):
+    """Upsert one provider object (export node or object read) without its
+    relations -> replica id."""
+    ptype = node.get("type")
+    tkey = nm["types"].get(ptype)
+    if tkey is None:
+        return None
+    groups = {}
+    for g in sorted(node.get("groups") or {}, key=lambda k: ("+" in k, k)):
+        rg = nm["groups"].get(f"{ptype}|{_base(g)}")
+        if rg is None:
+            raise NeedLoad(f"group {_base(g)} on {ptype}")
+        if rg in groups:
+            continue                  # the canonical object's own group came first
+        attrs = (node["groups"][g].get("attributes") or {})
+        groups[rg] = {"attributes": {k: v for k, v in attrs.items() if k not in periodic}}
+    if not groups:
+        first = next((v for k, v in sorted(nm["groups"].items())
+                      if k.split("|", 1)[0] == ptype), None)
+        if first is None:
+            return None
+        groups[first] = {"attributes": {}}
+    return d.upsert(_pid(node["id"]), {"type": tkey, "title": node.get("title") or "?",
+                                       "groups": groups})["id"]
+
+
+def write_relations(conn, d, nm, pid, ptype, rels):
+    """The provider object's relations now ([(key, target provider id)]) onto
+    its replica: a target not in the replica is skipped, a replica relation
+    the provider no longer has ends today."""
+    oid = tw.find_by_source_key(conn, d.origin, pid)
+    if oid is None:
+        return 0
+    back = {v: k for k, v in nm["types"].items()}
+    o = tsy._object(conn, oid)
+    today = datetime.date.today().isoformat()
+    wanted = {}
+    for key, target in rels:
+        tid = tw.find_by_source_key(conn, d.origin, target)
+        if tid is None:
+            continue
+        ttype = back.get(tsy._object(conn, tid)["type_key"])
+        trip = f"{ptype}|{key}|{ttype}"
+        rk, home = nm["relations"].get(trip), (nm.get("home") or {}).get(trip)
+        if rk is None or home is None:
+            raise NeedLoad(f"relation {trip}")
+        wanted.setdefault(home, set()).add((rk, tid))
+    mine = {g for k, g in nm["groups"].items() if k.split("|", 1)[0] == ptype}
+    with conn.cursor() as cur:
+        cur.execute("SELECT group_key, rel_key, target_id FROM current_relations "
+                    "WHERE object_id = %s AND (valid_to IS NULL OR valid_to > now())", (oid,))
+        have = {}
+        for r in cur.fetchall():
+            if r["group_key"] in mine:
+                have.setdefault(r["group_key"], set()).add((r["rel_key"], str(r["target_id"])))
+    n = 0
+    for rg in sorted(set(wanted) | set(have)):
+        add = wanted.get(rg, set()) - have.get(rg, set())
+        end = have.get(rg, set()) - wanted.get(rg, set())
+        if not add and not end:
+            continue
+        out = [{"key": k, "target": "urn:oaap:obj:" + t} for k, t in sorted(add)]
+        out += [{"key": k, "target": "urn:oaap:obj:" + t, "valid_to": today}
+                for k, t in sorted(end)]
+        n += d.write_group(oid, o, rg, {"relations": out})
+    return n
+
+
+def _mark(conn, iid, pids, left):
+    if not pids:
+        return
+    with conn.cursor() as cur:
+        if left:
+            cur.execute("INSERT INTO share_in_left (share_in, provider_id) "
+                        "SELECT %s, x FROM unnest(%s::uuid[]) AS x ON CONFLICT DO NOTHING",
+                        (iid, sorted(pids)))
+        else:
+            cur.execute("DELETE FROM share_in_left WHERE share_in = %s "
+                        "AND provider_id = ANY(%s::uuid[])", (iid, sorted(pids)))
+
+
+def _counts(conn, inc):
+    with conn.cursor() as cur:
+        cur.execute("SELECT count(*) AS n FROM source_keys WHERE origin = %s",
+                    (origin(inc["label"]),))
+        total = int(cur.fetchone()["n"])
+        cur.execute("SELECT count(*) AS n FROM share_in_left WHERE share_in = %s", (inc["id"],))
+        left = int(cur.fetchone()["n"])
+        cur.execute("UPDATE share_in SET objects = %s, left_count = %s WHERE id = %s",
+                    (total - left, left, inc["id"]))
+
+
+class Stop(Exception):
+    """The provider refused (401/403/404 of the door) -- reading ends."""
+
+
+def _get(fetch, inc, path):
+    st, doc = fetch("GET", inc["address"].rstrip("/") + "/twin/v1" + path, inc["key"],
+                    ca=(inc.get("trust") or {}).get("ca"))
+    if st in (401, 403):
+        raise Stop(f"Der Anbieter lehnt das Lesen ab (HTTP {st}) -- die Freigabe ist beendet "
+                   "oder ihr Schlüssel widerrufen.")
+    if st != 200 or not isinstance(doc, dict):
+        raise RuntimeError(f"GET {path.split('?')[0]}: HTTP {st}")
+    return doc
+
+
+def load(conn, tenant_id, tenant_label, inc, fetch):
+    """The export written into the replica -> number of objects. Objects
+    in the replica the export no longer names are marked left."""
+    model = _get(fetch, inc, "/model")
+    doc = _get(fetch, inc, "/export")
+    if doc.get("truncated"):
+        raise RuntimeError("the export was cut off -- the share is larger than one export")
+    nodes, edges = doc.get("nodes") or [], doc.get("edges") or []
+    gseen, rseen = observed(nodes, edges)
+    nm = apply_model(conn, tenant_id, tenant_label, inc["label"], model, gseen, rseen)
+    with conn.cursor() as cur:
+        cur.execute("UPDATE share_in SET names = %s WHERE id = %s", (json.dumps(nm), inc["id"]))
+    conn.commit()
+    inc["names"] = nm
+    d = door(conn, tenant_id, inc["label"], nm)
+    periodic = _periodic(conn, {a for n in nodes for g in (n.get("groups") or {}).values()
+                                for a in (g.get("attributes") or {})})
+    for k in range(0, len(nodes), CHUNK):
+        for node in nodes[k:k + CHUNK]:
+            write_node(d, nm, node, periodic)
+        conn.commit()
+    rels = {}
+    for e in edges:
+        rels.setdefault(_pid(e["source"]), []).append((e["key"], _pid(e["target"])))
+    tof = {_pid(n["id"]): n.get("type") for n in nodes}
+    seen = set(tof)
+    with conn.cursor() as cur:
+        cur.execute("SELECT source_key FROM source_keys WHERE origin = %s", (d.origin,))
+        have = {r["source_key"] for r in cur.fetchall()}
+    for k, pid in enumerate(sorted(seen)):
+        write_relations(conn, d, nm, pid, tof[pid], rels.get(pid, []))
+        if k % CHUNK == CHUNK - 1:
+            conn.commit()
+    _mark(conn, inc["id"], have - seen, True)
+    _mark(conn, inc["id"], seen, False)
+    return len(nodes)
+
+
+def catch_up(conn, tenant_id, tenant_label, inc, fetch):
+    """Read the feed from the cursor and write what changed -> (entries, cursor)."""
+    nm = inc.get("names") or {}
+    if isinstance(nm, str):
+        nm = json.loads(nm)
+    cursor = inc["cursor"]
+    touched, left, entered, retired, n = set(), set(), set(), set(), 0
+    while True:
+        doc = _get(fetch, inc, f"/changes?since={cursor}&limit={PAGE}")
+        for c in doc.get("changes") or []:
+            pid = _pid(c.get("object") or "")
+            if not pid:
+                continue
+            n += 1
+            kind = c.get("kind")
+            if kind == "share.left":
+                left.add(pid)
+                entered.discard(pid)
+            elif kind == "share.entered":
+                entered.add(pid)
+                left.discard(pid)
+                touched.add(pid)
+            elif kind == "object.retired":
+                retired.add(pid)
+            elif kind != "type.created":
+                touched.add(pid)
+        cursor = str(doc.get("next") or cursor)
+        if not doc.get("more"):
+            break
+    if n == 0:
+        return 0, cursor
+    if len(touched - left) > RESYNC_AT:
+        load(conn, tenant_id, tenant_label, inc, fetch)
+        return n, cursor
+    try:
+        _apply(conn, tenant_id, inc, fetch, nm, touched, left, entered, retired)
+    except NeedLoad:
+        conn.rollback()
+        load(conn, tenant_id, tenant_label, inc, fetch)
+    return n, cursor
+
+
+def _apply(conn, tenant_id, inc, fetch, nm, touched, left, entered, retired):
+    d = door(conn, tenant_id, inc["label"], nm)
+    nodes = {}
+    for pid in sorted(touched - left):
+        st, obj = fetch("GET", inc["address"].rstrip("/") + f"/twin/v1/objects/{pid}",
+                        inc["key"], ca=(inc.get("trust") or {}).get("ca"))
+        if st in (401, 403):
+            raise Stop(f"Der Anbieter lehnt das Lesen ab (HTTP {st}) -- die Freigabe ist "
+                       "beendet oder ihr Schlüssel widerrufen.")
+        if st == 404:
+            left.add(pid)
+            continue
+        if st != 200 or not isinstance(obj, dict):
+            raise RuntimeError(f"GET objects/{pid}: HTTP {st}")
+        nodes[pid] = obj
+    periodic = _periodic(conn, {a for o in nodes.values() for g in (o.get("groups") or {}).values()
+                                for a in (g.get("attributes") or {})})
+    for pid, obj in nodes.items():
+        write_node(d, nm, obj, periodic)
+    for pid, obj in nodes.items():
+        rels = [(r["key"], _pid(r["target"])) for gd in (obj.get("groups") or {}).values()
+                for r in (gd.get("relations") or [])]
+        write_relations(conn, d, nm, pid, obj.get("type"), rels)
+    for pid in sorted(retired):
+        oid = tw.find_by_source_key(conn, d.origin, pid)
+        if oid is not None:
+            d.retire(oid, tsy._object(conn, oid), "retired by the provider")
+    _mark(conn, inc["id"], left, True)
+    _mark(conn, inc["id"], set(nodes) | (entered - left), False)
+
+
+def due(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('share_in') IS NOT NULL AS ok")
+        if not cur.fetchone()["ok"]:
+            return []
+        cur.execute("SELECT * FROM share_in WHERE state IN ('new', 'live') AND "
+                    "(next_at IS NULL OR next_at <= now() OR "
+                    " (rung_at IS NOT NULL AND (read_at IS NULL OR rung_at > read_at))) "
+                    "ORDER BY id")
+        return cur.fetchall()
+
+
+def _bell(conn, inc, fetch):
+    """Register the doorbell on the provider (a webhook of the share's
+    client pointing at this tenant's bell) once -- a failure is noted and
+    the 15 minutes remain."""
+    if inc.get("bell_hook") or not inc.get("bell_url"):
+        return None
+    st, doc = fetch("POST", inc["address"].rstrip("/") + "/twin/v1/webhooks", inc["key"],
+                    body={"url": inc["bell_url"], "kinds": BELL_KINDS},
+                    ca=(inc.get("trust") or {}).get("ca"))
+    if st in (200, 201) and isinstance(doc, dict) and doc.get("secret"):
+        with conn.cursor() as cur:
+            cur.execute("UPDATE share_in SET bell_hook = %s, bell_secret = %s WHERE id = %s",
+                        (doc.get("id"), doc["secret"], inc["id"]))
+        return None
+    why = (doc or {}).get("error") if isinstance(doc, dict) else None
+    return f"Klingel nicht angemeldet (HTTP {st}{': ' + str(why)[:120] if why else ''})"
+
+
+def step(conn, tenant_id, tenant_label, inc, fetch, poll_s=POLL_S):
+    """One read of one incoming share -> a word for the log."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_try_advisory_lock(hashtext(%s)) AS got",
+                    (f"share_in:{inc['id']}",))
+        if not cur.fetchone()["got"]:
+            return "busy"
+    conn.commit()
+    try:
+        return _step(conn, tenant_id, tenant_label, inc, fetch, poll_s)
+    finally:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_unlock(hashtext(%s))", (f"share_in:{inc['id']}",))
+        conn.commit()
+
+
+def _step(conn, tenant_id, tenant_label, inc, fetch, poll_s):
+    note = None
+    try:
+        if inc["cursor"] is None:
+            start = _get(fetch, inc, "/changes?since=now&limit=1")
+            cursor = str(start.get("next"))
+            n = load(conn, tenant_id, tenant_label, inc, fetch)
+            what = f"loaded {n}"
+        else:
+            n, cursor = catch_up(conn, tenant_id, tenant_label, inc, fetch)
+            what = f"read {n}" if n else "nothing"
+        note = _bell(conn, inc, fetch)
+        _counts(conn, inc)
+        with conn.cursor() as cur:
+            cur.execute("UPDATE share_in SET cursor = %s, state = 'live', read_at = now(), "
+                        "next_at = now() + %s * interval '1 second', last_error = %s "
+                        "WHERE id = %s", (cursor, poll_s, note, inc["id"]))
+        conn.commit()
+        return what
+    except Stop as e:
+        conn.rollback()
+        with conn.cursor() as cur:
+            cur.execute("UPDATE share_in SET state = 'refused', read_at = now(), "
+                        "last_error = %s WHERE id = %s", (str(e)[:300], inc["id"]))
+        conn.commit()
+        return "refused"
+    except (tw.Refused, RuntimeError, OSError, ValueError) as e:
+        conn.rollback()
+        with conn.cursor() as cur:
+            cur.execute("UPDATE share_in SET last_error = %s, next_at = now() + "
+                        "interval '60 seconds' WHERE id = %s",
+                        ((str(e) or e.__class__.__name__)[:300], inc["id"]))
+        conn.commit()
+        return "failed"
+
+
+def run(conn, tenant_id, tenant_label, fetch, poll_s=POLL_S):
+    out = []
+    for inc in due(conn):
+        conn.commit()
+        out.append((inc["id"], step(conn, tenant_id, tenant_label, inc, fetch, poll_s)))
+    return out
+
+
+# ------------------------------------------------------------- the tenant admin's side
+PUBLIC = ("id", "label", "address", "principal", "summary", "state", "objects", "left_count",
+          "read_at", "rung_at", "last_error", "created_at", "created_by", "bell_hook")
+
+
+def public(r):
+    out = {k: r.get(k) for k in PUBLIC}
+    for k in ("read_at", "rung_at", "created_at"):
+        if out.get(k) is not None:
+            out[k] = out[k].isoformat().replace("+00:00", "Z")
+    out["bell"] = bool(r.get("bell_hook"))
+    out.pop("bell_hook", None)
+    return out
+
+
+def add(conn, label, address, principal, summary, key, trust, bell_base, who):
+    """A redeemed share -> its public record; a sentence (ValueError) when
+    the label is taken or malformed."""
+    if not LABEL_RE.match(label or ""):
+        raise ValueError("Die Bezeichnung ist [a-z0-9-], 2 bis 20 Zeichen, beginnt mit einem "
+                         "Buchstaben.")
+    if not str(address or "").startswith("https://"):
+        raise ValueError("Die Adresse des Anbieters beginnt mit https://.")
+    if not str(key or "").startswith("oaapk_"):
+        raise ValueError("Die Einlösung brachte keinen Schlüssel.")
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM share_in WHERE label = %s", (label,))
+        if cur.fetchone():
+            raise ValueError(f"Eine eingehende Freigabe '{label}' gibt es schon.")
+        cur.execute("INSERT INTO share_in (label, address, principal, summary, key, trust, "
+                    "created_by) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                    (label, address.rstrip("/"), principal or "", json.dumps(summary or {}),
+                     key, json.dumps(trust or {}), who))
+        iid = cur.fetchone()["id"]
+        # the doorbell: this tenant's place + the bell route with the id
+        bell = (str(bell_base).rstrip("/") + f"/{iid}"
+                if str(bell_base or "").startswith("https://") else None)
+        cur.execute("UPDATE share_in SET bell_url = %s WHERE id = %s RETURNING *", (bell, iid))
+        return public(cur.fetchone())
+
+
+def listing(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('share_in') IS NOT NULL AS ok")
+        if not cur.fetchone()["ok"]:
+            return []
+        cur.execute("SELECT * FROM share_in ORDER BY id")
+        return [public(r) for r in cur.fetchall()]
+
+
+def again(conn, iid):
+    """The tenant admin asks to read again (after a refusal or an error)."""
+    with conn.cursor() as cur:
+        cur.execute("UPDATE share_in SET state = CASE WHEN cursor IS NULL THEN 'new' ELSE 'live' "
+                    "END, next_at = now(), last_error = NULL WHERE id = %s RETURNING id", (iid,))
+        return cur.fetchone() is not None
+
+
+def ring(conn, iid, header, raw, verify):
+    """The doorbell: True when the signature fits (`verify(secret, header,
+    raw)`), then the next loop reads."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT bell_secret FROM share_in WHERE id = %s AND state = 'live'", (iid,))
+        r = cur.fetchone()
+        if not r or not r["bell_secret"] or not verify(r["bell_secret"], header or "", raw):
+            return False
+        cur.execute("UPDATE share_in SET rung_at = now() WHERE id = %s", (iid,))
+    return True

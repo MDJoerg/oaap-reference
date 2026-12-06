@@ -107,6 +107,7 @@ import bus_model as bm
 import twin_read as tr
 import twin_status as tst
 import twin_share as tsh
+import twin_share_in as tsin
 import twin_tree as twin_tree_read
 import twin_sync as tsy
 import twin_values as tv
@@ -731,6 +732,10 @@ _V1_READ_PATHS = {
                        _q("attributes", "1 (default) or 0", schema={"enum": ["0", "1"]})],
         "responses": {"200": {"description": "JSON {v, at, types, nodes, edges, truncated} "
                                              "or GraphML"}}}},
+    "/model": {"get": {
+        "summary": "The model of the types it may read: groups, attribute definitions, "
+                   "relations -- what a replica registers (RFC-0145)",
+        "responses": {"200": {"description": "{v, types, groups, relations}"}}}},
     "/changes": {"get": {
         "summary": "Every change after a cursor, in order -- for a sync that missed nothing",
         "parameters": [_q("since", "the 'next' of the last answer, 0, or 'now'"),
@@ -1146,6 +1151,48 @@ def v1_export(conn, tenant_id, name, readable):
                     "edges": edges, "truncated": cut})
 
 
+def model_doc(reg, readable, share=None):
+    """The model of what a caller reads (RFC-0145 stage 2, §2.30): its object
+    types, the group types it may meet on them (their attribute definitions)
+    and the relation types between them -- what a replica registers. A group
+    type bound to another type, a relation to one, is left out; a share
+    answers only its groups and no personal attribute it does not name."""
+    personal = tsh.personal_out(share, reg["attribute"]) if share is not None else set()
+    only = share["groups"] if share is not None else None
+    types = []
+    for t in sorted(readable):
+        td = reg["object"].get(t) or {}
+        d = {"key": t, "title": td.get("title") or t}
+        if td.get("semantic_id"):
+            d["semantic_id"] = td["semantic_id"]
+        types.append(d)
+    groups = {}
+    for gk, g in sorted(reg["group"].items()):
+        if (only is not None and gk not in only) or (g.get("on") and g["on"] not in readable):
+            continue
+        attrs = []
+        for ak in g.get("attributes") or []:
+            a = reg["attribute"].get(ak)
+            if a is None or ak in personal:
+                continue
+            attrs.append({k: a[k] for k in ("title", "value_type", "values", "unit",
+                                            "periodic", "personal") if k in a} | {"key": ak})
+        groups[gk] = {"title": g.get("title") or gk, "on": g.get("on"), "attributes": attrs}
+    rels = {}
+    for rk, r in sorted(reg["relation"].items()):
+        if any(r.get(e) and r[e] not in readable for e in ("from", "to")):
+            continue
+        rels[rk] = {"title": r.get("title") or rk, "from": r.get("from"), "to": r.get("to")}
+    return {"types": types, "groups": groups, "relations": rels}
+
+
+@app.get("/twin/v1/model")
+@v1_read
+def v1_model(conn, tenant_id, name, readable):
+    return jsonify(dict({"v": 1}, **model_doc(tr.registry(conn, tenant_id), readable,
+                                              _share_of(name))))
+
+
 @app.get("/twin/v1/changes")
 @v1_read
 def v1_changes(conn, tenant_id, name, readable):
@@ -1349,6 +1396,36 @@ def v1_replace_receiver(door, name):
 def v1_remove_receiver(door, name):
     tsi.remove(door.conn, door.principal, name)
     return "", 204
+
+
+@app.post("/twin/v1/inbound/share/<tenant_id>/<int:iid>")
+def v1_share_bell(tenant_id, iid):
+    """The doorbell of an incoming share (RFC-0145 stage 2): the provider's
+    webhook posts here, signed with the secret it gave when the puller
+    registered it; a fitting signature makes the next loop read. No key --
+    the gateway's inbound block, like the receivers; the body is not read
+    beyond the signature (the feed is read with the share's key)."""
+    nothing = jsonify({"error": "no such receiver"}), 404
+    if not re.match(r"^[0-9a-f-]{36}$", tenant_id or ""):
+        return nothing
+    raw = request.get_data(cache=False)
+    if len(raw) > tsi.BODY_MAX:
+        return jsonify({"error": f"a delivery is at most {tsi.BODY_MAX // 1024} KB"}), 413
+    conn = get_conn(tenant_id)
+    if conn is None:
+        return nothing
+    try:
+        import hooks as _hooks
+        with conn:
+            ok = tsin.ring(conn, iid, request.headers.get("X-OAAP-Signature"), raw,
+                           _hooks.verify)
+    except psycopg2.errors.UndefinedTable:
+        return nothing
+    finally:
+        conn.close()
+    if not ok:
+        return jsonify({"error": "the signature does not fit"}), 401
+    return jsonify({"ok": True})
 
 
 @app.post("/twin/v1/inbound/<label>/<name>")
@@ -2312,11 +2389,17 @@ def twin_merge():
     try:
         with conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT id, type_key FROM objects WHERE id IN (%s, %s)",
-                           (keep_id, drop_id))
-                found = {str(r["id"]): r["type_key"] for r in cur.fetchall()}
+                cur.execute("SELECT id, type_key, owner_origin FROM objects "
+                            "WHERE id IN (%s, %s)", (keep_id, drop_id))
+                rows = cur.fetchall()
+                found = {str(r["id"]): r["type_key"] for r in rows}
             if keep_id not in found or drop_id not in found:
                 return "no such object", 404
+            for r in rows:
+                # RFC-0145 §7: a replica object is merged by nobody here
+                why = tw.replica_owner(r["owner_origin"], "person")
+                if why:
+                    return why, 409
             with conn.cursor() as cur:
                 cur.execute("SELECT 1 FROM aliases WHERE alias_id = %s AND "
                            "unmerged_at IS NULL", (drop_id,))
@@ -2749,12 +2832,81 @@ def twin_shares_person():
                             "types": sorted(share["types"]),
                             "groups": sorted(share["groups"]) if share["groups"] is not None
                             else None,
+                            "personal": sorted(share["personal"]),
                             "size": size, "state": tsh.status(conn, share["principal"])})
         return jsonify({"shares": out})
     except psycopg2.errors.UndefinedTable:
         return jsonify({"shares": [], "error": "the twin's tables are older -- sudo oaap update"})
     finally:
         conn.close()
+
+
+def _incoming_person():
+    person, err, code = require_person()
+    if err:
+        return None, None, (err, code)
+    user, tenant_id, roles = person
+    if not (roles & {"admin", "tenant_admin", "server_admin"}):
+        return None, None, ("the incoming shares are the tenant admin's page", 403)
+    return user, tenant_id, None
+
+
+@app.get("/internal/twin/incoming")
+def twin_incoming_list():
+    """The tenant's incoming shares (RFC-0145 stage 2): provider, what the
+    ticket showed, state, objects, last read -- never the key."""
+    _u, tenant_id, fail = _incoming_person()
+    if fail:
+        return fail
+    conn = get_conn(tenant_id)
+    if conn is None:
+        return jsonify({"incoming": []})
+    try:
+        with conn:
+            return jsonify({"incoming": tsin.listing(conn)})
+    finally:
+        conn.close()
+
+
+@app.post("/internal/twin/incoming")
+def twin_incoming_add():
+    """A redeemed share handed over by the portal: the key goes into the
+    tenant's twin and nowhere else; the answer never carries it."""
+    user, tenant_id, fail = _incoming_person()
+    if fail:
+        return fail
+    body = request.get_json(silent=True) or {}
+    conn = get_conn(tenant_id)
+    if conn is None:
+        return jsonify({"error": "this tenant has no twin schema yet"}), 409
+    try:
+        with conn:
+            rec = tsin.add(conn, str(body.get("label") or "").strip(), body.get("address"),
+                           body.get("principal"), body.get("summary"), body.get("key"),
+                           body.get("trust"), body.get("bell_base"), user)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except psycopg2.errors.UndefinedTable:
+        return jsonify({"error": "the twin's tables are older -- sudo oaap update"}), 409
+    finally:
+        conn.close()
+    return jsonify({"ok": True, "incoming": rec}), 201
+
+
+@app.post("/internal/twin/incoming/<int:iid>/again")
+def twin_incoming_again(iid):
+    _u, tenant_id, fail = _incoming_person()
+    if fail:
+        return fail
+    conn = get_conn(tenant_id)
+    if conn is None:
+        return jsonify({"error": "no twin"}), 404
+    try:
+        with conn:
+            ok = tsin.again(conn, iid)
+    finally:
+        conn.close()
+    return (jsonify({"ok": True}), 200) if ok else (jsonify({"error": "no such share"}), 404)
 
 
 @app.get("/internal/twin/receivers")

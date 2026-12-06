@@ -151,6 +151,9 @@ def change(conn, oid, type_key, owner_origin, to, reason, origin, recorded_by, k
     """Change the status along a declared transition. `kinds` are the
     caller's: a subset of owner, writers, persons. Returns
     {id, from, to, at, written}."""
+    import twin_write as _tw
+    if _tw.replica_owner(owner_origin, origin):
+        _refuse(_tw.replica_owner(owner_origin, origin), 409)
     decl = declaration(conn, type_key)
     if decl is None:
         _refuse(f"type '{type_key}' declares no status", 409)

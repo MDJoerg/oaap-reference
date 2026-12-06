@@ -6667,6 +6667,8 @@ Mandanten anlegen (RFC-0120). Die Beschreibung der Tür liefert <code>/twin/v1/o
 {% if job %}<div class="card {{ 'warn' if job.state == 'failed' else '' }}"><p>
 {% if job.state == 'done' %}{{ job.message }}{% elif job.state == 'failed' %}Nicht ausgeführt: {{ job.message }}
 {% else %}Der Auftrag läuft … <a href="?job={{ job.id }}">neu laden</a>{% endif %}</p></div>{% endif %}
+{% if error %}<div class="card warn"><p>{{ error }}</p></div>{% endif %}
+{% if msg %}<div class="card"><p>{{ msg }}</p></div>{% endif %}
 <div class="card">
 <h2>Clients</h2>
 {% if clients %}
@@ -6689,12 +6691,19 @@ liest. Alles andere -- andere Kunden, Artikel, Personen -- nennt ihm keine Tür,
 Änderungsstrom. Personenbezogene Felder gehen nicht mit. Fällt ein Objekt aus dem Teilbaum,
 meldet der Strom <code>share.left</code> (RFC-0145).</p>
 {% if shares %}
-<table><tr><th>Freigabe</th><th>ab</th><th>entlang</th><th>Objekte jetzt</th><th>zuletzt geprüft</th></tr>
+<table><tr><th>Freigabe</th><th>ab</th><th>entlang</th><th>Objekte jetzt</th><th>zuletzt geprüft</th><th>an den Partner</th></tr>
 {% for s in shares %}<tr><td><code>{{ s.client }}</code><br><span class="muted">{{ s.types|join(', ') }}{% if s.groups %} · Gruppen {{ s.groups|join(', ') }}{% endif %}</span></td>
 <td>{% if s.root_title %}<a href="/zwilling/object/{{ s.root.split(':')[-1] }}">{{ s.root_title }}</a>{% else %}<strong>Wurzel fehlt</strong> <code>{{ s.root }}</code>{% endif %}</td>
 <td>{{ s.relations|join(', ') }}</td><td>{{ s.size }}</td>
-<td>{{ ((s.state or {}).checked_at or '–')[:16]|replace('T', ' ') }}</td></tr>
+<td>{{ ((s.state or {}).checked_at or '–')[:16]|replace('T', ' ') }}</td>
+<td><form method="post" action="/zugaenge/integration/freigabe-koppeln">
+<input type="hidden" name="client" value="{{ s.client }}">
+<select name="window">{% for m, t in windows %}<option value="{{ m }}"{% if m == 1440 %} selected{% endif %}>{{ t }}</option>{% endfor %}</select>
+<button class="btn">Kopplung erzeugen</button></form></td></tr>
 {% endfor %}</table>
+<p class="muted">Die Kopplung übergibt den Schlüssel der Freigabe an die Plattform des Partners:
+er fügt das Ticket dort unter <em>Integration → Eingehende Freigaben</em> ein, seine Plattform löst
+ein und holt die Daten selbst ab. Niemand sieht den Schlüssel.</p>
 {% else %}<p class="muted">Noch keine Freigabe.</p>{% endif %}
 <form method="post" action="/zugaenge/integration/neu">
 <input type="hidden" name="kind" value="share">
@@ -6704,7 +6713,30 @@ meldet der Strom <code>share.left</code> (RFC-0145).</p>
 <p><label>Liest die Typen <input name="reads" placeholder="t.{{ label }}.Knoten" style="min-width:24rem" required></label>
 <br><span class="muted">nur Objekte dieser Typen gehören dazu; ein Objekt eines anderen Typs beendet den Weg nach unten.</span></p>
 <p><label>Nur die Gruppen <input name="share_groups" placeholder="leer = alle Gruppen" style="min-width:24rem"></label></p>
-<p><button class="btn">Freigabe anlegen</button> <span class="muted">Danach stellst du oben den Schlüssel aus.</span></p>
+<p><button class="btn">Freigabe anlegen</button> <span class="muted">Danach erzeugst du die Kopplung für den Partner.</span></p>
+</form></div>
+<div class="card">
+<h2>Eingehende Freigaben</h2>
+<p class="muted">Ein Anbieter hat dir einen Teil seines Zwillings freigegeben und eine Kopplung
+geschickt. Füge das Ticket hier ein: diese Plattform löst es ein, bewahrt den Schlüssel im Zwilling
+auf und holt die Objekte ab -- als Kopie, die nur der Anbieter ändert. Neue Änderungen kommen über
+die Klingel des Anbieters, sonst alle 15 Minuten (RFC-0145).</p>
+{% if incoming %}
+<table><tr><th>Freigabe</th><th>vom Anbieter</th><th>Zustand</th><th>Objekte</th><th>zuletzt gelesen</th></tr>
+{% for i in incoming %}<tr><td><code>{{ i.label }}</code><br><span class="muted">{{ (i.summary or {}).root_title or '' }}{% if (i.summary or {}).types %} · {{ i.summary.types|join(', ') }}{% endif %}</span></td>
+<td><code>{{ i.address }}</code><br><span class="muted">{{ i.principal }}</span></td>
+<td>{% if i.state == 'live' %}läuft{% if i.bell %} · Klingel an{% endif %}{% elif i.state == 'new' %}wird geladen{% elif i.state == 'refused' %}<strong>vom Anbieter abgelehnt</strong>{% else %}{{ i.state }}{% endif %}
+{% if i.last_error %}<br><span class="muted">{{ i.last_error }}</span>{% endif %}
+{% if i.state == 'refused' or i.last_error %}<form method="post" action="/zugaenge/integration/eingehend/{{ i.id }}/erneut" style="display:inline"><button>erneut lesen</button></form>{% endif %}</td>
+<td>{{ i.objects }}{% if i.left_count %}<br><span class="muted">{{ i.left_count }} ausgetreten</span>{% endif %}</td>
+<td>{{ (i.read_at or '–')[:16]|replace('T', ' ') }}</td></tr>
+{% endfor %}</table>
+{% endif %}
+<form method="post" action="/zugaenge/integration/eingehend">
+<p><label>Name hier <input name="label" placeholder="muster" pattern="[a-z][a-z0-9-]{1,19}" required></label>
+<span class="muted">wird Teil der Typen der Kopie, etwa <code>t.{{ label }}.MusterKnoten</code></span></p>
+<p><label>Ticket <textarea name="ticket" rows="4" style="width:100%;font-family:monospace;font-size:.85rem" placeholder="OAAP-COUPLE1.…" required></textarea></label></p>
+<p><button class="btn">Einlösen und abholen</button></p>
 </form></div>
 {% if hooks %}<div class="card">
 <h2>Webhooks</h2>
@@ -6804,6 +6836,166 @@ def _integration_hooks(tid):
     return _integration_twin(tid, "webhooks")
 
 
+COUPLE_SHARE_BODY = """
+<a class="back" href="/zugaenge/integration">← Zurück zur Integration</a>
+<h1>Kopplung der Freigabe {{ d.principal }}</h1>
+<div class="card">
+  <p><strong>Einlösbar bis {{ d.until.replace("T", " ")[:16] }} UTC, genau einmal</strong>, auf der
+  Plattform des Partners unter <em>Integration → Eingehende Freigaben</em>. Der Schlüssel entsteht
+  erst beim Einlösen, gilt {{ d.key_days }} Tage und liest nur den Teilbaum der Freigabe.
+  Diese Seite zeigt das Ticket nur jetzt.</p>
+  <p>Das Ticket zeigt dem Partner vor dem Einlösen, was er bekommt:
+  ab <strong>{{ t.share.root_title or t.share.root }}</strong> entlang {{ (t.share.relations or [])|join(', ') }},
+  Typen {{ (t.share.types or [])|join(', ') }}{% if t.share.groups %}, Gruppen {{ t.share.groups|join(', ') }}{% endif %},
+  personenbezogene Felder: {{ 'benannte' if t.share.personal else 'keine' }}.</p>
+  <textarea readonly rows="5" style="width:100%;font-family:monospace;font-size:.85rem"
+    onfocus="this.select()">{{ line }}</textarea>
+  <p><a class="btn" download="freigabe-{{ d.principal|replace(':', '-') }}-{{ d.id }}.json"
+        href="data:application/json;charset=utf-8;base64,{{ file }}">Als Datei herunterladen</a></p>
+  <p class="muted">Kopplung <code>{{ d.id }}</code> -- sie steht auf der Seite
+  <a href="/kopplungen">Kopplungen</a>, bis der Partner einlöst. Ein Partner ohne OAAP löst mit
+  einem <code>POST</code> des Codes an <code>{{ t.redeem }}</code> ein und liest <code>{{ t.twin }}</code>
+  selbst.</p>
+</div>
+<a class="btn" href="/zugaenge/integration">Fertig</a>
+"""
+
+
+@app.post("/zugaenge/integration/freigabe-koppeln")
+def integration_share_couple():
+    """RFC-0145 stage 2: the ticket of a share (coupling kind twin-share).
+    The share's summary comes from the twin; identity issues the ticket for
+    the share's client, scoped to the twin -- the key is born when the
+    partner's platform redeems it."""
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    tid, _label, _role = sc
+    client = (request.form.get("client") or "").strip()[:60]
+    share = next((s for s in _integration_twin(tid, "shares") if s.get("client") == client), None)
+    if share is None:
+        return redirect("/zugaenge/integration?error=" + quote("Diese Freigabe gibt es hier nicht."))
+    summary = {"root": share.get("root"), "root_title": share.get("root_title"),
+               "relations": share.get("relations") or [], "types": share.get("types") or [],
+               "groups": share.get("groups"), "personal": bool(share.get("personal"))}
+    code, link = coupling.new_code(), coupling.new_link()
+    try:
+        resp = INTERNAL.post(f"{IDENTITY}/internal/couplings", json={
+            "actor": caller_name(), "principal": client, "roles": ["user"],
+            "instance": "oaap.twin", "label": f"Freigabe {client}", "days": 365,
+            "window": request.form.get("window") or 1440, "kind": "twin-share",
+            "share": summary, "code_hash": coupling.digest(code),
+            "link_hash": coupling.digest(link)}, timeout=5)
+        body = resp.json() or {}
+    except Exception:  # noqa: BLE001 -- identity unreachable is a sentence, not a 500
+        resp, body = None, {"error": "Die Anmeldung antwortet gerade nicht."}
+    if resp is None or resp.status_code != 201 or not isinstance(body.get("coupling"), dict):
+        return redirect("/zugaenge/integration?error=" + quote(
+            body.get("error") or "Die Kopplung wurde nicht erzeugt."))
+    d = dict(body["coupling"])
+    d.update(coupling.probe_trust(d.get("address", "")[len("https://"):]))
+    tk = coupling.share_ticket(d, code)
+    return page(COUPLE_SHARE_BODY, "Kopplung der Freigabe", "keys", t=tk, d=d,
+                line=coupling.encode(tk), file=base64.b64encode(json.dumps(
+                    tk, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii"))
+
+
+def _redeem_share(tk):
+    """POST the code to the provider's door -> (status, answer). A ticket
+    for a non-public address carries the certificate (`ca`): it is the
+    only one trusted then."""
+    import tempfile
+    verify = True
+    tmp = None
+    try:
+        if tk.get("ca"):
+            tmp = tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False)
+            tmp.write(tk["ca"])
+            tmp.close()
+            verify = tmp.name
+        r = requests.post(tk["redeem"], json={"code": tk.get("code") or ""}, timeout=15,
+                          verify=verify, allow_redirects=False)
+        try:
+            return r.status_code, r.json() or {}
+        except ValueError:
+            return r.status_code, {}
+    except requests.RequestException as e:
+        return 502, {"error": f"Der Anbieter ist nicht erreichbar ({e.__class__.__name__})."}
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
+
+
+@app.post("/zugaenge/integration/eingehend")
+def integration_incoming_add():
+    """RFC-0145 stage 2: redeem a twin-share ticket and hand the key to the
+    tenant's twin. The key passes through this request only -- it is never
+    shown, logged or written anywhere but the twin's share_in."""
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    tid, label, _role = sc
+    name = (request.form.get("label") or "").strip().lower()[:20]
+
+    def back(msg):
+        return redirect("/zugaenge/integration?error=" + quote(msg))
+    try:
+        tk = coupling.decode(request.form.get("ticket") or "")
+    except ValueError as e:
+        return back(f"Das Ticket ist nicht lesbar: {e}.")
+    if tk.get("kind") != "twin-share" or not str(tk.get("redeem") or "").startswith("https://"):
+        return back("Das ist kein Ticket einer Freigabe (twin-share).")
+    if not re.fullmatch(r"[a-z][a-z0-9-]{1,19}", name):
+        return back("Der Name ist [a-z0-9-], 2 bis 20 Zeichen, beginnt mit einem Buchstaben.")
+    if any(i.get("label") == name for i in _integration_twin(tid, "incoming")):
+        return back(f"Eine eingehende Freigabe „{name}“ gibt es schon.")
+    status, ans = _redeem_share(tk)
+    if status != 200 or ans.get("kind") != "twin-share" or not ans.get("key"):
+        return back(ans.get("error") or f"Das Einlösen ging nicht (HTTP {status}).")
+    try:
+        r = TWIN_INTERNAL.post(f"{TWIN}/internal/twin/incoming", timeout=10, json={
+            "label": name, "address": ans.get("address") or tk.get("address"),
+            "principal": ans.get("principal"), "summary": ans.get("share") or tk.get("share"),
+            "key": ans["key"], "trust": {"ca": tk["ca"]} if tk.get("ca") else {},
+            "bell_base": _place_url(label, f"/twin/v1/inbound/share/{tid}")},
+            headers={"X-OAAP-Person-User": caller_name(), "X-OAAP-Person-Tenant": tid,
+                     "X-OAAP-Person-Roles": ",".join(caller_roles())})
+        doc = r.json() or {}
+    except (requests.RequestException, ValueError):
+        r, doc = None, {}
+    if r is None or r.status_code != 201:
+        # redeemed but not kept: the key is gone with this request -- say so
+        return back((doc.get("error") or "Der Zwilling hat die Freigabe nicht übernommen.")
+                    + " Das Ticket ist eingelöst; bitte beim Anbieter eine neue Kopplung "
+                      "anfordern.")
+    return redirect("/zugaenge/integration?msg=" + quote(f"Freigabe „{name}“ eingelöst -- "
+                                                         "die Objekte werden abgeholt."))
+
+
+@app.post("/zugaenge/integration/eingehend/<int:iid>/erneut")
+def integration_incoming_again(iid):
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    tid, _label, _role = sc
+    try:
+        TWIN_INTERNAL.post(f"{TWIN}/internal/twin/incoming/{iid}/again", timeout=5, headers={
+            "X-OAAP-Person-User": caller_name(), "X-OAAP-Person-Tenant": tid,
+            "X-OAAP-Person-Roles": ",".join(caller_roles())})
+    except requests.RequestException:
+        pass
+    return redirect("/zugaenge/integration")
+
+
 @app.get("/zugaenge/integration")
 def integration_page():
     sc = _integration_scope()
@@ -6815,6 +7007,9 @@ def integration_page():
     return page(INTEGRATION_BODY, "Integration", "keys", label=label,
                 clients=clients, hooks=_integration_hooks(tid),
                 shares=_integration_twin(tid, "shares"),
+                incoming=_integration_twin(tid, "incoming"),
+                windows=coupling.WINDOW_CHOICES, error=request.args.get("error"),
+                msg=request.args.get("msg"),
                 receivers=[r for r in _integration_twin(tid, "receivers")
                            if r.get("client") in known],
                 job=_integration_job(request.args.get("job", "")))
@@ -21242,7 +21437,8 @@ COUPLINGS_BODY = """
 <p class="muted">Eine <strong>Kopplung</strong> übergibt einen Schlüssel, ohne ihn zu zeigen: ein
 Ticket mit einem Code, der einmal und nur in seinem Fenster eingelöst werden kann. Erst das
 Einlösen erzeugt den Schlüssel. Erzeugt werden sie auf den Seiten <a href="/tore{{ q }}">Tore</a>
-(Zugang zu einem Tor) und <a href="/keys/new">Schlüssel ausstellen</a> (Plattformschlüssel).</p>
+(Zugang zu einem Tor), <a href="/keys/new">Schlüssel ausstellen</a> (Plattformschlüssel) und
+<a href="/zugaenge/integration">Integration</a> (Freigabe für einen Partner).</p>
 <div class="card">
   <h2>Offen</h2>
   {% if v.open %}
@@ -21251,7 +21447,7 @@ Einlösen erzeugt den Schlüssel. Erzeugt werden sie auf den Seiten <a href="/to
     {% for c in v.open %}
     <tr><td>{{ c.kind_title }}</td><td><code>{{ c.target }}</code></td><td>{{ c.label }}</td>
       <td><code>{{ c.id }}</code></td><td>{{ c.until }}</td><td class="muted">{{ c.issuer }}</td>
-      <td>{% if c.kind == "platform-key" %}<form method="post" action="/kopplungen/withdraw{{ q }}" style="display:inline">
+      <td>{% if c.kind in ("platform-key", "twin-share") %}<form method="post" action="/kopplungen/withdraw{{ q }}" style="display:inline">
         <input type="hidden" name="coupling" value="{{ c.id }}">
         <button class="rowaction">Zurückziehen</button></form>
       {% else %}<form method="post" action="/tore/withdraw{{ q }}" style="display:inline">
@@ -21271,7 +21467,7 @@ Einlösen erzeugt den Schlüssel. Erzeugt werden sie auf den Seiten <a href="/to
     {% for c in v.redeemed %}
     <tr><td><code>{{ c.target }}</code></td><td>{{ c.label }}</td><td><code>{{ c.id }}</code></td>
       <td>{{ c.redeemed }}</td><td class="muted">{{ c.redeemed_from }}</td><td>{{ c.via_title }}</td>
-      <td><a href="{{ '/keys/' ~ c.key_id if c.kind == 'platform-key' else '/tore' ~ q }}"><code>{{ c.key_id }}</code></a></td></tr>
+      <td><a href="{{ '/keys/' ~ c.key_id if c.kind in ("platform-key", "twin-share") else '/tore' ~ q }}"><code>{{ c.key_id }}</code></a></td></tr>
     {% endfor %}
   </table>
   {% else %}<p class="muted">Noch keine.</p>{% endif %}

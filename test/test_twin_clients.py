@@ -139,7 +139,7 @@ ok("OpenAPI 3.1, Bearer, Pfade /types, /openapi.json die Lesewege der Stufen 1 u
    r.status_code == 200 and d.get("openapi") == "3.1.0"
    and d["components"]["securitySchemes"]["bearer"]["scheme"] == "bearer"
    and set(d["paths"]) == {"/types", "/openapi.json", "/objects", "/objects/{id}",
-                           "/objects/{id}/graph", "/paths", "/export", "/changes",
+                           "/objects/{id}/graph", "/paths", "/export", "/changes", "/model",
                            "/objects/{id}/periods", "/series", "/series/{id}/range",
                            "/series/{id}/latest",
                            # Stufe 3: die Schreibwege

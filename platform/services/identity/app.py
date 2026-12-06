@@ -2879,8 +2879,30 @@ def key_coupling_refusal(users, actor_name, principal, roles, instance):
     return ""
 
 
+SHARE_NOT_IN_BROWSER = ("Eine Freigabe wird auf der Seite „Eingehende Freigaben“ der Plattform "
+                        "des Partners eingelöst, nicht im Browser.")
+SHARE_SUMMARY_KEYS = ("root", "root_title", "relations", "types", "groups", "personal")
+
+
+def _share_summary(raw):
+    """What a twin-share ticket says is shared (RFC-0145 §4) -- the portal
+    read it from the twin; kept short, never a secret."""
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k in SHARE_SUMMARY_KEYS:
+        v = raw.get(k)
+        if isinstance(v, str):
+            out[k] = v[:200]
+        elif isinstance(v, list):
+            out[k] = [str(x)[:100] for x in v[:50]]
+        elif isinstance(v, (bool, int)) or v is None:
+            out[k] = v
+    return out
+
+
 def coupling_create_key(actor_name, principal, roles, instance, label, key_days,
-                        window_min, code_hash, link_hash):
+                        window_min, code_hash, link_hash, kind="platform-key", share=None):
     """A ticket for one platform key (RFC-0136 stage 2, the page „Zugänge“)
     -> (status, answer). The principal is there already -- a person or a
     machine -- and stays as it is; the key is born at redemption with the
@@ -2903,6 +2925,12 @@ def coupling_create_key(actor_name, principal, roles, instance, label, key_days,
     principal = str(principal or "").strip()
     instance = str(instance or "").strip()
     roles = sorted({r for r in (roles or []) if r in ASSIGNABLE_ROLES})
+    if kind not in coupling.KEY_KINDS:
+        return 400, {"error": "Diese Art der Kopplung gibt es nicht."}
+    if kind == "twin-share" and (not principal.startswith("client:") or instance != TWIN_SCOPE
+                                 or roles != ["user"]):
+        return 400, {"error": "Eine Freigabe koppelt den Schlüssel ihres Integrations-Clients, "
+                              "begrenzt auf den Zwilling (RFC-0145)."}
     now = time.time()
     with users_rw() as users:
         role, _at, _e = authority(actor_name)
@@ -2922,15 +2950,18 @@ def coupling_create_key(actor_name, principal, roles, instance, label, key_days,
         if any(r.get("code_hash") == code_hash or r.get("link_hash") == link_hash
                for r in recs):
             return 400, {"error": "Dieser Code wurde schon benutzt -- bitte neu erzeugen."}
-        rec = {"id": secrets.token_hex(4), "kind": "platform-key", "tenant": tid,
+        rec = {"id": secrets.token_hex(4), "kind": kind, "tenant": tid,
                "principal": principal, "roles": roles, "instance": instance,
                "label": label, "address": origin, "key_days": days,
                "code_hash": code_hash, "link_hash": link_hash,
                "issued": coupling.iso(now), "until": coupling.iso(now + window * 60),
                "issuer": actor_name, "state": "open"}
+        if kind == "twin-share":
+            rec["share"] = _share_summary(share)
         _save(COUPLINGS_FILE, coupling.prune(recs, now) + [rec])
     audit("coupling.issue", tid, subject=principal, who=actor_name, role=role,
-          detail=f"ticket {rec['id']}, platform key, roles {','.join(roles)}"
+          detail=f"ticket {rec['id']}, {'share' if kind == 'twin-share' else 'platform key'}, "
+                 f"roles {','.join(roles)}"
                  + (f", instance {instance}" if instance else "")
                  + f", label {label}, until {rec['until']}")
     pub = coupling.public(rec, _now_iso())
@@ -2961,10 +2992,15 @@ def _redeem_key_ticket(users, rec, ip, via):
     audit("coupling.redeem", tid, subject=rec["principal"], who=f"ticket:{rec['id']}",
           detail=f"key {krec['id']}, platform key, from {ip}, via {via}, "
                  f"until {krec['expires']}")
-    return 200, {"kind": "platform-key", "key": secret, "principal": rec["principal"],
-                 "roles": krec["roles"], "instance": krec.get("instance") or "",
-                 "address": rec.get("address") or "", "expires": krec["expires"],
-                 "label": rec["label"], "use": "Authorization: Bearer <key>"}
+    ans = {"kind": rec.get("kind") or "platform-key", "key": secret,
+           "principal": rec["principal"], "roles": krec["roles"],
+           "instance": krec.get("instance") or "", "address": rec.get("address") or "",
+           "expires": krec["expires"], "label": rec["label"],
+           "use": "Authorization: Bearer <key>"}
+    if rec.get("kind") == "twin-share":
+        ans["twin"] = (rec.get("address") or "") + "/twin/v1"
+        ans["share"] = rec.get("share") or {}
+    return 200, ans
 
 
 def coupling_redeem(tid, ip, code=None, link=None):
@@ -2979,7 +3015,11 @@ def coupling_redeem(tid, ip, code=None, link=None):
         if rec is None:
             return 404, {"error": coupling.UNKNOWN}, None
         st = coupling.state(rec, now)
-        if rec.get("kind") == "platform-key":
+        if rec.get("kind") == "twin-share" and code is None:
+            # RFC-0145 §4/§8.2: the share's key travels by coupling only, to
+            # the partner's platform -- a browser page would show it to a person
+            return 400, {"error": SHARE_NOT_IN_BROWSER}, rec
+        if rec.get("kind") in coupling.KEY_KINDS:
             if st != "open":
                 audit("coupling.refused", tid, subject=rec.get("principal"), result="refused",
                       who=f"ticket:{rec['id']}", detail=f"{st}, from {ip}")
@@ -3154,6 +3194,8 @@ def couple_link_page(link):
         return _couple_page(404, error=coupling.UNKNOWN)
     if coupling.state(rec, _now_iso()) != "open":
         return _couple_page(410, error=coupling.GONE)
+    if rec.get("kind") == "twin-share":
+        return _couple_page(400, error=SHARE_NOT_IN_BROWSER)
     return _couple_page(200, rec=rec)
 
 
@@ -3187,7 +3229,8 @@ def couplings_create():
     status, ans = coupling_create_key(
         actor_name, body.get("principal"), body.get("roles") or [], body.get("instance"),
         body.get("label"), body.get("days"), body.get("window"),
-        body.get("code_hash"), body.get("link_hash"))
+        body.get("code_hash"), body.get("link_hash"),
+        kind=body.get("kind") or "platform-key", share=body.get("share"))
     return ans, status
 
 
@@ -3204,7 +3247,7 @@ def couplings_withdraw(cid):
     rec = next((r for r in load_couplings() if r.get("id") == str(cid)), None)
     if rec is None or (role == "tenant_admin" and rec.get("tenant") != actor_tenant):
         return {"error": "Diese Kopplung gibt es hier nicht."}, 404
-    if rec.get("kind") != "platform-key":
+    if rec.get("kind") not in coupling.KEY_KINDS:
         return {"error": "Die Kopplung eines Tors zieht die Seite „Tore“ zurück."}, 400
     why = coupling_withdraw(rec.get("tenant") or "", rec["id"], actor_name)
     if why:

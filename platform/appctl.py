@@ -19512,6 +19512,41 @@ def _twin_ensure_tables(schema):
             recorded_at timestamptz NOT NULL DEFAULT now()
         );
         CREATE INDEX IF NOT EXISTS share_feed_pos ON "{schema}".share_feed (principal, after_event, id);
+        -- An incoming share (oaap.data.twin 0.18 §2.30, RFC-0145 stage 2):
+        -- the partner's side. 'key' is the share's key from the coupling,
+        -- read only by the puller in the 'hooks' service and answered by no
+        -- route; 'cursor' is the provider's change feed position (NULL before
+        -- the first load); 'names' maps the provider's keys to the replica's.
+        -- 'share_in_left' marks replica objects that left the scope.
+        CREATE TABLE IF NOT EXISTS "{schema}".share_in (
+            id serial PRIMARY KEY,
+            label text NOT NULL UNIQUE,
+            address text NOT NULL,
+            principal text NOT NULL,
+            summary jsonb NOT NULL DEFAULT '{{}}',
+            key text NOT NULL,
+            trust jsonb NOT NULL DEFAULT '{{}}',
+            names jsonb,
+            cursor text,
+            state text NOT NULL DEFAULT 'new',
+            bell_url text,
+            bell_hook integer,
+            bell_secret text,
+            rung_at timestamptz,
+            read_at timestamptz,
+            next_at timestamptz,
+            objects integer NOT NULL DEFAULT 0,
+            left_count integer NOT NULL DEFAULT 0,
+            last_error text,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            created_by text NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS "{schema}".share_in_left (
+            share_in integer NOT NULL,
+            provider_id uuid NOT NULL,
+            left_at timestamptz NOT NULL DEFAULT now(),
+            PRIMARY KEY (share_in, provider_id)
+        );
         CREATE OR REPLACE VIEW "{schema}".current_attributes AS
             SELECT * FROM "{schema}".attributes WHERE superseded_by IS NULL;
         CREATE OR REPLACE VIEW "{schema}".current_relations AS

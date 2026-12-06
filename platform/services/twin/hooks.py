@@ -55,6 +55,7 @@ import psycopg2.extras
 import bus_model as bm
 import twin_read as tr
 import twin_share as tsh
+import twin_share_in as tsin
 import twin_sync as tsy
 
 APPS = "/platform-apps"
@@ -71,6 +72,7 @@ FAILURES_MAX = 10
 BACKOFF_MAX_S = 3600
 IDLE_S = 2
 USER_AGENT = "oaap-twin-hooks/1"
+SHARE_POLL_S = int(os.environ.get("OAAP_SHARE_POLL_S") or 900)
 
 
 def log(msg):
@@ -162,6 +164,62 @@ def post(url, body, headers, method="POST"):
         return r.status, text
     finally:
         conn.close()
+
+
+READ_TIMEOUT_S = 120          # an export of a large share takes its time
+READ_MAX = 256 * 1024 * 1024
+
+
+def get_json(method, url, key, body=None, ca=None):
+    """(status, parsed JSON or None) of one call to a provider's /twin/v1
+    for an incoming share (RFC-0145 stage 2) -- https only, the address
+    checked like a webhook's (OAAP_TWIN_HOOK_ALLOW the exception), no
+    redirect followed; `ca` (PEM) trusts a provider's own certificate."""
+    u = urlsplit(url)
+    host = u.hostname or ""
+    if u.scheme != "https":
+        raise Refused("a provider's address is https")
+    port = u.port or 443
+    addr = checked_address(host, port)
+    ctx = ssl.create_default_context(cadata=ca) if ca else ssl.create_default_context()
+    conn = http.client.HTTPSConnection(host, port, timeout=READ_TIMEOUT_S, context=ctx)
+    conn.sock = ctx.wrap_socket(socket.create_connection((addr, port), READ_TIMEOUT_S),
+                                server_hostname=host)
+    try:
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Authorization": f"Bearer {key}", "User-Agent": USER_AGENT,
+                   "Accept": "application/json"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        conn.request(method, (u.path or "/") + (f"?{u.query}" if u.query else ""), body=data,
+                     headers=headers)
+        r = conn.getresponse()
+        raw = r.read(READ_MAX + 1)
+        if len(raw) > READ_MAX:
+            raise Refused("the answer is larger than 256 MB")
+        try:
+            return r.status, json.loads(raw.decode("utf-8")) if raw else None
+        except ValueError:
+            return r.status, None
+    finally:
+        conn.close()
+
+
+def run_incoming(conn, tenant_id, tenants, closed):
+    """The tenant's incoming shares (RFC-0145 stage 2): read the provider,
+    write the replica. A tenant whose outbound traffic is closed reads nothing."""
+    if closed:
+        return []
+    label = (tsy.tenant_of(tenants, tenant_id) or {}).get("label") or ""
+    if not label:
+        return []
+
+    def fetch(method, url, key, body=None, ca=None):
+        try:
+            return get_json(method, url, key, body, ca)
+        except (Refused, OSError, http.client.HTTPException, ssl.SSLError) as e:
+            raise OSError(str(e)[:200] or e.__class__.__name__)
+    return tsin.run(conn, tenant_id, label, fetch, SHARE_POLL_S)
 
 
 def hook_origin(tenant_id, tenants):
@@ -385,6 +443,9 @@ def main():
                                                 hook_origin(tid, tenants)):
                         if what not in ("nothing", "waiting"):
                             log(f"{schema} webhook {hid}: {what}")
+                for iid, what in run_incoming(conn, tid, tenants, closed):
+                    if what not in ("nothing", "busy"):
+                        log(f"{schema} incoming share {iid}: {what}")
                 quiet.pop(schema, None)
             except psycopg2.errors.UndefinedTable:
                 pass                       # not migrated yet (oaap data store migrate-twin)

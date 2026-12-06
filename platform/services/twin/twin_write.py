@@ -45,6 +45,30 @@ def canonical_of(conn, obj_id):
     return str(row["canonical_id"]) if row else obj_id
 
 
+REPLICA_PREFIX = "share:"
+
+
+def replica_owner(owner_origin, origin):
+    """The sentence when `origin` would change a replica object (RFC-0145
+    §7): a copy of a partner's share belongs to its puller alone."""
+    owner = str(owner_origin or "")
+    if owner.startswith(REPLICA_PREFIX) and origin != owner:
+        return (f"this object is a read-only copy from the incoming share "
+                f"'{owner[len(REPLICA_PREFIX):]}' -- it is changed at the provider, "
+                "never here (relate your own objects to it instead)")
+    return ""
+
+
+def replica_refusal(conn, obj_id, origin):
+    """Refused when `obj_id` is a replica object and `origin` not its puller."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT owner_origin FROM objects WHERE id = %s", (obj_id,))
+        row = cur.fetchone()
+    why = replica_owner(row["owner_origin"] if row else "", origin)
+    if why:
+        raise Refused(why, 409)
+
+
 def record_event(conn, kind, object_id, group_key, origin):
     with conn.cursor() as cur:
         cur.execute(
@@ -167,6 +191,7 @@ def write_group(conn, obj_id, group_key, origin, recorded_by, payload):
     group belongs to another origin (RFC-0031 §3.3). One `events` row
     only when something was actually written."""
     obj_id = canonical_of(conn, obj_id)
+    replica_refusal(conn, obj_id, origin)
     with conn.cursor() as cur:
         cur.execute("SELECT origin FROM groups WHERE object_id = %s "
                     "AND group_key = %s", (obj_id, group_key))
@@ -188,6 +213,7 @@ def write_group(conn, obj_id, group_key, origin, recorded_by, payload):
 def own_group(conn, obj_id, group_key, origin, recorded_by):
     """True if the group was created now (the first writer becomes its
     origin), False if it exists and is this origin's -- Refused otherwise."""
+    replica_refusal(conn, obj_id, origin)
     with conn.cursor() as cur:
         cur.execute("SELECT origin FROM groups WHERE object_id = %s "
                     "AND group_key = %s", (obj_id, group_key))

@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""Eine eingehende Freigabe: die Seite des Partners (RFC-0145 Stufe 2,
+oaap.data.twin 0.18 §2.30) -- gegen eine echte PostgreSQL.
+
+Anbieter `sh` (Bestand wie in test_twin_share.py: Kunde Muster mit Standorten
+und Räumen, daneben der Köder Kunde Köder mit denselben Typen, eine Dublette,
+ein personenbezogenes Feld, eine zweite Gruppe), Partner `pa`. Der Abholer
+(`twin_share_in`, im Dienst `hooks`) liest die echte Tür `/twin/v1` des
+Anbieters -- der Abruf ist nachgebaut, die Antworten kommen aus dem Zwilling.
+
+Festgehalten wird:
+
+- das Modell der Freigabe: nur ihre Gruppe, kein personenbezogenes Feld;
+- die Erstladung: genau der Teilbaum als Kopie unter `share:muster`, mit den
+  Beziehungen, Typen des Partners `t.pa.Muster…`, kein Köder, kein Feld
+  `contact`; ein zweites Lesen schreibt nichts;
+- eine Änderung beim Anbieter kommt an, eine am Köder nicht;
+- Austritt (`share.left`) markiert, die Beziehung endet in der Kopie;
+  Wiedereintritt nimmt die Marke weg;
+- die Kopie ist schreibgeschützt (Gruppe, Status, Zusammenführen);
+- die Klingel: angemeldet beim Anbieter, eine passende Signatur lässt lesen,
+  eine falsche nicht;
+- Widerruf: 401 beim nächsten Lesen -> abgelehnt, nichts weiter gelesen; auf
+  Wunsch erneut;
+- keine Antwort nennt den Schlüssel;
+- die Kopplungsart twin-share (Ticket) und die Tabellen.
+
+Aufruf: TS_DSN=... python3 test/test_twin_share_in.py   (im Linux-Runner)
+"""
+import datetime
+import json
+import os
+import sys
+import tempfile
+import time
+import uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "platform", "services", "twin"))
+sys.path.insert(0, os.path.join(HERE, "..", "platform", "services"))
+sys.path.insert(0, os.path.join(HERE, "..", "platform"))
+os.environ.setdefault("OAAP_DATA_DIR", tempfile.mkdtemp(prefix="oaap-twin-share-in-"))
+os.environ["INTERNAL_API_KEY"] = "share-in-test-key"
+
+fails = 0
+FAILED = []
+
+
+def ok(label, cond, detail=""):
+    global fails
+    fails += not cond
+    if not cond:
+        FAILED.append(f"{label}  -- {str(detail)[:300]}")
+    print(f"{'PASS' if cond else 'FAIL'}  {label}"
+          + ("" if cond or detail == "" else f"  -- {str(detail)[:900]}"))
+
+
+DSN = os.environ.get("TS_DSN", "")
+if not DSN:
+    print("SKIP  TS_DSN fehlt -- braucht eine echte PostgreSQL (bash test/runner/run.sh)")
+    sys.exit(2)
+try:
+    import flask  # noqa: F401
+    import psycopg2
+    import psycopg2.extras
+except ImportError as exc:
+    print(f"SKIP  {exc}")
+    sys.exit(2)
+
+import appctl as a                  # noqa: E402
+import app as twin                  # noqa: E402
+import coupling                     # noqa: E402
+import hooks                        # noqa: E402
+import twin_share_in as tsin        # noqa: E402
+import twin_status as tst           # noqa: E402
+import twin_write as tw             # noqa: E402
+
+# ------------------------------------------------------------ the database
+DDL = []
+real = a._store_psql
+a._store_psql = lambda sql, *x, **k: DDL.append(sql) or type("R", (), {"stdout": "", "returncode": 0})()
+a._model_ensure_schema()
+a._twin_ensure_tables("twin_sh")
+a._twin_ensure_tables("twin_pa")
+a._store_psql = real
+ok("Tabellen: share_in und share_in_left in jedem Zwilling",
+   any("share_in (" in s for s in DDL) and any("share_in_left (" in s for s in DDL))
+admin = psycopg2.connect(DSN)
+admin.autocommit = True
+with admin.cursor() as cur:
+    for sch in ("oaap_model", "twin_sh", "twin_pa"):
+        cur.execute(f'DROP SCHEMA IF EXISTS "{sch}" CASCADE')
+    cur.execute('CREATE SCHEMA "twin_sh"')
+    cur.execute('CREATE SCHEMA "twin_pa"')
+    for role in ("twin_sh", "twin_pa"):
+        cur.execute(f"""DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}')
+                       THEN CREATE ROLE "{role}" LOGIN; END IF; END $$""")
+    for sql in DDL:
+        cur.execute(sql)
+
+
+def q(sql, *args):
+    with admin.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(sql, args)
+        try:
+            return cur.fetchall()
+        except psycopg2.ProgrammingError:
+            return None
+
+
+def typ(key, kind, d):
+    q("INSERT INTO oaap_model.type_definitions (key, kind, origin, package, version, definition) "
+      "VALUES (%s, %s, 'app:bestand', 'bestand', '1.0.0', %s)", key, kind, json.dumps(d))
+    q("INSERT INTO oaap_model.activations (tenant_id, type_key) VALUES ('sh', %s)", key)
+
+
+# the provider's model as an app writes it: one group on every type, a
+# relation without from/to -- the replica's keys are per type and pair
+for k in ("Account", "Site", "Room", "Article"):
+    typ(k, "object_types", {"key": k, "title": k})
+typ("art", "attribute_types", {"key": "art", "value_type": "text"})
+typ("contact", "attribute_types", {"key": "contact", "value_type": "text", "personal": True})
+typ("price", "attribute_types", {"key": "price", "value_type": "decimal"})
+typ("stock.loc", "group_types", {"key": "stock.loc", "attributes": ["art", "contact"],
+                                 "relations": ["hasPart"]})
+typ("stock.price", "group_types", {"key": "stock.price", "attributes": ["price"]})
+typ("hasPart", "relation_types", {"key": "hasPart"})
+
+NOW = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+T0 = NOW - datetime.timedelta(days=30)
+TODAY = NOW.date()
+IDS = {}
+G = "stock.loc"
+
+
+def ev(kind, label, ago=60, group=G):
+    q("INSERT INTO twin_sh.events (recorded_at, kind, object_id, group_key, origin) "
+      "VALUES (%s, %s, %s, %s, 'app:bestand')",
+      datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=ago),
+      kind, IDS[label], group)
+
+
+def obj(label, type_key, title, art=None, contact=None):
+    i = str(uuid.uuid4())
+    IDS[label] = i
+    q("INSERT INTO twin_sh.objects (id, type_key, title, owner_origin, recorded_at, recorded_by) "
+      "VALUES (%s, %s, %s, 'app:bestand', %s, 'bestand')", i, type_key, title, T0)
+    for g in (G, "stock.price"):
+        q("INSERT INTO twin_sh.groups (object_id, group_key, origin, created_at, created_by) "
+          "VALUES (%s, %s, 'app:bestand', %s, 'bestand')", i, g, T0)
+    for g, k, v in ((G, "art", art or type_key), (G, "contact", contact), ("stock.price", "price", 9.5)):
+        if v is not None:
+            q("INSERT INTO twin_sh.attributes (object_id, group_key, attr_key, value, recorded_at, "
+              "recorded_by) VALUES (%s, %s, %s, %s, %s, 'bestand')", i, g, k, json.dumps(v), T0)
+    ev("object.created", label, ago=3600)
+    return i
+
+
+def rel(src, key, dst, valid_from=None, valid_to=None):
+    rows = q("INSERT INTO twin_sh.relations (object_id, group_key, rel_key, target_id, valid_from, "
+             "valid_to, recorded_at, recorded_by) VALUES (%s, %s, %s, %s, %s, %s, %s, 'bestand') "
+             "RETURNING id", IDS[src], G, key, IDS[dst], valid_from, valid_to, T0)
+    return rows[0]["id"]
+
+
+def set_art(label, value, ago=30):
+    cur_ = q("SELECT id FROM twin_sh.attributes WHERE object_id = %s AND group_key = %s AND "
+             "attr_key = 'art' AND superseded_by IS NULL", IDS[label], G)
+    new = q("INSERT INTO twin_sh.attributes (object_id, group_key, attr_key, value, recorded_by) "
+            "VALUES (%s, %s, 'art', %s, 'bestand') RETURNING id", IDS[label], G,
+            json.dumps(value))[0]["id"]
+    if cur_:
+        q("UPDATE twin_sh.attributes SET superseded_by = %s WHERE id = %s", new, cur_[0]["id"])
+    ev("group.written", label, ago=ago)
+
+
+obj("A", "Account", "Kunde Muster", contact="Frau Muster")
+obj("A1", "Site", "Standort Nord")
+obj("A2", "Site", "Standort Süd")
+obj("A1r1", "Room", "Raum N1")
+obj("A1r2", "Room", "Raum N2")
+obj("A2r1", "Room", "Raum S1")
+obj("B", "Account", "Kunde Köder", contact="Herr Köder")
+obj("B1", "Site", "Köder-Standort")
+obj("B1r1", "Room", "Köder-Raum")
+obj("DUP", "Site", "Standort Nord (Dublette)")
+obj("DUPr", "Room", "Raum aus der Dublette")
+rel("A", "hasPart", "A1")
+REL_A_A2 = rel("A", "hasPart", "A2")
+rel("A1", "hasPart", "A1r1")
+rel("A1", "hasPart", "A1r2")
+rel("A2", "hasPart", "A2r1")
+rel("B", "hasPart", "B1")
+rel("B1", "hasPart", "B1r1")
+rel("DUP", "hasPart", "DUPr")
+q("INSERT INTO twin_sh.aliases (alias_id, canonical_id, merged_at, merged_by) "
+  "VALUES (%s, %s, %s, 'jo')", IDS["DUP"], IDS["A1"], T0)
+SCOPE = {IDS[k] for k in ("A", "A1", "A2", "A1r1", "A1r2", "A2r1", "DUPr")}
+BAIT_TITLES = ("Kunde Köder", "Köder-Standort", "Köder-Raum", "Herr Köder")
+
+# ------------------------------------------------------------- the provider's twin
+APPS = os.path.join(os.environ["OAAP_DATA_DIR"], "platform-apps")
+os.makedirs(APPS, exist_ok=True)
+twin.REGISTRY_FILE = os.path.join(APPS, "registry.json")
+twin.CLIENTS_FILE = os.path.join(APPS, "twin-clients.json")
+twin.READERS_FILE = os.path.join(APPS, "twin-readers.json")
+with open(twin.REGISTRY_FILE, "w") as f:
+    json.dump({"instances": {}}, f)
+READS = ["Account", "Site", "Room"]
+CLIENTS = {"clients": {
+    "muster": {"tenant": "sh", "reads": READS,
+               "share": {"root": IDS["A"], "relations": ["hasPart"], "groups": [G]}},
+    "alles": {"tenant": "sh", "reads": READS}}}
+with open(twin.CLIENTS_FILE, "w") as f:
+    json.dump(CLIENTS, f)
+
+
+def get_conn(tid):
+    return psycopg2.connect(DSN, options=f"-c search_path=twin_{tid}",
+                            cursor_factory=psycopg2.extras.RealDictCursor)
+
+
+twin.get_conn = get_conn
+client = twin.app.test_client()
+
+# ------------------------------------------------------------- the model
+rv = client.get("/twin/v1/model", headers={"X-OAAP-User": "client:muster"})
+m = rv.get_json() or {}
+ok("model der Freigabe: die drei Typen", rv.status_code == 200
+   and [t["key"] for t in m.get("types", [])] == ["Account", "Room", "Site"], m)
+ok("model der Freigabe: nur ihre Gruppe, ohne das personenbezogene Feld",
+   set(m.get("groups", {})) == {G}
+   and [x["key"] for x in m["groups"][G]["attributes"]] == ["art"], m.get("groups"))
+ok("model: die Beziehung hasPart", "hasPart" in m.get("relations", {}), m.get("relations"))
+rv = client.get("/twin/v1/model", headers={"X-OAAP-User": "client:alles"})
+m2 = rv.get_json() or {}
+ok("model ohne Freigabe: beide Gruppen, contact als personal markiert",
+   set(m2.get("groups", {})) == {G, "stock.price"}
+   and any(x["key"] == "contact" and x.get("personal") for x in m2["groups"][G]["attributes"]),
+   m2.get("groups"))
+
+# ------------------------------------------------------------- the partner
+ADDRESS = "https://s0.anbieter.example"
+KEY = {"valid": "oaapk_test_" + uuid.uuid4().hex}
+CALLS = []
+
+
+def fetch(method, url, key, body=None, ca=None):
+    """The provider's door as the network would answer: the bearer key
+    decides, the twin answers as the share's client."""
+    CALLS.append((method, url.split("?")[0]))
+    assert url.startswith(ADDRESS + "/twin/v1/"), url
+    if key != KEY["valid"]:
+        return 401, {"error": "the key is not valid"}
+    path = url[len(ADDRESS):]
+    h = {"X-OAAP-User": "client:muster"}
+    rv_ = client.post(path, json=body, headers=h) if method == "POST" else client.get(path, headers=h)
+    try:
+        return rv_.status_code, rv_.get_json()
+    except Exception:          # noqa: BLE001
+        return rv_.status_code, None
+
+
+pa = get_conn("pa")
+with pa:
+    rec = tsin.add(pa, "muster", ADDRESS, "client:muster",
+                   {"root_title": "Kunde Muster", "types": READS}, KEY["valid"], {},
+                   "https://pa.partner.example/twin/v1/inbound/share/pa", "ta")
+IID = rec["id"]
+ok("eingehende Freigabe angelegt, ohne Schlüssel in der Antwort",
+   rec["state"] == "new" and KEY["valid"] not in json.dumps(rec), rec)
+with pa:
+    try:
+        tsin.add(pa, "muster", ADDRESS, "client:muster", {}, KEY["valid"], {}, "", "ta")
+        dup = ""
+    except ValueError as e:
+        dup = str(e)
+ok("derselbe Name zweimal: abgewiesen", "gibt es schon" in dup, dup)
+with pa:
+    try:
+        tsin.add(pa, "x", ADDRESS, "client:muster", {}, KEY["valid"], {}, "", "ta")
+        bad = ""
+    except ValueError as e:
+        bad = str(e)
+ok("ein Name aus einem Zeichen: abgewiesen", "2 bis 20" in bad, bad)
+
+
+def run():
+    with pa:
+        return dict(tsin.run(pa, "pa", "pa", fetch, poll_s=900))
+
+
+def replica():
+    """{provider id: (type, title, {attr: value})} of the replica now."""
+    rows = q("SELECT s.source_key, o.type_key, o.title, o.id FROM twin_pa.source_keys s "
+             "JOIN twin_pa.objects o ON o.id = s.object_id WHERE s.origin = 'share:muster'")
+    out = {}
+    for r in rows:
+        at = q("SELECT attr_key, value FROM twin_pa.current_attributes WHERE object_id = %s",
+               r["id"])
+        out[r["source_key"]] = (r["type_key"], r["title"], {x["attr_key"]: x["value"] for x in at})
+    return out
+
+
+def edges():
+    rows = q("SELECT so.source_key AS s, r.rel_key, st.source_key AS t FROM twin_pa.current_relations r "
+             "JOIN twin_pa.source_keys so ON so.object_id = r.object_id AND so.origin = 'share:muster' "
+             "JOIN twin_pa.source_keys st ON st.object_id = r.target_id AND st.origin = 'share:muster' "
+             "WHERE r.valid_to IS NULL OR r.valid_to > current_date")
+    return {(r["s"], r["rel_key"], r["t"]) for r in rows}
+
+
+def mark_due():
+    q("UPDATE twin_pa.share_in SET next_at = now() WHERE id = %s", IID)
+
+
+def state():
+    return q("SELECT * FROM twin_pa.share_in WHERE id = %s", IID)[0]
+
+
+t0 = time.time()
+word = run().get(IID)
+took = time.time() - t0
+rep = replica()
+ok("Erstladung: geladen", word == "loaded 7", (word, state()["last_error"]))
+ok("Erstladung: genau der Teilbaum", set(rep) == SCOPE, sorted(set(rep) ^ SCOPE))
+ok("Erstladung: kein Köder", not any(t in json.dumps(rep, ensure_ascii=False) for t in BAIT_TITLES),
+   rep)
+ok("Erstladung: kein personenbezogenes Feld, keine fremde Gruppe",
+   all(set(v[2]) <= {"art"} for v in rep.values()) and rep[IDS["A1"]][2].get("art") == "Site", rep)
+ok("Erstladung: Typen des Partners t.pa.Muster…",
+   {v[0] for v in rep.values()} == {"t.pa.MusterAccount", "t.pa.MusterSite", "t.pa.MusterRoom"},
+   {v[0] for v in rep.values()})
+E = edges()
+want = {(IDS["A"], "spamusterAccountHasPartSite", IDS["A1"]),
+        (IDS["A"], "spamusterAccountHasPartSite", IDS["A2"]),
+        (IDS["A1"], "spamusterSiteHasPartRoom", IDS["A1r1"]),
+        (IDS["A1"], "spamusterSiteHasPartRoom", IDS["A1r2"]),
+        (IDS["A1"], "spamusterSiteHasPartRoom", IDS["DUPr"]),
+        (IDS["A2"], "spamusterSiteHasPartRoom", IDS["A2r1"])}
+ok("Erstladung: die Beziehungen je Typenpaar (auch der Raum der Dublette hängt an Nord)",
+   E == want, sorted(E ^ want))
+g = {r["key"] for r in q("SELECT key FROM oaap_model.type_definitions WHERE origin = 'tenant:pa' "
+                         "AND kind = 'group_types'")}
+ok("Erstladung: Gruppen je Typ (eine Gruppe des Anbieters auf drei Typen)",
+   g == {"spamuster.account.stock.loc", "spamuster.site.stock.loc", "spamuster.room.stock.loc"}, g)
+ok("Erstladung: Marke und Zustand", state()["state"] == "live" and state()["cursor"]
+   and state()["objects"] == 7, dict(state(), key="…", bell_secret="…"))
+print(f"      (Erstladung von 7 Objekten: {took:.2f} s)")
+
+n_rows = q("SELECT count(*) AS n FROM twin_pa.attributes")[0]["n"] + \
+    q("SELECT count(*) AS n FROM twin_pa.relations")[0]["n"]
+mark_due()
+word = run().get(IID)
+n_rows2 = q("SELECT count(*) AS n FROM twin_pa.attributes")[0]["n"] + \
+    q("SELECT count(*) AS n FROM twin_pa.relations")[0]["n"]
+ok("ohne Änderung: nichts gelesen, nichts geschrieben", word == "nothing" and n_rows == n_rows2,
+   (word, n_rows, n_rows2))
+ok("ohne Klingel und vor 15 Minuten: nicht fällig", run().get(IID) is None)
+
+# ------------------------------------------------------------- the doorbell
+hook = q("SELECT * FROM twin_sh.webhooks WHERE principal = 'client:muster'")
+ok("Klingel beim Anbieter angemeldet (ein Webhook der Freigabe auf die Klingel des Partners)",
+   len(hook) == 1 and hook[0]["url"] == f"https://pa.partner.example/twin/v1/inbound/share/pa/{IID}"
+   and state()["bell_secret"] == hook[0]["secret"], hook)
+body = b'{"hook":1,"events":[]}'
+with pa:
+    wrong = tsin.ring(pa, IID, hooks.sign("falsch", int(time.time()), body), body, hooks.verify)
+ok("Klingel mit falscher Signatur: nichts", wrong is False and state()["rung_at"] is None)
+with pa:
+    right = tsin.ring(pa, IID, hooks.sign(state()["bell_secret"], int(time.time()), body), body,
+                      hooks.verify)
+ok("Klingel mit passender Signatur: fällig", right is True and run().get(IID) == "nothing")
+rv = client.post("/twin/v1/inbound/share/kein-mandant/1", data=b"{}")
+ok("Klingel-Route: ein falscher Mandant ist 404", rv.status_code == 404, rv.status_code)
+
+# ------------------------------------------------------------- a change, the bait
+set_art("A1r1", "Lager")
+set_art("B1", "Köder geändert")
+mark_due()
+word = run().get(IID)
+rep = replica()
+ok("eine Änderung beim Anbieter kommt an", word.startswith("read")
+   and rep[IDS["A1r1"]][2].get("art") == "Lager", (word, rep.get(IDS["A1r1"])))
+ok("die Änderung am Köder nicht", not any(t in json.dumps(rep, ensure_ascii=False)
+                                          for t in BAIT_TITLES + ("Köder geändert",)), rep)
+
+# ------------------------------------------------------------- leaving, entering
+q("UPDATE twin_sh.relations SET valid_to = %s WHERE id = %s", TODAY, REL_A_A2)
+ev("group.written", "A", ago=20)
+mark_due()
+word = run().get(IID)
+left = {r["provider_id"] for r in q("SELECT provider_id::text FROM twin_pa.share_in_left "
+                                    "WHERE share_in = %s", IID)}
+E = edges()
+ok("Austritt: Süd und sein Raum markiert", left == {IDS["A2"], IDS["A2r1"]}, (word, left))
+ok("Austritt: die Beziehung Kunde -> Süd endet in der Kopie, die Objekte bleiben",
+   (IDS["A"], "spamusterAccountHasPartSite", IDS["A2"]) not in E and IDS["A2"] in replica(), E)
+ok("Austritt: gezählt", state()["objects"] == 5 and state()["left_count"] == 2,
+   (state()["objects"], state()["left_count"]))
+back = q("INSERT INTO twin_sh.relations (object_id, group_key, rel_key, target_id, valid_from, "
+         "recorded_at, recorded_by) VALUES (%s, %s, 'hasPart', %s, %s, now(), 'bestand') "
+         "RETURNING id", IDS["A"], G, IDS["A2"], TODAY)[0]["id"]
+q("UPDATE twin_sh.relations SET superseded_by = %s WHERE id = %s", back, REL_A_A2)
+ev("group.written", "A", ago=10)
+mark_due()
+word = run().get(IID)
+left = q("SELECT provider_id FROM twin_pa.share_in_left WHERE share_in = %s", IID)
+ok("Wiedereintritt: Marke weg, Beziehung wieder da",
+   not left and (IDS["A"], "spamusterAccountHasPartSite", IDS["A2"]) in edges()
+   and state()["objects"] == 7, (word, left))
+
+# ------------------------------------------------------------- read-only
+oid = q("SELECT object_id FROM twin_pa.source_keys WHERE origin = 'share:muster' AND source_key = %s",
+        IDS["A1"])[0]["object_id"]
+oid = str(oid)
+gkey = "spamuster.site.stock.loc"
+for who in ("person:jo", "client:fremd", "app:bestand"):
+    with pa:
+        try:
+            tw.write_group(pa, oid, gkey, who, who, {"attributes": {"art": "x"}})
+            why = ""
+        except tw.Refused as e:
+            why = str(e)
+    ok(f"Kopie schreibgeschützt: {who} schreibt keine Gruppe", "read-only copy" in why, why)
+with pa:
+    try:
+        tw.write_group(pa, oid, "fremd.gruppe", "person:jo", "jo", {"attributes": {}})
+        why = ""
+    except tw.Refused as e:
+        why = str(e)
+ok("Kopie schreibgeschützt: auch keine neue Gruppe", "read-only copy" in why, why)
+with pa:
+    try:
+        tst.change(pa, oid, "t.pa.MusterSite", "share:muster", "aus", None, "person:jo", "jo",
+                   ["persons"])
+        why = ""
+    except tw.Refused as e:
+        why = str(e)
+ok("Kopie schreibgeschützt: kein Status", "read-only copy" in why, why)
+ok("Kopie: der Abholer selbst darf", tw.replica_owner("share:muster", "share:muster") == "")
+own = str(uuid.uuid4())
+q("INSERT INTO twin_pa.objects (id, type_key, title, owner_origin, recorded_by) "
+  "VALUES (%s, 't.pa.Eigen', 'eigenes Objekt', 'person:jo', 'jo')", own)
+rv = client.post("/internal/twin/merge", json={"keep": own, "drop": oid}, headers={
+    "X-OAAP-Internal-Key": "share-in-test-key", "X-OAAP-Person-User": "ta",
+    "X-OAAP-Person-Tenant": "pa", "X-OAAP-Person-Roles": "tenant_admin"})
+ok("Kopie schreibgeschützt: nicht zusammenführbar", rv.status_code == 409
+   and "read-only copy" in rv.get_data(as_text=True), (rv.status_code, rv.get_data(as_text=True)[:200]))
+
+# ------------------------------------------------------------- revocation
+KEY["valid"] = "oaapk_neu_" + uuid.uuid4().hex          # the provider revoked the old key
+set_art("A1r2", "nach dem Widerruf", ago=8)
+mark_due()
+word = run().get(IID)
+ok("Widerruf: das nächste Lesen wird abgelehnt", word == "refused" and state()["state"] == "refused"
+   and "lehnt das Lesen ab" in (state()["last_error"] or ""), (word, state()["last_error"]))
+ok("Widerruf: nichts von danach in der Kopie",
+   replica()[IDS["A1r2"]][2].get("art") != "nach dem Widerruf")
+mark_due()
+ok("abgelehnt: nicht mehr fällig", run().get(IID) is None)
+with pa:
+    tsin.again(pa, IID)
+ok("erneut lesen: wieder fällig (und wieder abgelehnt, solange der Schlüssel nicht gilt)",
+   run().get(IID) == "refused")
+
+# ------------------------------------------------------------- the tenant admin's view
+H = {"X-OAAP-Internal-Key": "share-in-test-key", "X-OAAP-Person-User": "ta",
+     "X-OAAP-Person-Tenant": "pa", "X-OAAP-Person-Roles": "tenant_admin"}
+rv = client.get("/internal/twin/incoming", headers=H)
+txt = rv.get_data(as_text=True)
+ok("Übersicht: die eingehende Freigabe ohne Schlüssel und Klingel-Geheimnis",
+   rv.status_code == 200 and '"muster"' in txt and "oaapk_" not in txt
+   and "whsec_" not in txt, txt[:300])
+rv = client.get("/internal/twin/incoming", headers=dict(H, **{"X-OAAP-Person-Roles": "user"}))
+ok("Übersicht: nur für tenant_admin", rv.status_code == 403, rv.status_code)
+rv = client.post("/internal/twin/incoming", headers=H, json={
+    "label": "zweite", "address": ADDRESS, "principal": "client:x", "summary": {},
+    "key": "oaapk_y", "bell_base": "https://pa.partner.example/twin/v1/inbound/share/pa"})
+ok("Übernahme durch das Portal: 201, ohne Schlüssel in der Antwort",
+   rv.status_code == 201 and "oaapk_y" not in rv.get_data(as_text=True)
+   and rv.get_json()["incoming"]["label"] == "zweite", rv.get_data(as_text=True)[:300])
+
+# ------------------------------------------------------------- the ticket
+tk = coupling.share_ticket({"address": ADDRESS, "label": "Freigabe client:muster",
+                            "principal": "client:muster", "redeem": ADDRESS + "/platform/couple/redeem",
+                            "until": "2026-12-07T10:00:00Z", "key_days": 365,
+                            "share": {"root_title": "Kunde Muster", "types": READS}}, "c1_" + "x" * 43)
+back_ = coupling.decode(coupling.encode(tk))
+ok("Ticket twin-share: Art, Zwilling, was geteilt wird, kein Browser-Link",
+   back_["kind"] == "twin-share" and back_["twin"] == ADDRESS + "/twin/v1"
+   and back_["share"]["root_title"] == "Kunde Muster" and "links" not in back_, back_)
+ok("Kopplungsarten: twin-share bekannt", "twin-share" in coupling.KINDS
+   and "twin-share" in coupling.KEY_KINDS)
+print(f"      (Aufrufe beim Anbieter: {len(CALLS)})")
+
+pa.close()
+print(f"\n{'OK' if not fails else 'FEHLER'}: {fails} Fehler")
+for f_ in FAILED:
+    print("  -", f_)
+sys.exit(1 if fails else 0)
