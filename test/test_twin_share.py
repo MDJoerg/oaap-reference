@@ -28,6 +28,7 @@ Aufruf: TS_DSN=... python3 test/test_twin_share.py   (im Linux-Runner)
 import datetime
 import json
 import os
+import re
 import sys
 import tempfile
 import uuid
@@ -412,6 +413,17 @@ rv = client.get("/internal/twin/shares", headers={
     "X-OAAP-Internal-Key": "share-test-key", "X-OAAP-Person-User": "u",
     "X-OAAP-Person-Tenant": "sh", "X-OAAP-Person-Roles": "user"})
 ok("Übersicht: nur für tenant_admin", rv.status_code == 403, rv.status_code)
+
+# ------------------------------------------------------------- the image
+# 0.1.461 first went to oaap-test without twin_share.py in the image: twin and
+# hooks restarted on ModuleNotFoundError. The Dockerfile names every file, so
+# every module of the service must be named there.
+TWIN_DIR = os.path.join(HERE, "..", "platform", "services", "twin")
+dock = open(os.path.join(TWIN_DIR, "Dockerfile"), encoding="utf-8").read()
+copied = set(re.findall(r"[A-Za-z0-9_]+\.py", " ".join(
+    line for line in dock.splitlines() if not line.lstrip().startswith("#"))))
+missing = sorted(f for f in os.listdir(TWIN_DIR) if f.endswith(".py") and f not in copied)
+ok("Dockerfile des Zwillings kopiert jedes Modul (twin_share.py eingeschlossen)", not missing, missing)
 
 print(f"\n{'OK' if not fails else 'FEHLER'}: {fails} Fehler")
 for f_ in FAILED:
