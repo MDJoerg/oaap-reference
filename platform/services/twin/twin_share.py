@@ -12,8 +12,9 @@ at the moment, and of a listed type (RFC-0145 §3).
 bait (an object of another customer under the same types) is never named.
 
 For the present the scope is kept in `share_members` and recomputed only
-when an event of one of the share's types came after the last check; a read
-for a moment in the past walks the tree again (`walk`). When an object
+when an event of one of the share's types came after the last check
+(`walk`, level by level); a read for a moment in the past builds the scope
+from the relations as recorded then (`walk_past`). When an object
 drops out of the scope or comes back, `share_feed` keeps `share.left` /
 `share.entered` at the position of the event id it was found after, so
 the feed answers them in order, again on a second read (at least once).
@@ -71,6 +72,28 @@ def walk(conn, share, day=None):
                 keep.add(child)
                 nxt.append(child)
         level = nxt
+    return keep
+
+
+def walk_past(conn, share, at):
+    """The scope at the moment `at` (a datetime), from the relations as they
+    were recorded then -- the snapshot every read builds (twin_read), so a
+    relation ended and written again since is seen as it was."""
+    if share.get("ended"):
+        return set()
+    import twin_read as tr
+    snap = tr.Snapshot(conn, share["types"], at)
+    root = snap.canonical(share["root"])
+    if root not in snap.objects:
+        return set()
+    kids = {}
+    for src, key, dst, _group in snap.edges():
+        if key in share["relations"]:
+            kids.setdefault(src, []).append(dst)
+    keep, level = {root}, [root]
+    while level:
+        level = [c for p in level for c in kids.get(p, ()) if c not in keep]
+        keep.update(level)
     return keep
 
 
@@ -143,7 +166,7 @@ def scope(conn, share, at=None):
     """The scope at the moment `at` (a datetime) or now."""
     if at is None:
         return current(conn, share)
-    return walk(conn, share, at.date())
+    return walk_past(conn, share, at)
 
 
 def in_share(conn, share, ids, at=None):

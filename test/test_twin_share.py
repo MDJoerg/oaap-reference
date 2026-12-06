@@ -350,14 +350,25 @@ st, b = get("/twin/v1/changes", who="client:zweite", since="0", limit="1000")
 ok("eine zweite Freigabe sieht die Einträge der ersten nicht",
    not any(c["kind"].startswith("share.") for c in b["changes"]), b)
 
-# Süd comes back
-q("UPDATE twin_sh.relations SET valid_to = NULL WHERE id = %s", REL_A_A2)
+# Süd comes back -- as the twin writes it: a new row valid from today that
+# supersedes the ended one (so the current version alone forgets yesterday)
+back = q("INSERT INTO twin_sh.relations (object_id, group_key, rel_key, target_id, valid_from, "
+         "recorded_at, recorded_by) VALUES (%s, %s, 'hasPart', %s, %s, now(), 'bestand') "
+         "RETURNING id", IDS["A"], G, IDS["A2"], TODAY)[0]["id"]
+q("UPDATE twin_sh.relations SET superseded_by = %s WHERE id = %s", back, REL_A_A2)
 ev("group.written", "A", ago=10)
 st, b = get("/twin/v1/changes", since=str(CUR2))
 ent = [c for c in b["changes"] if c["kind"] == "share.entered"]
 ok("share.entered für Süd und den Raum darunter",
    {c["object"].rsplit(":", 1)[-1] for c in ent} == {IDS["A2"], IDS["A2r1"]}, b["changes"])
 no_bait("changes beim Wiedereintritt", b)
+st, b = get("/twin/v1/export", at=str(YESTERDAY))
+ok("export für gestern nach dem Wiedereintritt: Süd war gestern dabei (die Beziehung, wie sie damals "
+   "aufgezeichnet war)", st == 200 and IDS["A2"] in ids_of(b["nodes"]) and IDS["A2r1"] in ids_of(b["nodes"]),
+   (st, b if st != 200 else sorted(SCOPE - ids_of(b["nodes"]))))
+st, b2 = get("/twin/v1/export", who="client:alles", at=str(YESTERDAY))
+ok("... dieselbe Kante wie ohne Freigabe", st == 200 and any(
+    e["source"].endswith(IDS["A"]) and e["target"].endswith(IDS["A2"]) for e in b2["edges"]), b2)
 
 # ------------------------------------------------------------- the doorbell
 q("INSERT INTO twin_sh.webhooks (principal, url, secret, cursor) "
