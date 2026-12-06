@@ -261,7 +261,25 @@ def fetch(method, url, key, body=None, ca=None):
         return rv_.status_code, None
 
 
+# the partner's replica is written as the partner's own role with the grants
+# appctl gives it (its schema, SELECT on the registry, INSERT -- never UPDATE --
+# on type_definitions/activations): a superuser would hide a missing grant
+with admin.cursor() as cur:
+    cur.execute('ALTER SCHEMA "twin_pa" OWNER TO "twin_pa"')
+    cur.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'twin_pa'")
+    for (tb,) in cur.fetchall():
+        cur.execute(f'ALTER TABLE "twin_pa"."{tb}" OWNER TO "twin_pa"')
+    cur.execute("SELECT sequencename FROM pg_sequences WHERE schemaname = 'twin_pa'")
+    for (sq,) in cur.fetchall():
+        cur.execute(f'ALTER SEQUENCE "twin_pa"."{sq}" OWNER TO "twin_pa"')
+    cur.execute('GRANT USAGE ON SCHEMA oaap_model TO "twin_pa"; '
+                'GRANT SELECT ON ALL TABLES IN SCHEMA oaap_model TO "twin_pa"; '
+                'GRANT INSERT ON oaap_model.type_definitions, oaap_model.activations '
+                'TO "twin_pa"')
 pa = get_conn("pa")
+with pa.cursor() as cur:
+    cur.execute('SET ROLE "twin_pa"')
+pa.commit()
 with pa:
     rec = tsin.add(pa, "muster", ADDRESS, "client:muster",
                    {"root_title": "Kunde Muster", "types": READS}, KEY["valid"], {},
@@ -463,6 +481,43 @@ with pa:
     tsin.again(pa, IID)
 ok("erneut lesen: wieder fällig (und wieder abgelehnt, solange der Schlüssel nicht gilt)",
    run().get(IID) == "refused")
+
+# ------------------------------------------------------------- registry only grows by INSERT
+import copy  # noqa: E402
+grown = copy.deepcopy(m)
+gk0 = next(iter(grown["groups"]))
+grown["groups"][gk0]["attributes"] = list(grown["groups"][gk0]["attributes"]) + [
+    {"key": "neuesFeld", "title": "Neu", "value_type": "text"}]
+try:
+    with pa:
+        tsin.apply_model(pa, "pa", "pa", "muster", grown, {(t["key"], gk0) for t in grown["types"]})
+    ok("gewachsene Gruppe: ein Satz statt UPDATE", False, "kein Fehler")
+except RuntimeError as e:
+    ok("gewachsene Gruppe: ein Satz statt UPDATE (die Rolle darf nur einfügen)",
+       "erweitert" in str(e) and "neuesFeld" in str(e), str(e))
+except psycopg2.Error as e:
+    pa.rollback()
+    ok("gewachsene Gruppe: ein Satz statt UPDATE", False, str(e)[:200])
+
+
+class _Boom:
+    def __call__(self, *a, **k):
+        raise psycopg2.errors.InsufficientPrivilege("permission denied (Probe)")
+
+
+real_load = tsin.load
+tsin.load = _Boom()
+with pa:
+    pa.cursor().execute("UPDATE share_in SET cursor = NULL, state = 'live', next_at = NULL, "
+                        "key = %s WHERE id = %s", (KEY["valid"], IID))
+try:
+    word = run().get(IID)
+    ok("Datenbankfehler beim Laden: 'failed' und der Satz in last_error, kein Absturz",
+       word == "failed" and "Probe" in (state().get("last_error") or ""), (word, state()))
+except psycopg2.Error as e:
+    ok("Datenbankfehler beim Laden: kein Absturz", False, str(e)[:200])
+finally:
+    tsin.load = real_load
 
 # ------------------------------------------------------------- the tenant admin's view
 H = {"X-OAAP-Internal-Key": "share-in-test-key", "X-OAAP-Person-User": "ta",

@@ -36,6 +36,8 @@ import datetime
 import json
 import re
 
+import psycopg2
+
 import twin_sync as tsy
 import twin_write as tw
 
@@ -121,8 +123,11 @@ def _attrs(g):
 
 
 def apply_model(conn, tenant_id, tenant_label, label, model, groups_seen=(), rels_seen=()):
-    """Register the replica's types -> the names. Two passes: types with
-    their groups' attributes, then the relations (their targets exist)."""
+    """Register the replica's types -> the names. Two passes: the object
+    types, then each type's groups with their attributes AND relations in
+    one go (the relation targets exist by then). One go, because the
+    tenant's role may INSERT into the registry but never UPDATE it
+    (appctl's grant): a group is registered whole or not at all."""
     nm = names(tenant_label, label, model, groups_seen, rels_seen)
     who = origin(label)
     mine = set(nm["types"].values())
@@ -131,53 +136,59 @@ def apply_model(conn, tenant_id, tenant_label, label, model, groups_seen=(), rel
     def may(t):
         return t in mine
 
-    def group_doc(t, g, rels=()):
-        d = {"key": nm["groups"][f"{t}|{g}"], "title": mg[g].get("title") or g,
-             "attributes": _attrs(mg[g])}
-        if rels:
-            d["relations"] = list(rels)
-        return d
-
     for t in model.get("types") or []:
         tk = t["key"]
         body = {"object_type": {"key": prefix(label) + local(tk),
-                                "title": t.get("title") or local(tk)},
-                "groups": [group_doc(tk, k.split("|", 1)[1]) for k in nm["groups"]
-                           if k.split("|", 1)[0] == tk]}
+                                "title": t.get("title") or local(tk)}, "groups": []}
         if t.get("semantic_id"):
             body["object_type"]["semantic_id"] = t["semantic_id"]
         tsy.create_types(conn, tenant_id, tenant_label, who, body, may)
-    # relations: a provider relation goes into the replica group of its
-    # source type that lists it -- or, when no group of the type lists it,
-    # into the type's first replica group
+    # a provider relation goes into the replica group of its source type
+    # that lists it -- or, when no group of the type lists it, into the
+    # type's first replica group
+    nm["home"] = {}
     for t in model.get("types") or []:
         tk = t["key"]
         mine_g = [k.split("|", 1)[1] for k in nm["groups"] if k.split("|", 1)[0] == tk]
         if not mine_g:
             continue
-        per = {}
+        per = {g: [] for g in mine_g}
         for trip, rkey in nm["relations"].items():
             a, k, b = trip.split("|")
             if a != tk:
                 continue
             home = next((g for g in mine_g if k in (mg[g].get("relations") or [])), mine_g[0])
-            per.setdefault(home, []).append({"key": rkey, "to": nm["types"][b],
-                                             "title": mr[k].get("title") or k})
-        groups = [group_doc(tk, g, rels) for g, rels in sorted(per.items())]
-        if groups:
-            tsy.create_types(conn, tenant_id, tenant_label, who, {"on": nm["types"][tk],
-                                                                  "groups": groups}, may)
-    nm["home"] = {}
-    for t in model.get("types") or []:
-        tk = t["key"]
-        mine_g = [k.split("|", 1)[1] for k in nm["groups"] if k.split("|", 1)[0] == tk]
-        for trip in nm["relations"]:
-            a, k, _b = trip.split("|")
-            if a == tk and mine_g:
-                home = next((g for g in mine_g if k in (mg[g].get("relations") or [])),
-                            mine_g[0])
-                nm["home"][trip] = nm["groups"][f"{tk}|{home}"]
+            per[home].append({"key": rkey, "to": nm["types"][b],
+                              "title": mr[k].get("title") or k})
+            nm["home"][trip] = nm["groups"][f"{tk}|{home}"]
+        groups = []
+        for g in mine_g:
+            d = {"key": nm["groups"][f"{tk}|{g}"], "title": mg[g].get("title") or g,
+                 "attributes": _attrs(mg[g])}
+            if per[g]:
+                d["relations"] = per[g]
+            _no_growth(conn, d)
+            groups.append(d)
+        tsy.create_types(conn, tenant_id, tenant_label, who, {"on": nm["types"][tk],
+                                                              "groups": groups}, may)
     return nm
+
+
+def _no_growth(conn, d):
+    """A replica group registered earlier must already hold what the
+    provider's model now asks of it: the registry is not changed in place
+    (no UPDATE grant), so a grown group is a sentence for the admin."""
+    row, old = tsy._type_row(conn, d["key"])
+    if row is None:
+        return
+    more = [a["key"] for a in d.get("attributes") or [] if a["key"] not in
+            (old.get("attributes") or [])]
+    more += [r["key"] for r in d.get("relations") or [] if r["key"] not in
+             (old.get("relations") or [])]
+    if more:
+        raise RuntimeError(f"Der Anbieter hat die Gruppe {d['key']} erweitert "
+                           f"({', '.join(more)}) -- die Kopie kann ein registriertes Modell "
+                           "nicht ändern; bitte die Freigabe neu einlösen (neue Bezeichnung).")
 
 
 def door(conn, tenant_id, label, nm):
@@ -460,6 +471,7 @@ def step(conn, tenant_id, tenant_label, inc, fetch, poll_s=POLL_S):
     try:
         return _step(conn, tenant_id, tenant_label, inc, fetch, poll_s)
     finally:
+        conn.rollback()            # whatever _step left open; its own work is committed
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_unlock(hashtext(%s))", (f"share_in:{inc['id']}",))
         conn.commit()
@@ -491,7 +503,7 @@ def _step(conn, tenant_id, tenant_label, inc, fetch, poll_s):
                         "last_error = %s WHERE id = %s", (str(e)[:300], inc["id"]))
         conn.commit()
         return "refused"
-    except (tw.Refused, RuntimeError, OSError, ValueError) as e:
+    except (tw.Refused, RuntimeError, OSError, ValueError, psycopg2.Error) as e:
         conn.rollback()
         with conn.cursor() as cur:
             cur.execute("UPDATE share_in SET last_error = %s, next_at = now() + "
