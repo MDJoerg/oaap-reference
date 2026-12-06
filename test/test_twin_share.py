@@ -176,6 +176,15 @@ rel("A2", "servedBy", "B1")          # not a shared relation
 rel("A1", "hasPart", "X")            # a type the share does not read ends the way down
 rel("X", "hasPart", "XR")
 rel("DUP", "hasPart", "DUPr")
+# RFC-0145 §14: a stock written child -> parent (bestand's 'stockPartOf')
+obj("P", "Account", "Dienstleister-Wurzel")
+obj("C", "Account", "Kunde Rückwärts")
+obj("C1", "Site", "Standort R")
+obj("C1r", "Room", "Raum R1")
+rel("C", "stockPartOf", "P")         # upwards: must never be followed from C
+rel("C1", "stockPartOf", "C")
+rel("C1r", "stockPartOf", "C1")
+rel("B1", "stockPartOf", "B")        # the bait has the same shape
 q("INSERT INTO twin_sh.aliases (alias_id, canonical_id, merged_at, merged_by) "
   "VALUES (%s, %s, %s, 'jo')", IDS["DUP"], IDS["A1"], T0)
 BAIT = {IDS["B"], IDS["B1"], IDS["B1r1"]}
@@ -201,7 +210,14 @@ CLIENTS = {"clients": {
     # stage 3 (D3): a personal attribute by name with a reason; the old list form
     "persoenlich": {"tenant": "sh", "reads": READS, "share": dict(
         SHARE, personal={"contact": "Ansprechpartner des Kunden, Vertrag §3"})},
-    "altliste": {"tenant": "sh", "reads": READS, "share": dict(SHARE, personal=["contact"])}}}
+    "altliste": {"tenant": "sh", "reads": READS, "share": dict(SHARE, personal=["contact"])},
+    # §14: '^key' follows the relation backwards; a mixed share never climbs
+    "rueckwaerts": {"tenant": "sh", "reads": READS,
+                    "share": {"root": IDS["C"], "relations": ["^stockPartOf"]}},
+    "gemischt": {"tenant": "sh", "reads": READS,
+                 "share": {"root": IDS["C1"], "relations": ["hasPart", "^stockPartOf"]}},
+    "vorwaerts": {"tenant": "sh", "reads": READS,
+                  "share": {"root": IDS["C"], "relations": ["stockPartOf"]}}}}
 with open(twin.CLIENTS_FILE, "w") as f:
     json.dump(CLIENTS, f)
 
@@ -297,6 +313,26 @@ ok("Wurzel ist eine Dublette: der Teilbaum ihres Objekts (Standort Nord mit alle
 
 st, b = get("/twin/v1/objects", who="client:vorbei", type="Site")
 ok("beendete Freigabe: liest nichts", st == 200 and b["objects"] == [], b)
+
+RSCOPE = {IDS["C"], IDS["C1"], IDS["C1r"]}
+st, b = get("/twin/v1/export", who="client:rueckwaerts")
+ok("§14 ^stockPartOf: der Bestand unter der Wurzel, nicht die Wurzel darüber",
+   st == 200 and ids_of(b["nodes"]) == RSCOPE, (st, b if st != 200 else ids_of(b["nodes"])))
+no_bait("§14 rückwärts export", b)
+ok("§14 rückwärts: Kanten nur im Teilbaum (C -> P fehlt)",
+   all(e["target"].rsplit(":", 1)[-1] in RSCOPE for e in b["edges"])
+   and len(b["edges"]) == 2, b["edges"])
+st, b = get("/twin/v1/export", who="client:rueckwaerts", at=(NOW - datetime.timedelta(hours=1)).isoformat())
+ok("§14 rückwärts mit at in der Vergangenheit (walk_past): derselbe Teilbaum",
+   st == 200 and ids_of(b["nodes"]) == RSCOPE, (st, b if st != 200 else ids_of(b["nodes"])))
+st, b = get("/twin/v1/export", who="client:gemischt")
+ok("§14 gemischt ab Standort R: Raum ja, Kunde darüber nein (stockPartOf abwärts zählt nicht für ^)",
+   st == 200 and ids_of(b["nodes"]) == {IDS["C1"], IDS["C1r"]},
+   (st, b if st != 200 else ids_of(b["nodes"])))
+st, b = get("/twin/v1/export", who="client:vorwaerts")
+ok("§14 stockPartOf ohne ^ ab dem Kunden klettert nach oben -- P ist ein Account, darum drin; "
+   "der Bestand darunter nicht", st == 200 and ids_of(b["nodes"]) == {IDS["C"], IDS["P"]},
+   (st, b if st != 200 else ids_of(b["nodes"])))
 
 # ------------------------------------------------------------- the feed
 st, b = get("/twin/v1/changes", since="0", limit="1000")

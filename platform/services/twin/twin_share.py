@@ -53,6 +53,16 @@ def of(principal, record):
             "ended": s.get("ended") or None}
 
 
+def split(relations):
+    """(down, up): a listed key follows its relation from source to target;
+    '^key' follows it backwards, from the target to every object pointing at
+    it -- a stock written child -> parent (RFC-0123 'stockPartOf') is shared
+    from its root with '^stockPartOf' (RFC-0145 §14)."""
+    down = frozenset(r for r in relations if not r.startswith("^"))
+    up = frozenset(r[1:] for r in relations if r.startswith("^") and len(r) > 1)
+    return down, up
+
+
 def fingerprint(share):
     """What the membership depends on -- a change of it is a new walk."""
     raw = json.dumps([share["root"], sorted(share["relations"]), sorted(share["types"])])
@@ -69,13 +79,18 @@ def walk(conn, share, day=None):
     head = tt._headers(conn, [root], day).get(root)
     if head is None or head["type"] not in share["types"]:
         return set()
+    down, up = split(share["relations"])
     keep, level = {root}, [root]
     while level:
         nxt = []
-        for kids in tt.children(conn, level, day).values():
+        # each direction answers only for its own keys: a 'stockPartOf'
+        # found downwards (child -> parent) must not count for '^stockPartOf'
+        found = [(down, kids) for kids in tt.children(conn, level, day).values()] if down else []
+        if up:
+            found += [(up, kids) for kids in tt.referrers(conn, level, day, up).values()]
+        for keys, kids in found:
             for rel, child, h in kids:
-                if child in keep or rel not in share["relations"] \
-                        or h["type"] not in share["types"]:
+                if child in keep or rel not in keys or h["type"] not in share["types"]:
                     continue
                 keep.add(child)
                 nxt.append(child)
@@ -94,10 +109,13 @@ def walk_past(conn, share, at):
     root = snap.canonical(share["root"])
     if root not in snap.objects:
         return set()
+    down, up = split(share["relations"])
     kids = {}
     for src, key, dst, _group in snap.edges():
-        if key in share["relations"]:
+        if key in down:
             kids.setdefault(src, []).append(dst)
+        if key in up:
+            kids.setdefault(dst, []).append(src)
     keep, level = {root}, [root]
     while level:
         level = [c for p in level for c in kids.get(p, ()) if c not in keep]

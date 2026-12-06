@@ -97,6 +97,38 @@ def children(conn, parents, at):
     return out
 
 
+def referrers(conn, targets, at, keys):
+    """{target: [(rel_key, source canonical id, source header)]}: the objects
+    whose relation of one of `keys` points AT a target -- one level against
+    the direction of the relation. A stock written child -> parent
+    ('stockPartOf', RFC-0123) is walked downwards this way (RFC-0145 §14)."""
+    targets = list({str(t) for t in targets})
+    out = {t: [] for t in targets}
+    if not targets or not keys:
+        return out
+    owner = {t: t for t in targets}
+    with conn.cursor() as cur:
+        cur.execute("SELECT alias_id, canonical_id FROM aliases WHERE canonical_id = ANY(%s::uuid[]) "
+                    "AND unmerged_at IS NULL", (targets,))
+        for r in cur.fetchall():
+            owner[str(r["alias_id"])] = str(r["canonical_id"])
+        cur.execute("SELECT object_id, rel_key, target_id, valid_from, valid_to "
+                    "FROM current_relations WHERE target_id = ANY(%s::uuid[]) "
+                    "AND rel_key = ANY(%s)", (list(owner), sorted(keys)))
+        rows = [r for r in cur.fetchall() if _open(r, at)]
+    canon = _canonical(conn, [r["object_id"] for r in rows])
+    heads = _headers(conn, canon.values(), at)
+    seen = set()
+    for r in rows:
+        tgt = owner[str(r["target_id"])]
+        src = canon[str(r["object_id"])]
+        if src not in heads or src == tgt or (tgt, src) in seen:
+            continue
+        seen.add((tgt, src))
+        out[tgt].append((r["rel_key"], src, heads[src]))
+    return out
+
+
 def tree(conn, root_id, at=None, depth=2, expand=()):
     """The tree from `root_id` as nested nodes, or None if there is no such
     object (or it was retired by `at`).

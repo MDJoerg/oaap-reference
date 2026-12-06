@@ -23663,7 +23663,7 @@ def _type_list(raw):
 
 
 SHARE_UUID_RE = r"(?:urn:oaap:obj:)?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
-SHARE_KEY_RE = r"[A-Za-z][A-Za-z0-9]*"
+SHARE_KEY_RE = r"\^?[A-Za-z][A-Za-z0-9]*"   # "^key": followed backwards (RFC-0145 §14)
 SHARE_GROUP_RE = r"[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)+"
 
 

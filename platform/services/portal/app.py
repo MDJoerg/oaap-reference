@@ -6711,7 +6711,7 @@ ein und holt die Daten selbst ab. Niemand sieht den Schlüssel.</p>
 <input type="hidden" name="kind" value="share">
 <p><label>Name <input name="label" placeholder="muster-gmbh" pattern="[a-z0-9][a-z0-9-]{0,38}[a-z0-9]" required></label></p>
 <p><label>Ab Objekt <input name="share_root" placeholder="urn:oaap:obj:… (die Kennung auf der Objektseite)" style="min-width:24rem" required></label></p>
-<p><label>Entlang der Beziehungen <input name="share_relations" placeholder="hasPart, contains" style="min-width:24rem" required></label></p>
+<p><label>Entlang der Beziehungen <input name="share_relations" placeholder="hasPart, contains -- ^stockPartOf folgt rückwärts" style="min-width:24rem" required></label></p>
 <p><label>Liest die Typen <input name="reads" placeholder="t.{{ label }}.Knoten" style="min-width:24rem" required></label>
 <br><span class="muted">nur Objekte dieser Typen gehören dazu; ein Objekt eines anderen Typs beendet den Weg nach unten.</span></p>
 <p><label>Nur die Gruppen <input name="share_groups" placeholder="leer = alle Gruppen" style="min-width:24rem"></label></p>
