@@ -26,6 +26,7 @@ belongs on `oaap-test`, like `oaap.data.store`'s own live findings.
 
 Run: python3 test/test_data_model.py
 """
+import json
 import os
 import sys
 import tempfile
@@ -150,6 +151,23 @@ ok("no sections at all is valid -- both are optional",
 print("\n=== type_change_kind: additive vs. destructive (§2.5, D2) ===")
 BASE_GROUP = {"key": "crm.core", "on": "Customer",
              "attributes": ["Location", "VatId"], "relations": [], "activities": []}
+ST_OLD = {"key": "Probe", "status": {"values": ["a", "b", "c"], "initial": "a", "transitions": [
+    {"from": "a", "to": "b", "by": ["owner"]}, {"from": "a", "to": "c", "by": ["owner"]}]}}
+ST_ADD = {"key": "Probe", "status": {"values": ["a", "b", "c", "d"], "initial": "a", "transitions": [
+    {"from": "a", "to": "b", "by": ["owner"]}, {"from": "a", "to": "c", "by": ["owner"]},
+    {"from": "b", "to": "c", "by": ["owner"]}, {"from": "c", "to": "d"}]}}
+ok("status: a new value and new transitions are additive (§2.11, 0.1.485)",
+   m.type_change_kind(ST_OLD, ST_ADD) == "additive")
+ok("status: removing a transition is destructive",
+   m.type_change_kind(ST_ADD, ST_OLD) == "destructive")
+ok("status: another initial is destructive",
+   m.type_change_kind(ST_OLD, {"key": "Probe", "status": dict(ST_OLD["status"], initial="b")}) == "destructive")
+ST_BY = json.loads(json.dumps(ST_ADD))
+ST_BY["status"]["transitions"][0]["by"] = ["writers"]
+ok("status: another `by` on a transition is destructive",
+   m.type_change_kind(ST_OLD, ST_BY) == "destructive")
+ok("status: declaring one where there was none stays additive",
+   m.type_change_kind({"key": "Probe"}, ST_OLD) == "additive")
 ok("unchanged stays unchanged", m.type_change_kind(BASE_GROUP, dict(BASE_GROUP)) == "unchanged")
 ADD_ATTR = dict(BASE_GROUP, attributes=["Location", "VatId", "Phone"])
 ok("a group type GAINING an attribute is additive",

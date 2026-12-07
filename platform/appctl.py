@@ -18734,6 +18734,34 @@ def declaration_text(contributes, consumes):
     return "this app " + " and ".join(parts) + "."
 
 
+def _status_grows(old, new):
+    """oaap.data.model §2.11 (0.1.485): a status declaration may gain values
+    and transitions; removing one, changing `initial` or a transition's `by`
+    is destructive -- the rule the twin's merge_declaration applies. Found
+    on oaap-test 2026-12-07: bestand 0.3.0 added `in_work -> cancelled` and
+    the install refused it, because the whole declaration was compared as
+    one value."""
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return False
+    if old.get("initial") != new.get("initial"):
+        return False
+    if not set(old.get("values") or []) <= set(new.get("values") or []):
+        return False
+
+    def by_pair(decl):
+        out = {}
+        for t in decl.get("transitions") or []:
+            if not isinstance(t, dict):
+                return None
+            by = t.get("by")
+            out[(t.get("from"), t.get("to"))] = tuple(by) if isinstance(by, list) else by
+        return out
+    o, n = by_pair(old), by_pair(new)
+    if o is None or n is None:
+        return False
+    return all(pair in n and n[pair] == by for pair, by in o.items())
+
+
 def type_change_kind(old, new):
     """Compare two versions of the SAME type's definition (RFC-0031 §4,
     D2; oaap.data.model 0.1 §2.5). Returns 'unchanged' | 'additive' |
@@ -18761,6 +18789,8 @@ def type_change_kind(old, new):
     for k, v in scalar_old.items():
         if k in ("title", "title_plural", "description", "tags"):
             continue  # presentation only -- never destructive
+        if k == "status" and k in scalar_new and _status_grows(v, scalar_new[k]):
+            continue  # §2.11: a new value or transition is an addition
         if k not in scalar_new or scalar_new[k] != v:
             return "destructive"
     for field in list_fields:
