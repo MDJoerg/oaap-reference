@@ -4601,6 +4601,97 @@ INSTANCE_EDIT_BODY = """
      <code>oaap destination bind {{ i.key }} &lt;destination&gt; --as &lt;bedarf&gt;</code></p>
   {% endif %}
 </div>
+{% if i.rights %}
+<div class="card" id="rechte">
+  <h2>Rechte je Instanz</h2>
+  <p class="muted">Diese App ist ein allgemeines Werkzeug: Welche Daten sie im Zwilling liest
+     oder schreibt und welche Ereignisse sie sendet oder empfängt, legt der Mandant für
+     jede Instanz fest — nicht das Paket. Jedes Recht gilt nur für diese Instanz und steht
+     im Protokoll des Mandanten.</p>
+  {% if i.rights.rows %}
+  <table class="mini">
+    <tr><th>Recht</th><th>Was</th><th></th></tr>
+    {% for r in i.rights.rows %}
+    <tr>
+      <td>{{ r.label }}</td>
+      <td><code>{{ r.what }}</code>{% if r.note %}<br><span class="muted">{{ r.note }}</span>{% endif %}
+          {% if not r.applied %}<br><span class="muted">wirkt nicht: Diese Version des Pakets
+          lässt das nicht mehr zu</span>{% endif %}</td>
+      <td>{% if not i.rehearsal %}<form method="post" action="/instances/{{ i.key }}/rights">
+            <input type="hidden" name="tab" value="netz">
+            <input type="hidden" name="op" value="revoke">
+            <input type="hidden" name="kind" value="{{ r.kind }}">
+            <input type="hidden" name="what" value="{{ r.what }}">
+            <button class="secondary">Entziehen</button>
+          </form>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p class="muted">Noch nichts vergeben: Die Instanz erreicht im Zwilling und bei den
+     Ereignissen nichts.</p>
+  {% endif %}
+  {% if i.rehearsal %}
+  <p class="muted">Das ist eine Generalprobe: Sie bekommt keine Rechte je Instanz.</p>
+  {% else %}
+  {% if i.rights.twin %}
+  <form method="post" action="/instances/{{ i.key }}/rights">
+    <input type="hidden" name="tab" value="netz">
+    <input type="hidden" name="op" value="grant">
+    <h3>Zwilling</h3>
+    <label>Typ
+      <input name="what" list="rights-types-{{ i.key }}" required placeholder="z. B. StockArticle"
+             aria-label="Typ im Zwilling">
+    </label>
+    {% if i.rights.types %}<datalist id="rights-types-{{ i.key }}">
+      {% for t in i.rights.types %}<option value="{{ t }}">{% endfor %}
+    </datalist>{% endif %}
+    <label>Recht
+      <select name="kind">
+        <option value="read">lesen</option>
+        <option value="write">schreiben (Objekte dieses Typs anlegen und ändern)</option>
+      </select>
+    </label>
+    <button>Vergeben</button>
+  </form>
+  {% endif %}
+  {% if i.rights.events %}
+  <form method="post" action="/instances/{{ i.key }}/rights">
+    <input type="hidden" name="tab" value="netz">
+    <input type="hidden" name="op" value="grant">
+    <input type="hidden" name="kind" value="publish">
+    <h3>Ereignis senden</h3>
+    <label>Typ
+      <input name="what" required value="{{ i.rights.prefix }}" aria-label="Eigener Ereignistyp">
+    </label>
+    <p class="muted">Eigene Typen dieser Instanz beginnen immer mit
+       <code>{{ i.rights.prefix }}</code>, danach etwa <code>bestellung.angelegt</code>.</p>
+    <label>Titel <input name="title" required maxlength="120"></label>
+    <label>Wer es sieht
+      <select name="audience">
+        <option value="tenant">alle im Mandanten, die es abonnieren</option>
+        <option value="addressed">nur wer im Ereignis adressiert ist</option>
+      </select>
+    </label>
+    <button>Vergeben</button>
+  </form>
+  <form method="post" action="/instances/{{ i.key }}/rights">
+    <input type="hidden" name="tab" value="netz">
+    <input type="hidden" name="op" value="grant">
+    <input type="hidden" name="kind" value="subscribe">
+    <h3>Ereignis empfangen</h3>
+    <label>Typ <input name="what" required placeholder="z. B. oaap.case.created"
+                      aria-label="Ereignistyp zum Empfangen"></label>
+    <label>Wozu <input name="why" required maxlength="200"></label>
+    <button>Vergeben</button>
+  </form>
+  {% endif %}
+  <p class="muted">Vergeben und Entziehen dauert einen Moment: Beim ersten Recht bekommt
+     die Instanz ihren Schlüssel und startet einmal neu. Auf der Kommandozeile heißt das
+     <code>oaap app rights {{ i.key }} grant|revoke …</code></p>
+  {% endif %}
+</div>
+{% endif %}
 </section>
 
 <section class="panel {{ 'active' if tab == 'deployment' }}">
@@ -5943,6 +6034,45 @@ def _connect_data():
 
 def _connect_stale_since():
     return connect_fresh.stale_since(_read_json(CONNECT_STATE))
+
+
+def _rights_view(name, inst):
+    """Rights per instance (runtime 2.47, portal 2.31, RFC-0146 §12.1):
+    what the instance page says, or None when the manifest lets the
+    tenant grant nothing and nothing is recorded. The record's own words
+    -- `instance_rights` (the kinds) and `granted` -- never a door: the
+    page only offers, the worker judges each grant again."""
+    rights = [k for k in inst.get("instance_rights") or [] if k in ("twin", "events")]
+    g = inst.get("granted") or {}
+    reads = [t for t in g.get("reads") or [] if isinstance(t, str)]
+    writes = [t for t in g.get("writes") or [] if isinstance(t, str)]
+    pubs = [p for p in g.get("publishes") or [] if isinstance(p, dict)]
+    subs = [s for s in g.get("subscribes") or [] if isinstance(s, dict)]
+    if not rights and not (reads or writes or pubs or subs):
+        return None
+    app_id = str(inst.get("app_id") or "")
+    prefix = "app." + app_id.replace("-", "") + "." + str(name).replace("-", "") + "."
+    rows = ([{"kind": "read", "label": "Zwilling lesen", "what": t, "note": ""} for t in reads]
+            + [{"kind": "write", "label": "Zwilling schreiben", "what": t, "note": ""}
+               for t in writes]
+            + [{"kind": "publish", "label": "Ereignis senden", "what": p.get("type", ""),
+                "note": (p.get("title") or "") + (" · nur Adressierte"
+                                                  if p.get("audience") == "addressed" else "")}
+               for p in pubs]
+            + [{"kind": "subscribe", "label": "Ereignis empfangen", "what": s.get("type", ""),
+                "note": s.get("why") or ""} for s in subs])
+    for r in rows:
+        need = "twin" if r["kind"] in ("read", "write") else "events"
+        r["applied"] = need in rights
+    # The type list for the form: the caller's own tenant's object types,
+    # offered only when that is the instance's tenant (a server_admin on
+    # another tenant's instance types the key; the worker checks it).
+    types = []
+    if "twin" in rights and caller_scope()[1] == resolve_tenant(inst.get("tenant")):
+        got, _err = _twin_types_or_error()
+        types = [t["key"] for t in twin_view.object_types(got)]
+    return {"twin": "twin" in rights, "events": "events" in rights, "rows": rows,
+            "prefix": prefix, "types": types}
 
 
 def _load_destinations_all():
@@ -12458,6 +12588,8 @@ def _instance_page(name, inst, fresh=None, typed=None, msg=None, error=None,
          # and the other instances still available to link to
          "links": inst.get("links") or [],
          "destinations": _destination_view(inst),
+         # Rechte je Instanz (runtime 2.47, portal 2.31, RFC-0146 §12.1)
+         "rights": _rights_view(name, inst),
          "link_candidates": sorted(n for n in load_instances()
                                    if n != name
                                    and n not in (inst.get("links") or [])),
@@ -12647,6 +12779,44 @@ def instance_destination(name):
                # refuses it for any destination that does not carry one
                "propagate": carry and op in ("bind", "grant")},
         DESTINATION_WAIT_SECONDS)
+
+
+RIGHTS_WAIT_SECONDS = 120  # the first grant issues a key and recreates the container
+
+
+@app.post("/instances/<name>/rights")
+def instance_rights(name):
+    """Grant or revoke a right per instance (runtime 2.47, portal 2.31,
+    RFC-0146 §12.1). server_admin, or the tenant_admin of THIS instance
+    -- `require_instance_admin` answers another tenant's instance as one
+    that does not exist. Queued: the worker asks role and tenant again
+    and runs the same function as `oaap app rights`, with every check of
+    the type, the namespace and the manifest -- the button is not the
+    boundary."""
+    denied = require_instance_admin(name)
+    if denied:
+        return denied
+    if not load_instances().get(name):
+        return redirect(f"/instances?back=1&err={quote('Instanz nicht gefunden.')}", code=303)
+    op = request.form.get("op", "")
+    kind = request.form.get("kind", "")
+    what = (request.form.get("what") or "").strip()
+    if op not in ("grant", "revoke") or kind not in ("read", "write", "publish", "subscribe"):
+        return _inst_back(name, err="Unbekannte Aktion.")
+    if not what:
+        return _inst_back(name, err="Bitte einen Typ angeben.")
+    res = _queue_and_wait(name, {"action": "rights", "op": op, "kind": kind, "what": what,
+                                 "title": (request.form.get("title") or "").strip(),
+                                 "why": (request.form.get("why") or "").strip(),
+                                 "audience": request.form.get("audience", "")},
+                          RIGHTS_WAIT_SECONDS)
+    if res is None:
+        return _inst_back(name, err="Die Änderung läuft noch — bitte gleich erneut prüfen.")
+    if res.get("ok"):
+        return _inst_back(name, msg=("Recht vergeben." if op == "grant" else "Recht entzogen.")
+                          if "nothing to change" not in str(res.get("message")) else
+                          "Unverändert: So war es schon.")
+    return _inst_back(name, err=res.get("message", "Fehlgeschlagen."))
 
 
 MCP_IDP_WAIT_SECONDS = 120  # the provider's calls, then the container is recreated

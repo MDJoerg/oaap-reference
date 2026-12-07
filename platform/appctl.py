@@ -47835,6 +47835,41 @@ def cmd_process_deploys(_args):
                         msg = f"unknown destination op '{op}'"
                 except DestinationRefused as e:
                     msg = str(e)
+        elif action == "rights":
+            # Rights per instance from the portal (runtime 2.47, portal
+            # 2.31, RFC-0146 §12.1): the tenant grants a twin type or an
+            # event type to one instance. The same function `oaap app
+            # rights` calls, so every check (manifest allows the kind,
+            # registered type, own namespace, title/why) runs here -- the
+            # spool is data, not trust. server_admin or the tenant_admin of
+            # the instance's tenant (cross_tenant above); a person bound to
+            # the instance is NOT enough: a grant widens what the instance
+            # reaches in the whole tenant. instance_rights_change writes
+            # the tenant-log line itself (`instance.rights`), so this
+            # action is not in TENANT_AUDITED.
+            op = str(req.get("op") or "")
+            kind = str(req.get("kind") or "")
+            what = str(req.get("what") or "")
+            who = actor or "portal"
+            if not inst:
+                msg = "unknown instance"
+            elif actor and act_role not in ("server_admin", "tenant_admin"):
+                msg = "granting rights per instance requires server_admin or tenant_admin"
+                audit_tenant("instance.rights", resolve_tenant(inst.get("tenant"))
+                             or ensure_default_tenant(), subject=name, result="denied",
+                             who=who, role=act_role or "-", detail=msg)
+            elif op not in ("grant", "revoke"):
+                msg = f"unknown rights op '{op}'"
+            else:
+                try:
+                    lines, changed = instance_rights_change(
+                        name, op, kind, what, title=str(req.get("title") or ""),
+                        why=str(req.get("why") or ""),
+                        audience=str(req.get("audience") or ""),
+                        who=who, role=act_role or "-")
+                    ok, msg = True, "; ".join(l.strip() for l in lines)
+                except SystemExit:
+                    msg = LAST_DIE or "refused"
         elif action == "mcp_idp":
             # A gateway's sign-in from the portal (oaap.core.portal 2.16,
             # RFC-0073 stage 3). server_admin, or (0.1.309, L4) the
