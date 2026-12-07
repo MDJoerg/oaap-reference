@@ -670,6 +670,71 @@ ok("Löschungen (§13): Wege zu beendeten Freigaben, offen mit Knopf und Name zu
    and "/weg/8/schliessen" not in th2 and "geschlossen von tenant:jo" in th2
    and "client:lauf" not in th2.split("Wege zu beendeten")[1], th2[th2.find("Wege"):][:700])
 
+print("=== RFC-0145 §14.2: eine App legt eine Freigabe an (identity) ===")
+_probe = cp.probe_trust
+cp.probe_trust = lambda *a, **k: {}
+APPSUM = {"root": "urn:oaap:obj:2", "root_title": "Kunde Zwei", "relations": ["^stockPartOf"],
+          "types": ["StockNode"], "groups": ["bestand.node"],
+          "personal": {"stockEmail": "Ansprechpartner des Kunden, für Rückfragen"},
+          "link": "https://kunde-bestand.node.example/konto?id=a1", "by": "kunde-x"}
+
+
+def app_share(inst="kunde-x", principal="client:app-kunde-x-0a0b0c"):
+    r = cl.post("/internal/app-shares", headers=H, json={
+        "instance": inst, "principal": principal, "share": APPSUM, "label": "Freigabe Kunde Zwei"})
+    return r.status_code, (r.get_json() or {})
+
+
+st, j = app_share()
+ok("Schalter aus: identity stellt kein Ticket aus (D14)",
+   st == 403 and "Freigaben anlegen" in j.get("error", ""), (st, j))
+m.tenant_app_shares_apply(KUNDE, True, who="karin")
+st, j = app_share(principal="client:app-andere-0a0b0c")
+ok("eine App koppelt nur ihre eigenen Freigaben", st == 400, (st, j))
+st, j = app_share(inst="gibts-nicht", principal="client:app-gibts-nicht-0a0b0c")
+ok("eine Instanz, die es nicht gibt: 403", st == 403, (st, j))
+st, j = app_share()
+tk = cp.decode(j.get("ticket", "")) if j.get("ticket") else {}
+ok("Schalter an: 201, ein Ticket der Art twin-share mit Rückweg und persönlichen Feldern samt Grund",
+   st == 201 and tk.get("kind") == "twin-share" and tk.get("user") == "client:app-kunde-x-0a0b0c"
+   and tk.get("share", {}).get("link") == APPSUM["link"]
+   and tk.get("share", {}).get("personal", {}).get("stockEmail", "").startswith("Ansprechpartner")
+   and tk.get("share", {}).get("by") == "kunde-x", (st, j, tk))
+u = ident.find_user(ident.load_users(), "client:app-kunde-x-0a0b0c") or {}
+ok("... der Prinzipal der Freigabe ist eine Maschine im Mandanten der Instanz, nur user",
+   u.get("kind") == "machine" and u.get("tenant") == KUNDE and u.get("roles") == ["user"], u)
+m.tenant_app_shares_apply(KUNDE, False, who="karin")
+ok("Schalter wieder aus: das offene Ticket löst nicht ein (beim Einlösen neu gefragt)",
+   redeem(tk.get("code", "")).status_code == 410)
+m.tenant_app_shares_apply(KUNDE, True, who="karin")
+st, j = app_share()
+tk2 = cp.decode(j.get("ticket", "")) if j.get("ticket") else {}
+res = redeem(tk2.get("code", ""))
+a7 = res.get_json() or {}
+ok("Schalter an: einlösen gibt den Schlüssel des Clients, begrenzt auf den Zwilling",
+   res.status_code == 200 and a7.get("principal") == "client:app-kunde-x-0a0b0c"
+   and a7.get("instance") == "oaap.twin" and a7.get("share", {}).get("link") == APPSUM["link"], a7)
+r = cl.post("/internal/app-shares/end", headers=H, json={"principal": "client:app-kunde-x-0a0b0c",
+                                                          "by": "instance:kunde-x"})
+ok("beenden: jeder Schlüssel widerrufen, der Prinzipal deaktiviert",
+   r.status_code == 200 and all(k.get("revoked") for k in keys_of("client:app-kunde-x-0a0b0c"))
+   and ident.find_user(ident.load_users(), "client:app-kunde-x-0a0b0c")["active"] is False,
+   r.get_json())
+st, j = app_share()
+ok("nach dem Ende: kein neues Ticket für denselben Prinzipal", st == 403, (st, j))
+ok("Protokoll: tenant.app-shares und app_share.end im Mandanten",
+   log(KUNDE, "tenant.app-shares") and log(KUNDE, "app_share.end"))
+cp.probe_trust = _probe
+ih = tpl("INTEGRATION_BODY").render(
+    label="kunde", clients=[], hooks=[], incoming=[], receivers=[], job=None,
+    windows=cp.WINDOW_CHOICES, error=None, msg=None, app_shares=True,
+    shares=[dict(SHARES[0], client="client:app-kunde-x-0a0b0c", by="kunde-x", ref="a1")])
+ok("Seite Integration: Schalter „Apps dürfen Freigaben anlegen: ja“, App-Freigabe mit Herkunft und "
+   "„Freigabe beenden“ statt Kopplung",
+   "Apps dürfen Freigaben anlegen:</strong> ja" in ih and "angelegt von <strong>kunde-x" in ih
+   and "/zugaenge/integration/app-freigabe-beenden" in ih
+   and "/zugaenge/integration/freigabe-koppeln" not in ih, ih[ih.find("Freigaben für"):][:1500])
+
 print("")
 print("ALL PASS" if not fails else f"{fails} FAILURES")
 sys.exit(1 if fails else 0)

@@ -107,6 +107,7 @@ import bus_model as bm
 import twin_read as tr
 import twin_status as tst
 import twin_share as tsh
+import twin_app_share as tas
 import twin_share_in as tsin
 import twin_tree as twin_tree_read
 import twin_erase as te
@@ -216,13 +217,37 @@ def resolve_client(label):
     host writes (the operator's CLI, the tenant admin's job). Stage 3:
     `writes` (types it creates objects of and writes its own groups on) and
     `models` (it may create types of its tenant, D8)."""
-    c = (_load_json(CLIENTS_FILE, {}).get("clients") or {}).get(label)
+    c = _client_record(label)
     if not c or not c.get("tenant"):
         return None
+    if c.get("app") and (c.get("share") or {}).get("ended"):
+        return None                   # an app's share that ended has no client any more
     return {"tenant": c["tenant"], "origin": CLIENT_PREFIX + label,
             "reads": [t for t in c.get("reads") or [] if isinstance(t, str)],
             "writes": [t for t in c.get("writes") or [] if isinstance(t, str)],
             "models": c.get("models") is True}
+
+
+def _client_record(label):
+    """The record of a client: the host's file, or -- for a share an app
+    laid (RFC-0145 §14.2) -- the row in its tenant's `app_shares`, found
+    through the instance its name carries; the tenant comes from the
+    registry, never from the caller."""
+    c = (_load_json(CLIENTS_FILE, {}).get("clients") or {}).get(label)
+    if c or not label.startswith(tas.LABEL_PREFIX):
+        return c
+    inst = tas.instance_of(label)
+    where = resolve_instance(inst) if inst else None
+    if where is None:
+        return None
+    conn = get_conn(where["tenant"])
+    if conn is None:
+        return None
+    try:
+        with conn:
+            return tas.record(conn, where["tenant"], CLIENT_PREFIX + label)
+    finally:
+        conn.close()
 
 
 def tenant_record(tenant_id):
@@ -240,8 +265,7 @@ def _share_of(name):
     of /twin/v1 passes it on to twin_share.in_share."""
     if not is_client(name or ""):
         return None
-    label = name[len(CLIENT_PREFIX):]
-    rec = (_load_json(CLIENTS_FILE, {}).get("clients") or {}).get(label)
+    rec = _client_record(name[len(CLIENT_PREFIX):])
     return tsh.of(name, rec) if rec and rec.get("tenant") else None
 
 
@@ -3020,6 +3044,196 @@ def twin_webhooks_person():
         conn.close()
 
 
+# ------------------------------- RFC-0145 §14.2: an app lays a share (0.25 §2.33)
+IDENTITY = os.environ.get("OAAP_IDENTITY_URL", "http://identity:8000")
+
+
+def _identity_post(path, body, timeout=20):
+    """POST to identity's internal API -> (status, json). The shared
+    platform key is the only credential; nothing of the caller travels."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(IDENTITY + path, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json",
+                                          "X-OAAP-Internal-Key": INTERNAL_KEY}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except ValueError:
+            return e.code, {}
+    except (urllib.error.URLError, OSError) as e:
+        return 502, {"error": f"identity did not answer ({e.__class__.__name__})"}
+
+
+def _app_caller():
+    """(instance, tenant, origin, conn) of an app instance, or a response."""
+    caller, err, code = require_caller()
+    if err:
+        return None, (jsonify({"error": err}), code)
+    name, tenant_id, origin = caller
+    if is_client(name) or is_remote(name):
+        return None, (jsonify({"error": "shares are laid here by an app instance; a client's "
+                                        "shares are made by the tenant admin"}), 403)
+    conn = get_conn(tenant_id)
+    if conn is None:
+        return None, (jsonify({"error": "this tenant has no twin yet"}), 409)
+    return (name, tenant_id, origin, conn), None
+
+
+def _app_share_public(row, conn=None):
+    out = {"id": row["principal"], "root": tr.urn(str(row["root"])), "ref": row["ref"],
+           "title": row["title"], "link": row["link"], "created": _iso(row["created_at"]),
+           "ended": _iso(row["ended_at"]) if row["ended_at"] else None}
+    if conn is not None and not row["ended_at"]:
+        out["state"] = tsh.status(conn, row["principal"])
+    return out
+
+
+def _iso(v):
+    return v.isoformat() if hasattr(v, "isoformat") else v
+
+
+@app.post("/twin/v1/shares")
+def v1_app_share_lay():
+    """An app lays a share of one of its objects (D14-D18): only in the
+    manifest's shape, only when the tenant admin switched it on, only from
+    an object the app owns of the declared type. Answers the ticket once."""
+    got, fail = _app_caller()
+    if fail:
+        return fail
+    name, tenant_id, origin, conn = got
+    try:
+        decl = (load_registry().get("instances", {}).get(name) or {}).get("shares")
+        shape = tas.check_shape(decl)
+        if isinstance(shape, str):
+            return jsonify({"error": shape}), 403
+        if not (tenant_record(tenant_id) or {}).get("app_shares"):
+            return jsonify({"error": "this tenant does not let apps lay shares -- the tenant "
+                                     "admin switches it on on the page Freigaben (RFC-0145 "
+                                     "D14)"}), 403
+        b = request.get_json(silent=True)
+        if not isinstance(b, dict):
+            return jsonify({"error": "the body is a JSON object {root, ref, title, site}"}), 400
+        root = str(b.get("root") or "").rsplit(":", 1)[-1].lower()
+        ref = str(b.get("ref") or "")
+        if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", root):
+            return jsonify({"error": "root is an object id"}), 400
+        if ref and not tas.REF_RE.fullmatch(ref):
+            return jsonify({"error": "ref is the app's word for the share: [A-Za-z0-9._-], "
+                                     "at most 64"}), 400
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, type_key, title, owner_origin FROM objects WHERE id = %s",
+                            (root,))
+                obj = cur.fetchone()
+            if obj is None:
+                return jsonify({"error": "no such object"}), 404
+            if obj["owner_origin"] != origin or obj["type_key"] != shape["from"]:
+                return jsonify({"error": f"a share starts at a {shape['from']} this app owns "
+                                         "(RFC-0145 D17)"}), 403
+            if tas.live_for(conn, name, root):
+                return jsonify({"error": "this object has a live share -- end it first, then "
+                                         "lay a new one"}), 409
+            link = tas.link_of(shape, str(b.get("site") or ""), ref)
+            principal = tas.lay(conn, name, root, ref, str(b.get("title") or obj["title"] or ""),
+                                shape, link)
+            summary = {"root": tr.urn(root), "root_title": obj["title"],
+                       "relations": shape["relations"], "types": shape["reads"],
+                       "groups": shape.get("groups"), "personal": shape["personal"],
+                       "link": link, "by": name}
+            status, ans = _identity_post("/internal/app-shares", {
+                "instance": name, "principal": principal, "share": summary,
+                "label": f"Freigabe {obj['title'] or ref}"[:80],
+                "window": b.get("window") or 1440})
+            if status != 201 or not ans.get("ticket"):
+                conn.rollback()
+                return jsonify({"error": ans.get("error") or "no ticket was made"}), \
+                    (status if 400 <= status < 500 else 502)
+            with conn.cursor() as cur:
+                cur.execute("UPDATE app_shares SET coupling = %s WHERE principal = %s",
+                            (ans.get("coupling"), principal))
+        return jsonify({"id": principal, "ticket": ans["ticket"], "until": ans.get("until"),
+                        "link": link, "note": "the ticket is shown once -- hand it to the "
+                                              "partner's platform admin"}), 201
+    except psycopg2.errors.UndefinedTable:
+        return jsonify({"error": "the twin's tables are older -- sudo oaap update"}), 409
+    finally:
+        conn.close()
+
+
+@app.get("/twin/v1/shares")
+def v1_app_share_list():
+    got, fail = _app_caller()
+    if fail:
+        return fail
+    name, _tid, _origin, conn = got
+    try:
+        with conn:
+            return jsonify({"shares": [_app_share_public(r, conn)
+                                       for r in tas.of_instance(conn, name)]})
+    except psycopg2.errors.UndefinedTable:
+        return jsonify({"shares": []})
+    finally:
+        conn.close()
+
+
+def _end_app_share(conn, principal, by):
+    """End in the twin, then revoke at identity. The row is the truth: a
+    revocation that failed is retried by the next end or the app's removal."""
+    with conn:
+        was = tas.end(conn, principal, by)
+    status, ans = _identity_post("/internal/app-shares/end", {"principal": principal, "by": by})
+    return was, status == 200, ans
+
+
+@app.post("/twin/v1/shares/<path:principal>/end")
+def v1_app_share_end(principal):
+    got, fail = _app_caller()
+    if fail:
+        return fail
+    name, _tid, _origin, conn = got
+    try:
+        if not principal.startswith(f"{tas.PREFIX}{name}-"):
+            return jsonify({"error": "not a share of this app"}), 404
+        with conn:
+            rows = [r for r in tas.of_instance(conn, name) if r["principal"] == principal]
+        if not rows:
+            return jsonify({"error": "not a share of this app"}), 404
+        was, revoked, ans = _end_app_share(conn, principal, f"instance:{name}")
+        return jsonify({"ended": True, "was_live": was, "keys_revoked": revoked,
+                        "error": None if revoked else ans.get("error")})
+    finally:
+        conn.close()
+
+
+@app.post("/internal/twin/app-shares/end")
+def twin_app_share_end_person():
+    """The tenant admin ends an app's share on the page Freigaben."""
+    person, err, code = require_person()
+    if err:
+        return err, code
+    user, tenant_id, roles = person
+    if not (roles & {"tenant_admin", "server_admin"}):
+        return jsonify({"error": "ending a share is the tenant admin's"}), 403
+    principal = str((request.get_json(silent=True) or {}).get("principal") or "")
+    conn = get_conn(tenant_id)
+    if conn is None:
+        return jsonify({"error": "this tenant has no twin yet"}), 409
+    try:
+        with conn:
+            rec = tas.record(conn, tenant_id, principal)
+        if rec is None:
+            return jsonify({"error": "no such share of an app"}), 404
+        was, revoked, ans = _end_app_share(conn, principal, user)
+        return jsonify({"ended": True, "was_live": was, "keys_revoked": revoked,
+                        "error": None if revoked else ans.get("error")})
+    finally:
+        conn.close()
+
+
 @app.get("/internal/twin/shares")
 def twin_shares_person():
     """The shares among the tenant's clients (RFC-0145 stage 1): root, its
@@ -3037,12 +3251,18 @@ def twin_shares_person():
     out = []
     try:
         with conn:
-            for label, rec in sorted((_load_json(CLIENTS_FILE, {}).get("clients") or {}).items()):
+            mine = sorted((_load_json(CLIENTS_FILE, {}).get("clients") or {}).items())
+            # RFC-0145 §14.2: the shares an app laid, after the admin's own
+            mine += sorted(tas.records(conn, tenant_id).items())
+            for label, rec in mine:
                 share = (tsh.of(CLIENT_PREFIX + label, rec) if rec.get("tenant") == tenant_id
                          else None)
                 if share is None:
                     continue
-                size = len(tsh.current(conn, share))
+                if share.get("ended") and rec.get("app"):
+                    size = 0
+                else:
+                    size = len(tsh.current(conn, share))
                 with conn.cursor() as cur:
                     cur.execute("SELECT title FROM objects WHERE id = %s", (share["root"],))
                     r = cur.fetchone()
@@ -3054,7 +3274,9 @@ def twin_shares_person():
                             else None,
                             "personal": sorted(share["personal"]),
                             "reasons": share["reasons"],
-                            "size": size, "state": tsh.status(conn, share["principal"])})
+                            "size": size, "state": tsh.status(conn, share["principal"]),
+                            "by": rec.get("app"), "ref": (rec.get("share") or {}).get("ref"),
+                            "ended": share.get("ended")})
         return jsonify({"shares": out})
     except psycopg2.errors.UndefinedTable:
         return jsonify({"shares": [], "error": "the twin's tables are older -- sudo oaap update"})

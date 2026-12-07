@@ -6784,7 +6784,7 @@ def _read_file(path):
 # node already in the field, or every extension to the format becomes a
 # flag day for the whole fleet.
 MANIFEST_MAJOR = 0
-MANIFEST_MINOR = 26     # 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
+MANIFEST_MINOR = 27     # 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
                         # 0.3 adds data_model/contributes/consumes
                         # (RFC-0031 Schritt 2, oaap.data.model 0.1);
                         # 0.4 adds launchpad.group/embeddable
@@ -13839,6 +13839,17 @@ def tenant_recipe_job(req, act_tenant, role, actor):
             key = recipe_inbox_set(str(a.get("inbox") or ""), who=actor, role=role)
             return True, (f"Anfragen der Mandanten werden Vorgänge in {key}." if key else
                           "Kein Posteingang: Anfragen gehen als Nachricht an den Betreiber."), {}
+        elif op == "app-shares-switch":
+            # RFC-0145 D14: the tenant admin lets the tenant's apps lay shares
+            tid, _t = tenant_by_label(label.strip().lower(), include_former=False)
+            if not tid:
+                return False, f"there is no tenant '{label}'", {}
+            if role == "tenant_admin" and tid != act_tenant:
+                return False, "a tenant_admin switches their own tenant only", {}
+            if role not in ("tenant_admin", "server_admin", "root"):
+                return False, "this switch is the tenant admin's", {}
+            ok, msg = tenant_app_shares_apply(tid, a.get("on") is True, who=actor)
+            return ok, msg, {}
         elif op in ("twin-client-add", "twin-client-remove"):
             # RFC-0120 stage 0 (D2): the tenant admin makes and removes the
             # integration clients of their own tenant; the key comes from the
@@ -14152,6 +14163,9 @@ def cmd_tenant(args):
 
     if args.action == "people":
         return _tenant_people_cli(args)
+
+    if args.action == "shares":
+        return _tenant_shares_cli(args)
 
     if args.action == "shortlinks":
         return _tenant_shortlinks_cli(args)
@@ -18323,6 +18337,8 @@ def validate_manifest(m):
         # nothing). Display only -- the gateway judges every request.
         if "open" in m:
             errs.extend(open_errors(m["open"]))
+        # Manifest 0.27 (RFC-0145 §14.2): the shape the app may share in.
+        errs.extend(shares_errors(m))
         # Manifest 0.21 (oaap.events.bus 0.1, RFC-0127): the events the app
         # publishes and wants. Here without the package (every schema
         # stands in as an empty object); install checks the files too
@@ -19555,6 +19571,26 @@ def _twin_ensure_tables(schema):
             recorded_at timestamptz NOT NULL DEFAULT now()
         );
         CREATE INDEX IF NOT EXISTS share_feed_pos ON "{schema}".share_feed (principal, after_event, id);
+        -- A share laid by an app (RFC-0145 §14.2, D14-D18; oaap.data.twin
+        -- 0.25): its client is 'client:app-<instance>-<n>', its scope the
+        -- manifest's `shares` shape as it was when the share was laid
+        -- (reads, relations, groups, personal with reasons), its root one
+        -- object the app owns; 'ref' is the app's own word for it (the
+        -- account), 'link' the way back to ordering. 'ended_at' ends it.
+        CREATE TABLE IF NOT EXISTS "{schema}".app_shares (
+            principal text PRIMARY KEY,
+            instance text NOT NULL,
+            root uuid NOT NULL,
+            ref text NOT NULL DEFAULT '',
+            title text NOT NULL DEFAULT '',
+            shape jsonb NOT NULL,
+            link text,
+            coupling text,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            ended_at timestamptz,
+            ended_by text
+        );
+        CREATE INDEX IF NOT EXISTS app_shares_instance ON "{schema}".app_shares (instance, root);
         -- An incoming share (oaap.data.twin 0.18 §2.30, RFC-0145 stage 2):
         -- the partner's side. 'key' is the share's key from the coupling,
         -- read only by the puller in the 'hooks' service and answered by no
@@ -20115,6 +20151,80 @@ def _people_issue_key(name, tenant_id):
         {"OAAP_T_NAME": f"instance:{name}", "OAAP_T_INST": name,
          "OAAP_T_TENANT": tenant_id, "OAAP_T_SCOPE": people_scope(name)})
     return json.loads(out)
+
+
+# ------------------------------------- RFC-0145 §14.2: an app lays shares
+#
+# Manifest 0.27 `shares` (D14, D17, D18): the one shape in which the app may
+# share a subtree with a partner -- the root's type (`from`, a type the app
+# contributes), the relations followed (`^key` backwards), the types read,
+# the groups, each personal attribute with its reason, the path back to the
+# app (`link`, `{ref}` filled in per share). Shown at install; nothing
+# outside it can be shared by the app. Its door is the twin's
+# /twin/v1/shares; the tenant admin switches it on (`app_shares`).
+SHARES_KEYS = {"from", "relations", "reads", "groups", "personal", "link"}
+SHARES_LINK_RE = re.compile(r"^/[A-Za-z0-9._~\-/?=&{}]{0,199}$")
+
+
+def shares_errors(m):
+    s = m.get("shares")
+    if s is None:
+        return []
+    if not isinstance(s, dict) or set(s) - SHARES_KEYS:
+        return ["shares: an object with " + ", ".join(sorted(SHARES_KEYS)) + " only"]
+    errs = []
+    contributed = {str((c or {}).get("type") or "") for c in m.get("contributes") or []
+                   if isinstance(c, dict)}
+    if not isinstance(s.get("from"), str) or s["from"] not in contributed:
+        errs.append("shares.from: an object type this app contributes (it owns the root)")
+    rels = s.get("relations")
+    if not isinstance(rels, list) or not rels or any(
+            not isinstance(r, str) or not re.fullmatch(SHARE_KEY_RE, r) for r in rels):
+        errs.append("shares.relations: relation keys followed from the root; '^key' backwards")
+    reads = s.get("reads")
+    if not isinstance(reads, list) or not reads or any(not isinstance(t, str) for t in reads) \
+            or s.get("from") not in (reads or []):
+        errs.append("shares.reads: the types the share reads, `from` among them")
+    if "groups" in s and (not isinstance(s["groups"], list) or any(
+            not isinstance(g, str) or not re.fullmatch(SHARE_GROUP_RE, g) for g in s["groups"])):
+        errs.append("shares.groups: group keys (namespace.name)")
+    pers = s.get("personal", {})
+    if not isinstance(pers, dict) or any(
+            not isinstance(k, str) or not re.fullmatch(SHARE_PERSONAL_RE, k)
+            or not isinstance(v, str) or not 8 <= len(" ".join(v.split())) <= 200
+            for k, v in pers.items()):
+        errs.append("shares.personal: {attribute: reason}, each reason 8 to 200 characters "
+                    "(RFC-0145 D18)")
+    if "link" in s and (not isinstance(s["link"], str) or not SHARES_LINK_RE.match(s["link"])):
+        errs.append("shares.link: an app path such as /konto?id={ref}")
+    return errs
+
+
+def shares_of(m):
+    """The manifest's `shares` as the registry keeps it (the twin reads it),
+    or None."""
+    s = m.get("shares")
+    if not isinstance(s, dict) or shares_errors(m):
+        return None
+    out = {"from": s["from"], "relations": list(s["relations"]), "reads": list(s["reads"]),
+           "personal": {k: " ".join(v.split()) for k, v in (s.get("personal") or {}).items()}}
+    if isinstance(s.get("groups"), list):
+        out["groups"] = list(s["groups"])
+    if s.get("link"):
+        out["link"] = s["link"]
+    return out
+
+
+def shares_sentence(s):
+    """The D7 line for the install (D14: the admin sees the shape once)."""
+    if not s:
+        return ""
+    pers = "; ".join(f"{k} ({v})" for k, v in s["personal"].items())
+    return (f"this app may lay shares for partners: from a {s['from']} it owns along "
+            f"{', '.join(s['relations'])}, reading {', '.join(s['reads'])}"
+            + (f", groups {', '.join(s['groups'])}" if s.get("groups") else ", every group")
+            + (f", personal {pers}" if pers else ", nothing personal")
+            + " -- once the tenant admin switches it on (RFC-0145 D14).")
 
 
 # ------------------------------------- RFC-0144: a tenant's short links
@@ -21877,6 +21987,40 @@ def tenant_people_apply(label, on, accept_version="", who="root", out=print):
     audit_tenant("tenant.people-invite", tid, "on" if on else "off", who=who,
                  detail=f"{space} · {msg}")
     return True, msg + ("" if on else "; people already invited keep their login")
+
+
+def tenant_app_shares_apply(tid, on, who="root"):
+    """RFC-0145 D14: the tenant lets its apps lay shares (`app_shares`) --
+    the tenant admin's switch on the page Freigaben, off by default.
+    Switching it off ends no share; it refuses the next one and the
+    redemption of every ticket not yet redeemed."""
+    tenants = load_tenants()
+    if tid not in tenants:
+        return False, f"there is no tenant '{tid}'"
+    tenants[tid] = dict(tenants[tid], app_shares=bool(on))
+    save_tenants(tenants)
+    audit_tenant("tenant.app-shares", tid, "on" if on else "off", who=who,
+                 detail="apps may lay shares" if on else "apps may not lay shares")
+    return True, ("Apps dürfen Freigaben anlegen." if on else
+                  "Apps dürfen keine Freigaben mehr anlegen; bestehende laufen weiter.")
+
+
+def _tenant_shares_cli(args):
+    want = (args.target or "show").strip().lower()
+    label = args.name or DEFAULT_TENANT_LABEL
+    tid = resolve_tenant_arg(label) or die(f"there is no tenant '{label}'")
+    if want == "show":
+        t = load_tenants().get(tid) or {}
+        print(f"tenant '{label}': apps may lay shares: "
+              f"{'on' if t.get('app_shares') else 'off'}")
+        return
+    if want not in ("on", "off"):
+        die("usage: oaap tenant shares <label> on|off|show")
+    ok, msg = tenant_app_shares_apply(tid, want == "on",
+                                      who=os.environ.get("SUDO_USER") or "root")
+    if not ok:
+        die(msg)
+    print(msg)
 
 
 def _tenant_people_cli(args):
@@ -23819,6 +23963,39 @@ def twin_client_add(label, tid, reads, days=None, who="root", active_types=None,
                  + (f", share from {share['root']} along {','.join(share['relations'])}"
                     if share else "") + f", key {res['id']}")
     return res["secret"], res["expires"]
+
+
+def app_shares_end_all(instance, tid, who="root"):
+    """End every live share `instance` laid (RFC-0145 §14.2): marked ended in
+    the tenant's twin, every key of each share's principal revoked, the
+    principal deactivated. -> how many were live."""
+    if not re.fullmatch(r"[0-9a-f-]{36}", tid or "") or not _twin_schema_exists(f"twin_{tid}"):
+        return 0
+    schema = f"twin_{tid}"
+    if _store_psql(f"SELECT to_regclass('\"{schema}\".app_shares')").stdout.strip() in ("", ):
+        return 0
+    out = _store_psql(
+        f'UPDATE "{schema}".app_shares SET ended_at = now(), ended_by = {_sql_lit(who)} '
+        f"WHERE instance = {_sql_lit(instance)} AND ended_at IS NULL RETURNING principal").stdout
+    principals = [ln.strip() for ln in out.splitlines()
+                  if ln.strip().startswith("client:app-")]
+    for p in principals:
+        _identity_exec(
+            "import json, os, app as m\n"
+            "name = os.environ['OAAP_R_NAME']\n"
+            "for k in m.load_keys():\n"
+            "    if k['principal'] == name and not k.get('revoked'):\n"
+            "        m.revoke_key(k['id'])\n"
+            "with m.users_rw() as users:\n"
+            "    u = m.find_user(users, name)\n"
+            "    if u is not None:\n"
+            "        u['active'] = False\n"
+            "        m.save_users(users)\n"
+            "print(json.dumps({'ok': True}))\n",
+            {"OAAP_R_NAME": p})
+        audit_tenant("twin.app-share.end", tid, subject=p, who=who,
+                     detail=f"laid by {instance}; keys revoked, principal deactivated")
+    return len(principals)
 
 
 def twin_client_remove(label, who="root"):
@@ -34562,6 +34739,8 @@ def _install_from_dir(pkg, args, source):
         text = declaration_text(contributes, consumes)
         if text:
             print(f"NOTE (RFC-0031 D7): {text}")
+        if shares_of(m):
+            print(f"NOTE (RFC-0145 D14): {shares_sentence(shares_of(m))}")
         if has_profile("store") and _store_running():
             if dm_section:
                 model_register_data_model(dm_origin, app["id"],
@@ -35054,6 +35233,9 @@ def _install_from_dir(pkg, args, source):
         # Manifest 0.22 (RFC-0126): the gateway serves /platform/people on
         # this instance's site only when its manifest asks.
         "people_invite": people_wanted(m),
+        # Manifest 0.27 (RFC-0145 §14.2): the shape the app may share in --
+        # the twin's door /twin/v1/shares reads it from here.
+        "shares": shares_of(m),
         # Manifest 0.24 (RFC-0144): the door /platform/shortlinks, and what
         # the app offers to its tenant (the tenant names one provider, §1).
         "shortlinks_create": shortlinks_wanted(m),
@@ -35479,6 +35661,14 @@ def remove_instance(reg, name, purge):
             model_unbind(name)
         except (Exception, SystemExit) as e:    # noqa: BLE001
             print(f"WARNING: the data-model bindings of '{local}' stay: {e}.")
+        # RFC-0145 §14.2: the shares the app laid end with it -- the
+        # partner's next read is refused, the replica stays marked ended (D6)
+        try:
+            n = app_shares_end_all(name, inst.get("tenant") or "", who="removal")
+            if n:
+                print(f"Ended {n} share(s) '{local}' had laid for partners (RFC-0145).")
+        except (Exception, SystemExit) as e:    # noqa: BLE001
+            print(f"WARNING: the shares of '{local}' were not ended: {e}.")
     # RFC-0073 stage 3 / oaap.core.tenant 2.9.1: the gateway's sign-in
     # clients are disabled, never deleted. Best effort, like the keys.
     try:
@@ -52116,7 +52306,7 @@ def build_parser():
                                "rename", "face", "idp", "policy", "adopt", "remove",
                                "build", "recipe", "egress", "allow", "disallow",
                                "domain", "domains", "templates", "people",
-                               "shortlinks", "org"])
+                               "shortlinks", "org", "shares"])
     # RFC-0119 section 4.5: the operator withdraws an app's templates per tenant
     pten.add_argument("--block", dest="block_app", default=None,
                       help="for 'templates': the app id whose assistant templates "

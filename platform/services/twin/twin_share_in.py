@@ -814,14 +814,20 @@ def replica_of(conn, owner_origin):
         cur.execute("SELECT to_regclass('share_in') IS NOT NULL AS ok")
         if not cur.fetchone()["ok"]:
             return None
-        cur.execute("SELECT label, address, personal, ended_at FROM share_in WHERE label = %s",
-                    (label,))
+        cur.execute("SELECT label, address, personal, ended_at, summary FROM share_in "
+                    "WHERE label = %s", (label,))
         r = cur.fetchone()
     if not r:
         return None
+    # RFC-0145 §14.2: a share an app laid carries the way back to ordering --
+    # an https address at the provider, shown as a link, nothing else
+    link = (r.get("summary") or {}).get("link")
+    if not (isinstance(link, str) and link.startswith("https://") and len(link) < 400):
+        link = None
     return {"share": r["label"], "address": r["address"], "personal": r["personal"] or {},
             "ended_at": r["ended_at"].isoformat().replace("+00:00", "Z")
-            if r["ended_at"] else None}
+            if r["ended_at"] else None, "link": link,
+            "by": (r.get("summary") or {}).get("by")}
 
 
 def listing(conn):

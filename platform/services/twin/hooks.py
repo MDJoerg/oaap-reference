@@ -67,6 +67,7 @@ import psycopg2.extras
 import bus_model as bm
 import twin_read as tr
 import twin_share as tsh
+import twin_app_share as tas
 import twin_share_in as tsin
 import twin_sync as tsy
 
@@ -566,11 +567,14 @@ def main():
                 continue
             try:
                 with conn:
-                    for hid, what in run_tenant(conn, tid, clients, closed,
+                    # RFC-0145 §14.2: the shares apps laid live in the tenant's table
+                    mine = dict(clients)
+                    mine.update(tas.records(conn, tid, live=True))   # an ended one is gone (§13)
+                    for hid, what in run_tenant(conn, tid, mine, closed,
                                                 hook_origin(tid, tenants)):
                         if what not in ("nothing", "waiting"):
                             log(f"{schema} webhook {hid}: {what}")
-                    for hid, what in deliver_notes(conn, tid, clients, closed):
+                    for hid, what in deliver_notes(conn, tid, mine, closed):
                         if what != "waiting":
                             log(f"{schema} webhook {hid}: {what}")
                 for iid, what in run_incoming(conn, tid, tenants, closed):

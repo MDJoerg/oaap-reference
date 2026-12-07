@@ -6691,17 +6691,29 @@ liest. Alles andere -- andere Kunden, Artikel, Personen -- nennt ihm keine Tür,
 Änderungsstrom. Personenbezogene Felder gehen nur mit, wenn du sie einzeln mit Begründung nennst;
 der Partner sieht Feld und Begründung vor dem Einlösen und danach. Fällt ein Objekt aus dem Teilbaum,
 meldet der Strom <code>share.left</code> (RFC-0145).</p>
+<form method="post" action="/zugaenge/integration/app-freigaben" style="margin:.5rem 0">
+<input type="hidden" name="on" value="{{ 'nein' if app_shares else 'ja' }}">
+<strong>Apps dürfen Freigaben anlegen:</strong> {{ 'ja' if app_shares else 'nein' }}
+<button class="btn">{{ 'Ausschalten' if app_shares else 'Einschalten' }}</button>
+<span class="muted">Eine App (etwa <code>bestand</code>) legt dann je Kundenkonto eine Freigabe an, genau
+in der Form, die ihr Manifest bei der Installation genannt hat; das Ticket sieht der Kontoverwalter
+des Kunden einmal. Ausschalten beendet keine Freigabe, es verhindert die nächste (RFC-0145 D14).</span>
+</form>
 {% if shares %}
 <table><tr><th>Freigabe</th><th>ab</th><th>entlang</th><th>Objekte jetzt</th><th>zuletzt geprüft</th><th>an den Partner</th></tr>
-{% for s in shares %}<tr><td><code>{{ s.client }}</code><br><span class="muted">{{ s.types|join(', ') }}{% if s.groups %} · Gruppen {{ s.groups|join(', ') }}{% endif %}</span></td>
+{% for s in shares %}<tr><td><code>{{ s.client }}</code>{% if s.by %}<br>angelegt von <strong>{{ s.by }}</strong>{% if s.ref %} ({{ s.ref }}){% endif %}{% endif %}{% if s.ended %}<br><strong>beendet</strong> {{ s.ended[:16]|replace('T', ' ') }}{% endif %}<br><span class="muted">{{ s.types|join(', ') }}{% if s.groups %} · Gruppen {{ s.groups|join(', ') }}{% endif %}</span></td>
 <td>{% if s.root_title %}<a href="/zwilling/object/{{ s.root.split(':')[-1] }}">{{ s.root_title }}</a>{% else %}<strong>Wurzel fehlt</strong> <code>{{ s.root }}</code>{% endif %}</td>
 <td>{{ s.relations|join(', ') }}{% if s.personal %}<br><span class="muted">personenbezogen:
 {% for k in s.personal %}<code>{{ k }}</code> ({{ (s.reasons or {}).get(k) or 'ohne Begründung' }}){% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}</td><td>{{ s.size }}</td>
 <td>{{ ((s.state or {}).checked_at or '–')[:16]|replace('T', ' ') }}</td>
-<td><form method="post" action="/zugaenge/integration/freigabe-koppeln">
+<td>{% if s.by %}{% if not s.ended %}<span class="muted">Das Ticket stellt die App aus.</span>
+<form method="post" action="/zugaenge/integration/app-freigabe-beenden">
+<input type="hidden" name="client" value="{{ s.client }}">
+<button class="btn">Freigabe beenden</button></form>{% else %}–{% endif %}
+{% else %}<form method="post" action="/zugaenge/integration/freigabe-koppeln">
 <input type="hidden" name="client" value="{{ s.client }}">
 <select name="window">{% for m, t in windows %}<option value="{{ m }}"{% if m == 1440 %} selected{% endif %}>{{ t }}</option>{% endfor %}</select>
-<button class="btn">Kopplung erzeugen</button></form></td></tr>
+<button class="btn">Kopplung erzeugen</button></form>{% endif %}</td></tr>
 {% endfor %}</table>
 <p class="muted">Die Kopplung übergibt den Schlüssel der Freigabe an die Plattform des Partners:
 er fügt das Ticket dort unter <em>Integration → Eingehende Freigaben</em> ein, seine Plattform löst
@@ -6873,6 +6885,54 @@ COUPLE_SHARE_BODY = """
 </div>
 <a class="btn" href="/zugaenge/integration">Fertig</a>
 """
+
+
+@app.post("/zugaenge/integration/app-freigaben")
+def integration_app_shares_switch():
+    """RFC-0145 D14: the tenant admin lets the tenant's apps lay shares."""
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    tid, label, role = sc
+    if role not in ("tenant_admin", "server_admin"):
+        return redirect("/zugaenge/integration?error=" + quote(
+            "Diesen Schalter stellt der tenant_admin."))
+    jid = management_api.enqueue(tid, role, "app-shares-switch",
+                                 {"tenant": label, "on": request.form.get("on") == "ja"},
+                                 action="tenant-recipe")
+    return redirect(f"/zugaenge/integration?job={jid}")
+
+
+@app.post("/zugaenge/integration/app-freigabe-beenden")
+def integration_app_share_end():
+    """End a share an app laid (RFC-0145 §14.2): the twin marks it ended
+    and identity revokes its key -- the partner's next read is refused."""
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    tid, _label, _role = sc
+    client = (request.form.get("client") or "").strip()[:120]
+    try:
+        r = TWIN_INTERNAL.post(f"{TWIN}/internal/twin/app-shares/end", timeout=30,
+                               json={"principal": client}, headers={
+                                   "X-OAAP-Person-User": caller_name(),
+                                   "X-OAAP-Person-Tenant": tid,
+                                   "X-OAAP-Person-Roles": ",".join(caller_roles())})
+        doc = r.json() if r.content else {}
+    except (requests.RequestException, ValueError):
+        r, doc = None, {"error": "Der Zwilling antwortet gerade nicht."}
+    if r is None or r.status_code != 200:
+        return redirect("/zugaenge/integration?error=" + quote(
+            str(doc.get("error") or "Die Freigabe wurde nicht beendet.")))
+    return redirect("/zugaenge/integration?msg=" + quote(
+        f"Freigabe {client} beendet"
+        + ("" if doc.get("keys_revoked") else
+           " -- der Schlüssel ist noch nicht widerrufen: " + str(doc.get("error") or "?"))
+        + "."))
 
 
 @app.post("/zugaenge/integration/freigabe-koppeln")
@@ -7057,6 +7117,7 @@ def integration_page():
     return page(INTEGRATION_BODY, "Integration", "keys", label=label,
                 clients=clients, hooks=_integration_hooks(tid),
                 shares=_integration_twin(tid, "shares"),
+                app_shares=bool((load_tenants().get(tid) or {}).get("app_shares")),
                 incoming=_integration_twin(tid, "incoming"),
                 may_erase=bool(set(caller_roles()) & {"tenant_admin", "server_admin"}),
                 windows=coupling.WINDOW_CHOICES, error=request.args.get("error"),
@@ -15467,6 +15528,8 @@ TWIN_OBJECT_BODY = """
 <code>{{ obj.replica.share }}</code> von <code>{{ obj.replica.address }}</code> -- nur der Anbieter
 ändert sie (RFC-0145).{% if obj.replica.ended_at %} <strong>Freigabe beendet am
 {{ obj.replica.ended_at[:10] }}</strong>: die Kopie bleibt, sie bekommt nichts mehr.{% endif %}</p>
+{% if obj.replica.link and not obj.replica.ended_at %}<p><a class="btn" href="{{ obj.replica.link }}" rel="noopener" target="_blank">Beim Anbieter bestellen</a>
+<span class="muted">öffnet {{ obj.replica.by or 'die App' }} beim Anbieter; dort meldest du dich an wie bisher.</span></p>{% endif %}
 {% if obj.replica.personal %}<p class="muted">Personenbezogene Felder vom Anbieter:
 {% for k, w in obj.replica.personal.items() %}<code>{{ k }}</code> ({{ w or 'ohne Begründung' }}){% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}</div>
 {% endif %}

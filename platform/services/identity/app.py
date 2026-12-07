@@ -2849,6 +2849,8 @@ def key_coupling_refusal(users, actor_name, principal, roles, instance):
     `instance` -> '' or a sentence. The rules of the people's key door
     (keys_create), asked once at issue and AGAIN at redemption: a ticket
     redeemed in seven days carries the rights its issuer holds then."""
+    if str(actor_name or "").startswith("instance:"):
+        return app_share_refusal(users, actor_name, principal, roles, instance)
     role, actor_tenant, err = authority(actor_name)
     if not role:
         return err or "Nicht berechtigt."
@@ -2881,7 +2883,102 @@ def key_coupling_refusal(users, actor_name, principal, roles, instance):
 
 SHARE_NOT_IN_BROWSER = ("Eine Freigabe wird auf der Seite „Eingehende Freigaben“ der Plattform "
                         "des Partners eingelöst, nicht im Browser.")
-SHARE_SUMMARY_KEYS = ("root", "root_title", "relations", "types", "groups", "personal")
+SHARE_SUMMARY_KEYS = ("root", "root_title", "relations", "types", "groups", "personal",
+                      "link", "by")
+APP_SHARE_PREFIX = "client:app-"
+
+
+def app_share_refusal(users, actor_name, principal, roles, instance):
+    """RFC-0145 §14.2 (D14, D15): why the app instance `actor_name` may not
+    have a share ticket for `principal` -> '' or a sentence. Asked at issue
+    and again at redemption, like a person's rights: the instance must still
+    be an active machine of the tenant, the tenant must still let apps lay
+    shares, and the principal must be that instance's own share client."""
+    me = find_user(users, actor_name)
+    if not me or me.get("kind") != "machine" or not me.get("active", True):
+        return f"'{actor_name}' ist keine Instanz dieses Knotens (mehr)."
+    tid = me.get("tenant") or ""
+    if not (known_tenants().get(tid) or {}).get("app_shares"):
+        return ("Dieser Mandant lässt Apps keine Freigaben anlegen -- der tenant_admin "
+                "schaltet es auf der Seite „Freigaben“ ein (RFC-0145 D14).")
+    inst = actor_name[len("instance:"):]
+    if not str(principal or "").startswith(f"{APP_SHARE_PREFIX}{inst}-"):
+        return "Eine App koppelt nur ihre eigenen Freigaben."
+    target = find_user(users, principal)
+    if not target or target.get("kind") != "machine" or target.get("tenant") != tid:
+        return f"Diesen Prinzipal gibt es nicht: '{principal}'."
+    if not target.get("active", True):
+        return f"'{principal}' ist deaktiviert (die Freigabe ist beendet)."
+    if instance != TWIN_SCOPE or sorted(roles or []) != ["user"]:
+        return "Eine Freigabe koppelt einen Schlüssel mit der Rolle user, nur für den Zwilling."
+    return ""
+
+
+@app.post("/internal/app-shares")
+def app_share_create():
+    """RFC-0145 §14.2 (D15): the twin asks for the ticket of a share an app
+    laid. The twin has checked the manifest's shape and the root; identity
+    checks the instance and the tenant's switch, makes the share's machine
+    principal and the ticket (code and link born here), and answers the
+    ticket line once -- the key itself is born at redemption."""
+    body = request.get_json(force=True, silent=True) or {}
+    inst = str(body.get("instance") or "")
+    principal = str(body.get("principal") or "")
+    actor = f"instance:{inst}"
+    if not re.fullmatch(r"client:app-[a-z0-9-]{1,90}", principal) \
+            or not principal.startswith(f"{APP_SHARE_PREFIX}{inst}-"):
+        return {"error": "Eine App koppelt nur ihre eigenen Freigaben."}, 400
+    with users_rw() as users:
+        me = find_user(users, actor)
+        if not me or me.get("kind") != "machine" or not me.get("active", True):
+            return {"error": f"'{inst}' ist keine Instanz dieses Knotens."}, 403
+        tid = me.get("tenant") or ""
+        if find_user(users, principal) is None:
+            users.append({"username": principal, "kind": "machine", "password_hash": "",
+                          "display_name": f"Freigabe von {inst}"[:80], "roles": ["user"],
+                          "groups": [], "tenant": tid, "active": True})
+            save_users(users)
+    code, link = coupling.new_code(), coupling.new_link()
+    status, ans = coupling_create_key(
+        actor, principal, ["user"], TWIN_SCOPE, str(body.get("label") or "Freigabe")[:80],
+        365, body.get("window") or 1440, coupling.digest(code), coupling.digest(link),
+        kind="twin-share", share=body.get("share"))
+    if status != 201:
+        return ans, status
+    d = dict(ans["coupling"])
+    try:
+        d.update(coupling.probe_trust(d.get("address", "")[len("https://"):]))
+    except Exception:  # noqa: BLE001 -- a public address needs no pin
+        pass
+    tk = coupling.share_ticket(d, code)
+    return {"ok": True, "coupling": d.get("id"), "until": d.get("until"),
+            "address": d.get("address"), "ticket": coupling.encode(tk)}, 201
+
+
+@app.post("/internal/app-shares/end")
+def app_share_end():
+    """The end of an app's share (the app, its tenant_admin, or the app's
+    removal): every key of its principal revoked, the principal
+    deactivated -- the partner's next read is refused (RFC-0145 D6)."""
+    body = request.get_json(force=True, silent=True) or {}
+    principal = str(body.get("principal") or "")
+    if not principal.startswith(APP_SHARE_PREFIX):
+        return {"error": "Das ist keine Freigabe einer App."}, 400
+    n = 0
+    for k in load_keys():
+        if k.get("principal") == principal and not k.get("revoked"):
+            revoke_key(k["id"])
+            n += 1
+    tid = ""
+    with users_rw() as users:
+        u = find_user(users, principal)
+        if u is not None:
+            tid = u.get("tenant") or ""
+            u["active"] = False
+            save_users(users)
+    audit("app_share.end", tid, subject=principal, who=str(body.get("by") or "?")[:80],
+          detail=f"{n} key(s) revoked, principal deactivated")
+    return {"ok": True, "revoked": n}
 
 
 def _share_summary(raw):
