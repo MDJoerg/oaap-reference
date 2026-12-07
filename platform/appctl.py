@@ -6784,7 +6784,7 @@ def _read_file(path):
 # node already in the field, or every extension to the format becomes a
 # flag day for the whole fleet.
 MANIFEST_MAJOR = 0
-MANIFEST_MINOR = 27     # 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
+MANIFEST_MINOR = 28     # 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
                         # 0.3 adds data_model/contributes/consumes
                         # (RFC-0031 Schritt 2, oaap.data.model 0.1);
                         # 0.4 adds launchpad.group/embeddable
@@ -18339,6 +18339,8 @@ def validate_manifest(m):
             errs.extend(open_errors(m["open"]))
         # Manifest 0.27 (RFC-0145 §14.2): the shape the app may share in.
         errs.extend(shares_errors(m))
+        # Manifest 0.28 (runtime 2.47, RFC-0146 §12): rights per instance.
+        errs.extend(instance_rights_errors(m))
         # Manifest 0.21 (oaap.events.bus 0.1, RFC-0127): the events the app
         # publishes and wants. Here without the package (every schema
         # stands in as an empty object); install checks the files too
@@ -19160,8 +19162,11 @@ def model_bind_declarations(instance, tenant_id, contributes, consumes, explicit
     # longer asks for. What this deploy did not bind goes.
     keep = " OR ".join(f"(type_key = {_sql_lit(k)} AND direction = {_sql_lit(d)})"
                        for d, _e, k in resolved) or "FALSE"
+    # Runtime 2.47: a binding the tenant granted per instance is not the
+    # manifest's to remove; instance_rights_bind() keeps those.
     _store_psql("DELETE FROM oaap_model.bindings "
-                f"WHERE instance = {_sql_lit(instance)} AND NOT ({keep});")
+                f"WHERE instance = {_sql_lit(instance)} AND NOT ({keep}) "
+                f"AND declared_as <> {_sql_lit(INSTANCE_RIGHT_MARK)};")
     return resolved
 
 
@@ -21637,6 +21642,298 @@ def events_url(port):
 def events_wanted(inst):
     ev = (inst or {}).get("events") or {}
     return bool(ev.get("publishes") or ev.get("subscribes"))
+
+
+# ------------------------------------- rights per instance (runtime 2.47)
+#
+# Manifest 0.28 `instance_rights` (RFC-0146 §12, D9): a general integration
+# package -- one package, many instances, each for another purpose -- cannot
+# name the twin types and events each instance needs. It declares that the
+# tenant grants them per instance; the declaration grants nothing. The
+# grants live in the record's `granted` (kept across installs like
+# `throttle`), the twin bindings carry INSTANCE_RIGHT_MARK and the record's
+# `events` is the manifest's declaration plus the granted types -- so the
+# catalogue, the door and the key read the one place they always read.
+INSTANCE_RIGHT_KINDS = ("twin", "events")
+INSTANCE_RIGHT_MARK = "(instance right)"
+GRANT_KINDS = {"read": "twin", "write": "twin", "publish": "events", "subscribe": "events"}
+GRANT_TYPE_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,119}$")
+
+
+def instance_rights_errors(m):
+    r = m.get("instance_rights")
+    if r is None:
+        return []
+    if not isinstance(r, dict) or set(r) - set(INSTANCE_RIGHT_KINDS):
+        return ["instance_rights: an object with " + " and ".join(INSTANCE_RIGHT_KINDS) + " only"]
+    return [f"instance_rights.{k}: true or false" for k, v in sorted(r.items())
+            if not isinstance(v, bool)]
+
+
+def instance_rights_of(m):
+    """The kinds the manifest lets the tenant grant per instance (only a
+    literal true), e.g. ['events', 'twin']."""
+    r = m.get("instance_rights")
+    if not isinstance(r, dict) or instance_rights_errors(m):
+        return []
+    return sorted(k for k in INSTANCE_RIGHT_KINDS if r.get(k) is True)
+
+
+def granted_of(inst):
+    """The record's grants in one shape: {reads, writes, publishes,
+    subscribes}, empty lists where nothing is granted."""
+    g = (inst or {}).get("granted") or {}
+    return {"reads": [t for t in g.get("reads") or [] if isinstance(t, str)],
+            "writes": [t for t in g.get("writes") or [] if isinstance(t, str)],
+            "publishes": [p for p in g.get("publishes") or [] if isinstance(p, dict)],
+            "subscribes": [s for s in g.get("subscribes") or [] if isinstance(s, dict)]}
+
+
+def instance_event_prefix(app_id, name):
+    """The namespace of an instance's own granted types:
+    app.<app-id>.<instance>. with the dashes dropped (oaap.events.bus §2.1)."""
+    return bus_model.app_type_prefix(app_id) + str(name).replace("-", "") + "."
+
+
+def events_with_grants(declared, granted, app_id, name):
+    """The manifest's events entry (or None) with the granted types added
+    -- None when there is neither. A granted type the manifest declares
+    too is the manifest's."""
+    pubs = list((declared or {}).get("publishes") or [])
+    subs = list((declared or {}).get("subscribes") or [])
+    have_p = {p["type"] for p in pubs}
+    have_s = {s["type"] for s in subs}
+    for p in (granted or {}).get("publishes") or []:
+        if p.get("type") in have_p or not str(p.get("type", "")).startswith(
+                instance_event_prefix(app_id, name)):
+            continue
+        pubs.append({"type": p["type"], "title": p.get("title") or p["type"], "subject": "",
+                     "semantic_id": None, "audience": p.get("audience") or "tenant",
+                     "listed": [], "personal": False, "schema": {"type": "object"},
+                     "granted": True})
+        have_p.add(p["type"])
+    for s in (granted or {}).get("subscribes") or []:
+        if s.get("type") in have_s:
+            continue
+        subs.append({"type": s["type"], "why": s.get("why") or "", "addressed_only": False,
+                     "granted": True})
+        have_s.add(s["type"])
+    if declared is None and not pubs and not subs:
+        return None
+    return {"publishes": pubs, "subscribes": subs,
+            "endpoint": (declared or {}).get("endpoint") or ""}
+
+
+def instance_rights_bind(name, tenant_id, inst):
+    """Write the granted twin types as bindings marked INSTANCE_RIGHT_MARK
+    and drop every marked binding that is no longer granted (all of them
+    when the manifest does not let the tenant grant `twin`). A binding the
+    manifest declares as well stays the manifest's. Returns the type keys
+    bound."""
+    _model_ensure_schema()
+    g = granted_of(inst) if "twin" in ((inst or {}).get("instance_rights") or []) else {}
+    want = [("consumes", t) for t in g.get("reads") or []] + \
+           [("contributes", t) for t in g.get("writes") or []]
+    for direction, key in want:
+        _store_psql(
+            "INSERT INTO oaap_model.activations (tenant_id, type_key) VALUES "
+            f"({_sql_lit(tenant_id)}, {_sql_lit(key)}) ON CONFLICT DO NOTHING;")
+        _store_psql(
+            "INSERT INTO oaap_model.bindings "
+            "(instance, type_key, direction, declared_as, role, group_key, fields) "
+            f"VALUES ({_sql_lit(name)}, {_sql_lit(key)}, {_sql_lit(direction)}, "
+            f"{_sql_lit(INSTANCE_RIGHT_MARK)}, "
+            f"{_sql_lit('owner' if direction == 'contributes' else '')}, '', '') "
+            "ON CONFLICT (instance, type_key, direction) DO NOTHING;")
+    keep = " OR ".join(f"(type_key = {_sql_lit(k)} AND direction = {_sql_lit(d)})"
+                       for d, k in want) or "FALSE"
+    _store_psql("DELETE FROM oaap_model.bindings "
+                f"WHERE instance = {_sql_lit(name)} "
+                f"AND declared_as = {_sql_lit(INSTANCE_RIGHT_MARK)} AND NOT ({keep});")
+    return [k for _d, k in want]
+
+
+def instance_rights_apply(name, reg=None, quiet=False):
+    """After a grant or a revocation: bindings, the record's `events`, the
+    keys, the gateway site, and the container when its environment
+    changed. Returns a list of sentences of what happened."""
+    reg = reg if reg is not None else load_registry()
+    inst = reg["instances"][name]
+    said = []
+    if is_rehearsal(inst):
+        return ["a rehearsal gets no rights per instance"]
+    rights = inst.get("instance_rights") or []
+    g = granted_of(inst)
+    tid = resolve_tenant(inst.get("tenant"))
+    if not tid:
+        die(f"'{name}': its tenant is not known on this node")
+    env = load_env(name, inst)
+    before = dict(env)
+    if "twin" in rights or any(b.get("declared_as") == INSTANCE_RIGHT_MARK
+                               for b in (model_bindings_of(name) if _store_running() else [])):
+        if not _store_running():
+            die("the store is not running -- twin rights cannot be written now")
+        bound = instance_rights_bind(name, tid, inst)
+        if bound:
+            _twin_ensure_schema(tid)
+            if "OAAP_PLATFORM_KEY" not in env:
+                env["OAAP_PLATFORM_KEY"] = _twin_issue_instance_key(name, tid)
+                env["OAAP_TWIN_URL"] = f"http://{GATEWAY_CONTAINER}/twin"
+                said.append("issued OAAP_PLATFORM_KEY/OAAP_TWIN_URL")
+    declared = inst.get("events_manifest")
+    if declared is None and "events_manifest" not in inst:
+        # recorded before 0.28: the record's events are the manifest's
+        declared = {k: [x for x in (inst.get("events") or {}).get(k) or [] if not x.get("granted")]
+                    for k in ("publishes", "subscribes")} if inst.get("events") else None
+        if declared is not None:
+            declared["endpoint"] = (inst.get("events") or {}).get("endpoint") or ""
+        inst["events_manifest"] = declared
+    entry = events_with_grants(declared, g if "events" in rights else {},
+                               inst.get("app_id") or "", name)
+    inst["events"] = entry
+    if entry and (entry.get("publishes") or entry.get("subscribes")):
+        if _store_running():
+            _twin_ensure_schema(tid)
+        if "OAAP_EVENTS_KEY" not in env:
+            env["OAAP_EVENTS_KEY"] = _events_issue_key(name, tid)
+            said.append("issued OAAP_EVENTS_KEY/OAAP_EVENTS_URL")
+        if inst.get("port"):
+            env["OAAP_EVENTS_URL"] = events_url(inst["port"])
+    save_registry(reg)
+    if env != before:
+        save_env(name, env, inst)
+    write_app_caddy(name, inst)
+    refresh_generated_sites()
+    reload_gateway()
+    have = container_env(inst.get("container", ""))
+    if have is not None and any((have.get(k) or "") != (env.get(k) or "")
+                                for k in ("OAAP_PLATFORM_KEY", "OAAP_TWIN_URL",
+                                          "OAAP_EVENTS_KEY", "OAAP_EVENTS_URL")):
+        recreate_instance_containers(name, instance_services(inst), inst.get("storage") or [],
+                                     inst.get("endpoints"), inst=inst, cause="setting",
+                                     detail="Rechte je Instanz")
+        said.append("container recreated")
+    return said
+
+
+def rights_lines(name, inst):
+    """What `oaap app rights <instance>` shows."""
+    rights = inst.get("instance_rights") or []
+    g = granted_of(inst)
+    out = [f"{name}: rights per instance "
+           + (f"({', '.join(rights)})" if rights else "-- the manifest declares none (0.28)")]
+    for kind, key in (("read", "reads"), ("write", "writes")):
+        for t in g[key]:
+            out.append(f"  {kind:<9} {t}" + ("" if "twin" in rights else "   (not applied)"))
+    for p in g["publishes"]:
+        out.append(f"  publish   {p.get('type')}  {p.get('audience') or 'tenant'}  "
+                   f"\"{p.get('title') or ''}\"" + ("" if "events" in rights else "   (not applied)"))
+    for s in g["subscribes"]:
+        out.append(f"  subscribe {s.get('type')}  \"{s.get('why') or ''}\""
+                   + ("" if "events" in rights else "   (not applied)"))
+    if "events" in rights:
+        out.append(f"  own event types start with {instance_event_prefix(inst.get('app_id') or '', name)}")
+    if len(out) == 1 + (1 if "events" in rights else 0):
+        out.insert(1, "  nothing granted")
+    return out
+
+
+def instance_rights_change(name, op, kind, what, title="", why="", audience="",
+                           who="root", role="root"):
+    """Grant or revoke one right (op 'grant'|'revoke'). Dies with the
+    sentence on a refusal; returns (lines said, changed)."""
+    reg = load_registry()
+    inst = reg["instances"].get(name)
+    if not inst:
+        die(f"no instance named '{name}'")
+    if is_rehearsal(inst):
+        die("a rehearsal gets no rights per instance (runtime 2.47)")
+    if kind not in GRANT_KINDS:
+        die("kind: one of " + ", ".join(GRANT_KINDS))
+    need = GRANT_KINDS[kind]
+    if op == "grant" and need not in (inst.get("instance_rights") or []):
+        die(f"'{name}' ({inst.get('app_id')}) does not let the tenant grant '{need}' "
+            "per instance (manifest 0.28 instance_rights)")
+    what = str(what or "").strip()
+    g = granted_of(inst)
+    changed = False
+    if kind in ("read", "write"):
+        lst = g["reads" if kind == "read" else "writes"]
+        if op == "grant":
+            if not GRANT_TYPE_KEY_RE.match(what):
+                die(f"'{what}' is not a type key")
+            if what not in {t["key"] for t in model_type_index()}:
+                die(f"no registered type '{what}' on this node (oaap model types)")
+            if what not in lst:
+                lst.append(what)
+                changed = True
+        elif what in lst:
+            lst.remove(what)
+            changed = True
+    else:
+        key = "publishes" if kind == "publish" else "subscribes"
+        lst = g[key]
+        idx = [i for i, x in enumerate(lst) if x.get("type") == what]
+        if op == "grant":
+            if kind == "publish":
+                prefix = instance_event_prefix(inst.get("app_id") or "", name)
+                err = bus_model.own_type_error(what, inst.get("app_id") or "")
+                if err:
+                    die(err)
+                if not what.startswith(prefix):
+                    die(f"'{what}': an instance publishes under its own namespace '{prefix}…'")
+                aud = audience or "tenant"
+                if aud not in ("tenant", "addressed"):
+                    die("audience: tenant or addressed")
+                t = " ".join(str(title or "").split())
+                if not t or len(t) > 120:
+                    die("--title: required, at most 120 characters")
+                rec = {"type": what, "title": t, "audience": aud}
+            else:
+                err = bus_model.type_error(what)
+                if err:
+                    die(err)
+                if what.startswith("oaap.") and what not in bus_model.PLATFORM_TYPES:
+                    die(f"{what} is not a platform type")
+                w = " ".join(str(why or "").split())
+                if not w or len(w) > 200:
+                    die("--why: required, at most 200 characters")
+                rec = {"type": what, "why": w}
+            if idx:
+                if lst[idx[0]] != rec:
+                    lst[idx[0]] = rec
+                    changed = True
+            else:
+                if len(lst) >= bus_model.MAX_TYPES:
+                    die(f"at most {bus_model.MAX_TYPES} types per list")
+                lst.append(rec)
+                changed = True
+        elif idx:
+            del lst[idx[0]]
+            changed = True
+    if not changed:
+        return [f"{name}: nothing to change ({op} {kind} {what})"], False
+    inst["granted"] = g
+    said = instance_rights_apply(name, reg)
+    audit_tenant("instance.rights", resolve_tenant(inst.get("tenant")) or "", name, who=who, role=role,
+                 detail=f"{op} {kind} {what}")
+    return [f"{name}: {op} {kind} {what}"] + [f"  {s}" for s in said], True
+
+
+def cmd_app_rights(args):
+    reg = load_registry()
+    inst = reg["instances"].get(args.name)
+    if not inst:
+        die(f"no instance named '{args.name}'")
+    if not args.op:
+        print("\n".join(rights_lines(args.name, inst)))
+        return
+    if args.op not in ("grant", "revoke") or not args.kind or not args.what:
+        die("usage: oaap app rights <instance> [grant|revoke <read|write|publish|subscribe> <what>]")
+    lines, _changed = instance_rights_change(args.name, args.op, args.kind, args.what,
+                                             title=args.title, why=args.why,
+                                             audience=args.audience)
+    print("\n".join(lines))
 
 
 def events_catalog_write(reg=None):
@@ -34767,6 +35064,14 @@ def _install_from_dir(pkg, args, source):
     dm_section = m.get("data_model")
     contributes = m.get("contributes") or []
     consumes = m.get("consumes") or []
+    # Runtime 2.47 (manifest 0.28, RFC-0146 §12): what the tenant granted
+    # this instance, kept in its record; never for a rehearsal.
+    inst_rights = instance_rights_of(m)
+    inst_granted = granted_of(inst) if (inst and not rehearsal) else granted_of(None)
+    events_manifest = events_entry
+    events_entry = events_with_grants(
+        events_entry, inst_granted if "events" in inst_rights else {}, app["id"], name)
+    twin_granted = "twin" in inst_rights and bool(inst_granted["reads"] or inst_granted["writes"])
     # RFC-0031 §4: a data_models artefact (no 'services') registers its
     # types under origin 'model:<id>', never 'app:<id>' -- it is not an
     # app, it never runs a container. Found while building the first
@@ -34866,6 +35171,12 @@ def _install_from_dir(pkg, args, source):
                   "this app's data-model declarations were NOT registered or "
                   "bound (oaap.data.model 0.1 §2.1), and its twin schema was "
                   "NOT provisioned (oaap.data.twin 0.1).")
+    # Runtime 2.47: the twin types the tenant granted this instance -- and
+    # the marked bindings dropped when the manifest no longer allows them.
+    if not rehearsal and not is_artefact and ("twin" in inst_rights or (inst or {}).get("granted"))             and has_profile("store") and _store_running():
+        if instance_rights_bind(name, twin_tenant, {"instance_rights": inst_rights,
+                                                   "granted": inst_granted}):
+            _twin_ensure_schema(twin_tenant)
 
     # oaap.data.model 0.1 §2.8: a data_models artefact has no service, no
     # route, no health check -- and therefore no instance either. It
@@ -34982,7 +35293,7 @@ def _install_from_dir(pkg, args, source):
     # every earlier key an orphan nobody revoked. NOT for a rehearsal,
     # for the same reason its schema is not provisioned above: RFC-0030
     # rehearsal.
-    if (contributes or consumes) and not rehearsal and "OAAP_PLATFORM_KEY" not in env:
+    if (contributes or consumes or twin_granted) and not rehearsal             and "OAAP_PLATFORM_KEY" not in env:
         env["OAAP_PLATFORM_KEY"] = _twin_issue_instance_key(name, twin_tenant)
         env["OAAP_TWIN_URL"] = f"http://{GATEWAY_CONTAINER}/twin"
         print(f"Issued a machine-principal API key for '{name}' (RFC-0031 "
@@ -35322,6 +35633,10 @@ def _install_from_dir(pkg, args, source):
         # Manifest 0.21 (oaap.events.bus 0.1): what the app publishes (with
         # its schemas) and wants -- the catalogue is written from this.
         "events": events_entry,
+        # Manifest 0.28 (runtime 2.47): the manifest's own declaration, and
+        # the kinds the tenant may grant per instance; `granted` is kept below.
+        "events_manifest": events_manifest,
+        "instance_rights": inst_rights,
         # Manifest 0.22 (RFC-0126): the gateway serves /platform/people on
         # this instance's site only when its manifest asks.
         "people_invite": people_wanted(m),
@@ -35416,6 +35731,10 @@ def _install_from_dir(pkg, args, source):
         # RFC-0140 stage 3: and whether they redirect
         if inst.get("alias_mode") in ALIAS_MODES:
             reg["instances"][name]["alias_mode"] = inst["alias_mode"]
+    # runtime 2.47: what the tenant granted per instance is its decision,
+    # kept like a throttle -- and applied only while the manifest allows
+    if inst and inst.get("granted") and not rehearsal:
+        reg["instances"][name]["granted"] = granted_of(inst)
     # same for a throttle override (RFC-0010): a deployment must not
     # silently reset an operator's rate decision to the default
     if inst and inst.get("throttle") is not None:
@@ -51807,6 +52126,18 @@ def build_parser():
     pv.add_argument("groups", nargs="?", default="",
                     help="comma-separated group tags, e.g. buero,finanzen (with 'groups')")
     pv.set_defaults(fn=cmd_visibility)
+    prg = sub.add_parser("rights",
+                         help="twin and event types the tenant grants per instance "
+                              "(manifest 0.28 instance_rights, runtime 2.47)")
+    prg.add_argument("name")
+    prg.add_argument("op", nargs="?", choices=["grant", "revoke"])
+    prg.add_argument("kind", nargs="?", choices=list(GRANT_KINDS))
+    prg.add_argument("what", nargs="?", help="a type key (read, write) or an event type")
+    prg.add_argument("--title", default="", help="publish: what the event says")
+    prg.add_argument("--why", default="", help="subscribe: why the instance wants it")
+    prg.add_argument("--audience", default="", choices=["", "tenant", "addressed"],
+                     help="publish: tenant (default) or addressed")
+    prg.set_defaults(fn=cmd_app_rights)
     pdst = sub.add_parser("destination",
                           help="named targets an instance may be bound to "
                                "(oaap.net.destinations 0.1, RFC-0033)")
