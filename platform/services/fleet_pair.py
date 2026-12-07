@@ -32,6 +32,14 @@ import ssl
 import time
 
 PREFIX = "OAAP-PAIR1."
+# RFC-0136 stage 2 (fleet-node): the hub hands a node code over in the one
+# form every coupling has, `OAAP-COUPLE1.<base64url(json)>` with kind
+# `fleet-node`. Its content is the node code itself (type, mac, nonce ...),
+# plus kind/redeem/until, all under the mac. OAAP-PAIR1 stays readable, and
+# the node passes the code on to the entry in OAAP-PAIR1 form, so an entry
+# of an older version checks the same object with the same mac.
+COUPLE_PREFIX = "OAAP-COUPLE1."
+COUPLE_KIND = "fleet-node"
 TTL = 15 * 60                   # D4: a code lives 15 minutes
 REVOKE_SKEW = 5 * 60            # a revoke call older than this is refused
 CLASSES = ("alive", "metrics", "status", "events")
@@ -55,20 +63,38 @@ def encode(obj):
     return PREFIX + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
+def encode_ticket(obj):
+    """The form a person is handed: OAAP-COUPLE1 for a node code of kind
+    fleet-node, OAAP-PAIR1 for everything else."""
+    if obj.get("kind") == COUPLE_KIND:
+        raw = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return COUPLE_PREFIX + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return encode(obj)
+
+
 def decode(text):
     """The object in a pairing file or pasted text. Whitespace and line
-    breaks (a mail client wraps) are ignored."""
+    breaks (a mail client wraps) are ignored. Reads OAAP-PAIR1 and, for a
+    node code, OAAP-COUPLE1 of kind fleet-node (RFC-0136 stage 2)."""
     s = "".join((text or "").split())
     if len(s) > MAX_TEXT:
         raise Refusal("Das ist keine Kopplungsdatei (zu groß).")
-    if not s.startswith(PREFIX):
-        raise Refusal("Das ist keine Kopplungsdatei (sie beginnt mit OAAP-PAIR1.).")
-    body = s[len(PREFIX):]
+    if s.startswith(COUPLE_PREFIX):
+        body = s[len(COUPLE_PREFIX):]
+    elif s.startswith(PREFIX):
+        body = s[len(PREFIX):]
+    else:
+        raise Refusal("Das ist keine Kopplungsdatei (sie beginnt mit OAAP-COUPLE1. "
+                      "oder OAAP-PAIR1.).")
     try:
         raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
         obj = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         raise Refusal("Die Kopplungsdatei ist beschädigt.") from None
+    if s.startswith(COUPLE_PREFIX) and isinstance(obj, dict) and             obj.get("kind") != COUPLE_KIND:
+        raise Refusal(f"Das ist eine Kopplung für einen Schlüssel "
+                      f"({obj.get('kind') or '?'}), nicht für einen Knoten der Flotte. "
+                      "Sie wird beim Aussteller eingelöst, nicht hier.")
     if not isinstance(obj, dict) or obj.get("v") != 1 or \
             obj.get("type") not in ("node-code", "entry-offer"):
         raise Refusal("Diese Art Kopplungsdatei kennt dieser Knoten nicht.")
@@ -118,9 +144,11 @@ def make_entry_offer(entry, https, broker, fp, now, address=""):
 
 
 def make_node_code(hub, entry, place, secret, node, now, replace=False,
-                   address="", broker_address=""):
+                   address="", broker_address="", couple=False):
     """-> (text, record to keep at the hub). `place` is the hub's record of
-    the entry: https, broker, fp."""
+    the entry: https, broker, fp. `couple`: hand it over as OAAP-COUPLE1 of
+    kind fleet-node (RFC-0136 stage 2); without, OAAP-PAIR1 (a node older
+    than 0.1.486 reads only that)."""
     node = (node or "").strip().lower()
     if not NODE_RE.match(node):
         raise Refusal("Name des Knotens: 2–40 Zeichen, Kleinbuchstaben, Ziffern, '-'.")
@@ -134,8 +162,11 @@ def make_node_code(hub, entry, place, secret, node, now, replace=False,
         obj["address"] = address
     if broker_address:
         obj["broker_address"] = broker_address
+    if couple:
+        obj.update({"kind": COUPLE_KIND, "redeem": f"https://{place['https']}/fleet/pair/claim",
+                    "until": obj["expires"], "issuer": hub})
     obj["mac"] = mac(obj, secret)
-    return encode(obj), {"nonce": digest(nonce), "node": node, "entry": entry,
+    return encode_ticket(obj), {"nonce": digest(nonce), "node": node, "entry": entry,
                          "expires": int(now + TTL), "replace": bool(replace)}
 
 
@@ -152,7 +183,7 @@ def expired(obj, now):
 
 def preview(obj):
     """What a person must see before confirming -- no secret is in it."""
-    out = {k: obj.get(k) for k in ("type", "hub", "entry", "https", "broker", "node",
+    out = {k: obj.get(k) for k in ("type", "kind", "hub", "entry", "https", "broker", "node",
                                      "replace", "expires", "address")
            if obj.get(k) not in (None, "")}
     return out

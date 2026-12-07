@@ -20814,7 +20814,7 @@ FLEET_PAIR_BODY = """
   <h3>Kopplungsdatei einspielen</h3>
   <form method="post" action="/flotte/kopplung/pruefen" enctype="multipart/form-data">
     <p><input type="file" name="file" accept=".oaap-pair,.txt"></p>
-    <p><textarea name="text" rows="3" style="width:100%;font-family:monospace" placeholder="… oder den Text einfügen (beginnt mit OAAP-PAIR1.)"></textarea></p>
+    <p><textarea name="text" rows="3" style="width:100%;font-family:monospace" placeholder="… oder den Text einfügen (beginnt mit OAAP-COUPLE1. oder OAAP-PAIR1.)"></textarea></p>
     <button>Prüfen</button>
     <span class="muted">Es passiert noch nichts: zuerst zeigt die Seite, wohin und was gesendet wird.</span>
   </form>
@@ -20893,6 +20893,7 @@ FLEET_PAIR_CONFIRM = """
   an die Zentrale <strong>{{ p.hub }}</strong>
   {% if p.entry != p.hub %}über den Eingang <strong>{{ p.entry }}</strong>{% else %}direkt{% endif %}
   (<code>{{ p.broker }}</code>).</p>
+  {% if p.kind %}<p class="muted">Art der Kopplung: <code>{{ p.kind }}</code> (OAAP-COUPLE1, RFC-0136).</p>{% endif %}
   {% if p.replace %}<p class="warn">Der Code ist „als Ersatz“ erzeugt: ein früherer Schlüssel für diesen Namen wird widerrufen.</p>{% endif %}
   {% if current %}<p class="muted">Bisher: {{ current }} — das wird ersetzt.</p>{% endif %}
   <p class="muted">Gültig bis {{ p.expires[11:16] }} UTC. Der Knoten ruft dafür {{ p.https }} an und

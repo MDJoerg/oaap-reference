@@ -65,6 +65,52 @@ ok("ungültiger Knotenname abgelehnt",
 ok("ohne TLS-Broker kein Code", "TLS" in refused(
     fp.make_node_code, "hub1", "e", dict(PLACE, broker="mqtt://x"), "g", "node1", NOW))
 
+print("\n=== A2: OAAP-COUPLE1, Art fleet-node (RFC-0136 Stufe 2) ===")
+ctext, crec = fp.make_node_code("hub1", "entry1", PLACE, "geheim", "node1", NOW, couple=True)
+cobj = fp.decode(ctext)
+ok("die Zentrale gibt OAAP-COUPLE1 aus", ctext.startswith(fp.COUPLE_PREFIX), ctext[:20])
+ok("Art fleet-node, Einlöseadresse, Frist und Aussteller im Ticket",
+   cobj.get("kind") == "fleet-node" and cobj.get("type") == "node-code"
+   and cobj.get("redeem") == "https://entry.example/fleet/pair/claim"
+   and cobj.get("until") == cobj.get("expires") and cobj.get("issuer") == "hub1", cobj)
+ok("umbrochen (Mail) lesbar",
+   fp.decode("\n".join(ctext[i:i + 50] for i in range(0, len(ctext), 50)))["node"] == "node1")
+ok("Vorschau nennt die Art, kein Geheimnis",
+   fp.preview(cobj).get("kind") == "fleet-node" and "mac" not in fp.preview(cobj)
+   and "nonce" not in fp.preview(cobj))
+# the node passes it on in OAAP-PAIR1 form (fleet_pair_apply): an entry of an
+# older version reads that, and the mac covers kind/redeem/until as well
+st_c = {"hubs": {"hub1": {"secret": "geheim"}}}
+k_c = []
+ans_c = fp.claim_node(st_c, {"code": fp.encode(cobj), "node": "node1"}, NOW + 5, "entry1",
+                      lambda n, l="": [], lambda n, h: (k_c.append(n), ("k1", "s1"))[1],
+                      lambda kid: None)
+ok("der Eingang prüft das weitergereichte Ticket (OAAP-PAIR1, gleiche Signatur)",
+   ans_c.get("ok") and ans_c.get("user") == "k1", ans_c)
+ans_c2 = fp.claim_node({"hubs": {"hub1": {"secret": "geheim"}}}, {"code": ctext}, NOW + 5,
+                       "entry1", lambda n, l="": [], lambda n, h: ("k2", "s2"),
+                       lambda kid: None)
+ok("... und ebenso das Ticket selbst (OAAP-COUPLE1)", ans_c2.get("user") == "k2", ans_c2)
+forged_c = fp.encode_ticket(dict(cobj, redeem="https://evil.example/fleet/pair/claim"))
+ok("Einlöseadresse umgeschrieben: Signatur bricht", "ungültig" in refused(
+    fp.claim_node, {"hubs": {"hub1": {"secret": "geheim"}}}, {"code": forged_c}, NOW,
+    "entry1", lambda n, l="": [], lambda n, h: ("k3", "s3"), lambda kid: None))
+import base64 as _b64                                          # noqa: E402
+
+
+def _couple(doc):
+    raw = json.dumps(doc).encode("utf-8")
+    return fp.COUPLE_PREFIX + _b64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+why = refused(fp.decode, _couple({"v": 1, "kind": "platform-key", "code": "c1_x"}))
+ok("ein Ticket für einen Schlüssel wird hier nicht genommen (mit Satz)",
+   "platform-key" in why and "nicht für einen Knoten" in why, why)
+ok("ohne Art (OAAP-COUPLE1 mit node-code, aber kind fehlt): abgelehnt",
+   "nicht für einen Knoten" in refused(fp.decode, _couple(dict(cobj, kind=None))))
+ok("die alte Form bleibt die Vorgabe des Moduls (ältere Knoten)",
+   text.startswith(fp.PREFIX) and "kind" not in fp.decode(text))
+
 print("\n=== A: der Eingang prüft einen Code ===")
 
 
@@ -351,6 +397,7 @@ def _apply(r):
 def fake_post(host, path, body, fpin, address="", timeout=40):
     target = next(r for r in ROLES.values() if r.host == host)
     CALLS.append((host, path, address))
+    BODIES.append(body)
     with as_role(target):
         good, msg, ans = a.fleet_pair_public({"op": path.rsplit("/", 1)[-1], "args": body})
     return (200, ans) if good else (403, {"ok": False, "error": msg})
@@ -366,6 +413,7 @@ def fake_run(cmd, **kw):
 
 
 CALLS = []
+BODIES = []
 fp.peer_fingerprint = lambda host, port=443, address="", timeout=5: "ab" * 32
 fp.post = fake_post
 a.run = fake_run
@@ -415,6 +463,14 @@ ok("D2 Knoten gekoppelt: Sender zeigt auf den Eingang, als node1",
 ok("D2 Klassen wie gewählt, alive immer", cfg["classes"] == ["alive", "metrics", "status"], cfg)
 ok("D2 der Schlüssel trägt die Zentrale im Etikett", nk[0]["label"] == "pair:hub1", nk)
 ok("D2 der Anruf ging an den Eingang", CALLS[-1][:2] == ("entry.example", "/fleet/pair/claim"))
+ok("D2 die Zentrale gab OAAP-COUPLE1 aus (RFC-0136 Stufe 2)",
+   code.startswith("OAAP-COUPLE1.") and fp.decode(code)["kind"] == "fleet-node", code[:20])
+ok("D2 der Knoten reichte OAAP-PAIR1 weiter (ältere Eingänge lesen das)",
+   str(BODIES[-1].get("code", "")).startswith("OAAP-PAIR1."), BODIES[-1].get("code", "")[:20])
+with as_role(H):
+    old_code, _ = a.fleet_pair_code("node1", via="entry1", old_form=True)
+ok("D2 --old-form: OAAP-PAIR1 ohne Art (für Knoten vor 0.1.486)",
+   old_code.startswith("OAAP-PAIR1.") and "kind" not in fp.decode(old_code), old_code[:20])
 with as_role(N):
     why = refused(a.fleet_pair_apply, code, None)
 ok("D3 derselbe Code noch einmal: abgelehnt", "schon benutzt" in why, why)
@@ -503,7 +559,13 @@ ok("D11 nur server_admin", not good and "server_admin" in msg)
 with as_role(H):
     good, msg, f = a.fleet_pair_job({"op": "code", "args": {"node": "node6", "via": "entry1"}},
                                     "server_admin", "x")
-ok("D11 der Auftrag des Portals liefert die Datei", good and f.startswith(fp.PREFIX), msg)
+ok("D11 der Auftrag des Portals liefert die Datei (OAAP-COUPLE1)",
+   good and f.startswith(fp.COUPLE_PREFIX), msg)
+with as_role(H):
+    good, msg, f = a.fleet_pair_job({"op": "code", "args": {"node": "node6", "via": "entry1",
+                                                          "old_form": True}},
+                                    "server_admin", "x")
+ok("D11 ... und auf Wunsch in der alten Form", good and f.startswith(fp.PREFIX), msg)
 with as_role(N):
     good, msg, _ = a.fleet_pair_public({"op": "unpair", "args": {"node": "node1",
                                                                   "key": "oaapk_falsch"}})

@@ -18891,6 +18891,59 @@ def _model_ensure_schema():
             PRIMARY KEY (instance, type_key, direction)
         );
     """)
+    # The one change a tenant's own twin role may make to a row it did not
+    # just insert (0.1.486): an ADDITIVE extension of a type of its own
+    # tenant -- a group type gains attributes/relations, an object type a
+    # status value (twin_sync._replace, RFC-0120 D8/D9). The role has
+    # INSERT on the shared table, never UPDATE (see _twin_ensure_schema);
+    # this function is the narrow door instead of a broad grant. It runs
+    # as its owner and checks, in the database, what a broad UPDATE could
+    # not: the caller's login role is this tenant's (twin_<tenant>), the
+    # row is of origin tenant:<tenant> and activated for it, and key, 'on'
+    # and created_by stay while attributes/relations only grow. A
+    # superuser (tests, appctl on the host) passes the role check.
+    _store_psql("""
+        CREATE OR REPLACE FUNCTION oaap_model.extend_tenant_type(
+                p_tenant text, p_key text, p_definition text)
+            RETURNS void LANGUAGE plpgsql SECURITY DEFINER
+            SET search_path = pg_catalog, pg_temp AS $f$
+        DECLARE
+            r record;
+            old jsonb;
+            new jsonb;
+        BEGIN
+            IF session_user::text <> 'twin_' || p_tenant AND NOT COALESCE(
+                    (SELECT rolsuper FROM pg_roles WHERE rolname = session_user), false) THEN
+                RAISE EXCEPTION 'role % may not change types of tenant %',
+                    session_user, p_tenant USING ERRCODE = '42501';
+            END IF;
+            SELECT d.kind, d.definition INTO r
+              FROM oaap_model.type_definitions d
+              JOIN oaap_model.activations a
+                ON a.type_key = d.key AND a.tenant_id = p_tenant
+             WHERE d.key = p_key AND d.origin = 'tenant:' || p_tenant
+               FOR UPDATE OF d;
+            IF NOT FOUND OR r.kind NOT IN ('object_types', 'group_types') THEN
+                RAISE EXCEPTION 'type % is not a type of tenant %', p_key, p_tenant
+                    USING ERRCODE = '42501';
+            END IF;
+            old := r.definition::jsonb;
+            new := p_definition::jsonb;
+            IF new->>'key' IS DISTINCT FROM old->>'key'
+               OR new->>'on' IS DISTINCT FROM old->>'on'
+               OR new->>'created_by' IS DISTINCT FROM old->>'created_by'
+               OR NOT (COALESCE(old->'attributes', '[]'::jsonb)
+                       <@ COALESCE(new->'attributes', '[]'::jsonb))
+               OR NOT (COALESCE(old->'relations', '[]'::jsonb)
+                       <@ COALESCE(new->'relations', '[]'::jsonb)) THEN
+                RAISE EXCEPTION 'the change of % is not additive', p_key
+                    USING ERRCODE = '42501';
+            END IF;
+            UPDATE oaap_model.type_definitions SET definition = p_definition
+             WHERE key = p_key;
+        END $f$;
+        REVOKE ALL ON FUNCTION oaap_model.extend_tenant_type(text, text, text) FROM PUBLIC;
+    """)
 
 
 def model_types(tenant_id=None):
@@ -19199,7 +19252,9 @@ def _twin_ensure_schema(tenant_id):
         secrets_map[schema] = {"role": schema, "password": password}
         _twin_secrets_save(secrets_map)
     # The registry the twin reads (oaap.data.model 0.1 §2 calls it
-    # exactly that). Granted every time -- harmless once already
+    # exactly that), with the function extend_tenant_type (0.1.486).
+    _model_ensure_schema()
+    # Granted every time -- harmless once already
     # granted, and repairs a schema a human created by hand.
     _store_psql(
         f'GRANT USAGE ON SCHEMA oaap_model TO "{schema}"; '
@@ -19221,6 +19276,13 @@ def _twin_ensure_schema(tenant_id):
     # else (its own Python enforces the invariants a grant alone cannot).
     _store_psql(
         f'GRANT INSERT ON oaap_model.type_definitions, oaap_model.activations '
+        f'TO "{schema}";')
+    # ... and the one additive change of its own types (0.1.486, RFC-0120
+    # D8/D9): not UPDATE on the table, but EXECUTE on the narrow function
+    # _model_ensure_schema keeps (called above), which checks tenant and
+    # additivity itself.
+    _store_psql(
+        'GRANT EXECUTE ON FUNCTION oaap_model.extend_tenant_type(text, text, text) '
         f'TO "{schema}";')
     _twin_ensure_tables(schema)
     # Stamp LAST: a run that fails halfway leaves the old stamp, so the
@@ -41971,9 +42033,11 @@ def _pair_need_hub():
         raise fleet_pair.Refusal("Dieser Knoten ist keine Zentrale (Profil 'fleet-hub').")
 
 
-def fleet_pair_code(node, via="", lan=False, replace=False, now=None):
+def fleet_pair_code(node, via="", lan=False, replace=False, now=None, old_form=False):
     """A node code -> (text, record). `via` names a paired entry; empty or
-    this node's own name is a direct pairing with the hub's own broker."""
+    this node's own name is a direct pairing with the hub's own broker.
+    The text is an OAAP-COUPLE1 ticket of kind fleet-node (RFC-0136 stage 2);
+    `old_form` writes OAAP-PAIR1 for a node older than 0.1.486."""
     _pair_need_hub()
     now = now or time.time()
     me = fleet_node_name()
@@ -41993,7 +42057,8 @@ def fleet_pair_code(node, via="", lan=False, replace=False, now=None):
                 e = entries[me]
             text, rec = fleet_pair.make_node_code(me, me, place, e["secret"], node, now,
                                                   replace, address=https_addr,
-                                                  broker_address=broker_addr)
+                                                  broker_address=broker_addr,
+                                                  couple=not old_form)
         else:
             e = entries.get(via)
             if not e:
@@ -42005,12 +42070,13 @@ def fleet_pair_code(node, via="", lan=False, replace=False, now=None):
                                          f"({type(exc).__name__}).") from None
             text, rec = fleet_pair.make_node_code(
                 me, via, {"https": e["https"], "broker": e["broker"], "fp": fp},
-                e["secret"], node, now, replace)
+                e["secret"], node, now, replace, couple=not old_form)
         d["hub"]["codes"] = [c for c in d["hub"].get("codes") or []
                              if c.get("expires", 0) > now] + [rec]
         (d["hub"].get("removed") or {}).pop(rec["node"], None)
     audit_fleet({"event": "pair.code", "node": rec["node"], "entry": via,
-                 "replace": bool(replace)})
+                 "replace": bool(replace),
+                 "form": "OAAP-PAIR1" if old_form else "OAAP-COUPLE1"})
     return text, rec
 
 
@@ -42287,7 +42353,8 @@ def fleet_pair_job(req, role, actor):
     try:
         if op == "code":
             text, rec = fleet_pair_code(str(a.get("node") or ""), str(a.get("via") or ""),
-                                        bool(a.get("lan")), bool(a.get("replace")))
+                                        bool(a.get("lan")), bool(a.get("replace")),
+                                        old_form=bool(a.get("old_form")))
             return (True, f"Code für {rec['node']} erzeugt, gültig bis "
                           f"{time.strftime('%H:%M', time.localtime(rec['expires']))}.", text)
         if op == "offer":
@@ -42331,7 +42398,8 @@ def cmd_fleet_pair(args):
             return
         if act == "code":
             text, rec = fleet_pair_code(args.label or die("fleet pair code <node>"),
-                                        args.via or "", args.lan, args.replace)
+                                        args.via or "", args.lan, args.replace,
+                                        old_form=args.old_form)
             out = args.out
             if out:
                 fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -52877,6 +52945,9 @@ def build_parser():
                          "connects to its LAN address")
     pf.add_argument("--replace", action="store_true",
                     help="for 'pair code': the node was reinstalled; its old key goes")
+    pf.add_argument("--old-form", dest="old_form", action="store_true",
+                    help="for 'pair code': write OAAP-PAIR1 instead of an OAAP-COUPLE1 "
+                         "ticket (a node older than 0.1.486 reads only that)")
     pf.add_argument("--classes", default=None,
                     help="for 'pair apply|classes': what this node sends, e.g. "
                          "alive,metrics,status,events (alive always)")

@@ -135,14 +135,16 @@ def _register(conn, tenant_id, kind, key, definition):
     _activate(conn, tenant_id, key)
 
 
-def _replace(conn, key, definition):
-    """The one UPDATE of the registry this module makes: an additive change of
-    a group type of this tenant (new attributes or relations appended) -- the
-    same as `oaap data model register` of a higher version, which overwrites
-    the definition row too."""
+def _replace(conn, tenant_id, key, definition):
+    """The one change of the registry this module makes: an additive change of
+    a type of this tenant (new attributes or relations appended, a status
+    grown) -- the same as `oaap data model register` of a higher version.
+    The tenant's role has no UPDATE on the shared table; the function
+    oaap_model.extend_tenant_type (appctl._model_ensure_schema) checks tenant
+    and additivity in the database and writes the row (0.1.486)."""
     with conn.cursor() as cur:
-        cur.execute("UPDATE oaap_model.type_definitions SET definition = %s WHERE key = %s",
-                    (json.dumps(definition), key))
+        cur.execute("SELECT oaap_model.extend_tenant_type(%s, %s, %s)",
+                    (tenant_id, key, json.dumps(definition)))
 
 
 def _attr_definition(a, principal):
@@ -231,7 +233,7 @@ def create_types(conn, tenant_id, label, principal, body, may_write):
         merged, changed = tst.merge_declaration(d.get("status"),
                                                 tst.check_declaration(ot["status"]))
         if changed:
-            _replace(conn, type_key, dict(d, status=merged))
+            _replace(conn, tenant_id, type_key, dict(d, status=merged))
             created.append(f"{type_key} (status)")
             unchanged.remove(type_key)
     for g in groups:
@@ -300,7 +302,7 @@ def create_types(conn, tenant_id, label, principal, body, may_write):
         if more_a or more_r:
             old = dict(old, attributes=(old.get("attributes") or []) + more_a,
                        relations=(old.get("relations") or []) + more_r)
-            _replace(conn, gkey, old)
+            _replace(conn, tenant_id, gkey, old)
             created.append(f"{gkey} (+{', '.join(more_a + more_r)})")
         else:
             unchanged.append(gkey)
