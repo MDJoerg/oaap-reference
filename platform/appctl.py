@@ -21991,7 +21991,7 @@ def tenant_people_apply(label, on, accept_version="", who="root", out=print):
 
 def tenant_app_shares_apply(tid, on, who="root"):
     """RFC-0145 D14: the tenant lets its apps lay shares (`app_shares`) --
-    the tenant admin's switch on the page Freigaben, off by default.
+    the tenant admin's switch in the portal under Zugänge → Integration, off by default.
     Switching it off ends no share; it refuses the next one and the
     redemption of every ticket not yet redeemed."""
     tenants = load_tenants()

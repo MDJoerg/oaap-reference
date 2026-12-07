@@ -3112,7 +3112,7 @@ def v1_app_share_lay():
             return jsonify({"error": shape}), 403
         if not (tenant_record(tenant_id) or {}).get("app_shares"):
             return jsonify({"error": "this tenant does not let apps lay shares -- the tenant "
-                                     "admin switches it on on the page Freigaben (RFC-0145 "
+                                     "admin switches it on in the portal under Zugänge → Integration (RFC-0145 "
                                      "D14)"}), 403
         b = request.get_json(silent=True)
         if not isinstance(b, dict):
@@ -3211,7 +3211,7 @@ def v1_app_share_end(principal):
 
 @app.post("/internal/twin/app-shares/end")
 def twin_app_share_end_person():
-    """The tenant admin ends an app's share on the page Freigaben."""
+    """The tenant admin ends an app's share in the portal under Zugänge → Integration."""
     person, err, code = require_person()
     if err:
         return err, code
