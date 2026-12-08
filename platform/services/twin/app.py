@@ -191,7 +191,20 @@ def resolve_instance(name):
     inst = load_registry().get("instances", {}).get(name)
     if inst is None:
         return None
-    return {"tenant": inst["tenant"], "origin": f"app:{inst['app_id']}"}
+    return {"tenant": inst["tenant"], "origin": instance_origin(name, inst)}
+
+
+def instance_origin(name, inst):
+    """The origin an instance writes under (oaap.data.twin 0.27 §2.35,
+    RFC-0146 D12): `app:<id>`, and for a package whose tenant grants twin
+    rights per instance (`instance_rights` with `twin`, runtime 2.47)
+    `app:<id>:<instance>` -- two instances of one general package (Node-RED)
+    never share keys, groups or objects. Every other app keeps `app:<id>`,
+    so nothing written before moves."""
+    origin = f"app:{inst['app_id']}"
+    if "twin" in (inst.get("instance_rights") or []):
+        origin += ":" + name
+    return origin
 
 
 def resolve_remote(label):

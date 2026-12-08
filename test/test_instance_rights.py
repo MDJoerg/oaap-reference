@@ -229,6 +229,49 @@ if tsy:
     except Exception as e:
         ok("a manifest's group_key opens nothing", "not active" in str(e), e)
 
+    tsy._type_row = lambda conn, k: ({"kind": "group_types", "origin": "app:node-red"},
+                                     {"on": "StockArticle"})
+    class Cur2(Cur):
+        n = 0
+        def fetchone(self):          # the group: not active; its object type: active
+            Cur2.n += 1
+            return None if Cur2.n % 2 else {"?column?": 1}
+
+    class Conn2:
+        def cursor(self): return Cur2()
+
+    d3 = tsy.Door(Conn2(), "t1", "inv1-flows", "app:node-red:inv1-flows", [])
+    ok("D12: the package's own group type under the instance's origin",
+       d3._group_type("nodered.own", "StockArticle") == {"on": "StockArticle"})
+    Cur2.n = 0
+    d4 = tsy.Door(Conn2(), "t1", "x", "app:node-redx", [])
+    try:
+        d4._group_type("nodered.own", "StockArticle")
+        ok("D12: a look-alike origin owns nothing", False)
+    except Exception as e:
+        ok("D12: a look-alike origin owns nothing", "not active" in str(e), e)
+
+print("8. the origin per instance (D12)")
+import ast as _ast
+TWIN_APP = os.path.join(PLATFORM, "services", "twin", "app.py")
+_tree = _ast.parse(open(TWIN_APP, encoding="utf-8").read())
+_ns = {}
+for _n in _tree.body:
+    if isinstance(_n, _ast.FunctionDef) and _n.name == "instance_origin":
+        exec(compile(_ast.Module([_n], []), TWIN_APP, "exec"), _ns)
+io_ = _ns["instance_origin"]
+ok("a package with twin rights per instance: app:<id>:<instance>",
+   io_("inv1-flows", {"app_id": "node-red", "instance_rights": ["events", "twin"]})
+   == "app:node-red:inv1-flows")
+ok("events only: unchanged", io_("x", {"app_id": "node-red", "instance_rights": ["events"]}) == "app:node-red")
+ok("every other app: app:<id>", io_("inv1-sortiment", {"app_id": "sortiment"}) == "app:sortiment")
+ok("resolve_instance uses it", "instance_origin(name, inst)" in open(TWIN_APP, encoding="utf-8").read())
+sys.path.insert(0, os.path.join(PLATFORM, "services", "portal"))
+import twin_view as _tv
+ok("the portal names the instance", _tv.origin_label("app:node-red:inv1-flows") == "App node-red (inv1-flows)",
+   _tv.origin_label("app:node-red:inv1-flows"))
+ok("... and an app as before", _tv.origin_label("app:sortiment") == "App sortiment")
+
 print()
 print("ALL PASS" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

@@ -391,7 +391,11 @@ class Door:
             cur.execute("SELECT 1 FROM oaap_model.activations WHERE tenant_id = %s "
                         "AND type_key = %s", (self.tenant_id, gkey))
             active = cur.fetchone() is not None or gkey in self.granted_groups
-            if not active and row is not None and row["origin"] == self.origin:
+            # D12: an instance writing under app:<id>:<instance> still owns
+            # the group types its package (app:<id>) defines
+            if not active and row is not None and (
+                    row["origin"] == self.origin
+                    or self.origin.startswith(str(row["origin"]) + ":")):
                 # 0.24: an app's own group types are activated with their
                 # object type at install, not one by one -- the app writes
                 # its own group when the object type is active (found on

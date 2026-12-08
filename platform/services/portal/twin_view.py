@@ -27,7 +27,10 @@ def origin_label(origin):
     if origin == "tenant" or origin.startswith("tenant:"):
         return "Mandant"
     if origin.startswith("app:"):
-        return f"App {origin[4:]}"
+        # D12 (oaap.data.twin 0.27): app:<id>:<instance> for a package with
+        # rights per instance
+        app_id, _, inst = origin[4:].partition(":")
+        return f"App {app_id}" + (f" ({inst})" if inst else "")
     if origin.startswith("model:"):
         return f"Datenmodell {origin[6:]}"
     return origin or "?"
