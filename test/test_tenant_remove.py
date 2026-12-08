@@ -173,7 +173,7 @@ write_users([])
 print("\n=== B7: der Zwilling eines Mandanten (0.1.494) ===")
 t7 = make("zwilling")
 schema = f"twin_{t7}"
-db = {"rows": {"objects": 0, "relay_watermark": 1, "relations": 0}, "types": {},
+db = {"rows": {"objects": 0, "relay_watermark": 1, "relations": 0, "events": 0}, "types": {},
       "sql": [], "up": True, "schema": True}
 
 
@@ -211,6 +211,8 @@ out, code = remove("zwilling", yes=True)
 ok("ein Zwilling mit Zeilen haelt fest und nennt sie", code != 0
    and "92 row(s)" in out and "objects 80" in out, out)
 ok("... und nichts wurde geloescht", not any("DROP" in q for q in db["sql"]), db["sql"])
+ok("Ereignisse type.* zaehlen nicht (sie halten das Modell fest, nicht Daten)",
+   any("events\" WHERE kind NOT LIKE 'type.%'" in q for q in db["sql"]), db["sql"])
 db["rows"].update(objects=0, relations=0)
 db["types"] = {"Probe": 0, "Geteilt": 1}
 out, code = remove("zwilling", yes=True)

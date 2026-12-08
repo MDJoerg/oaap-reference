@@ -10689,7 +10689,9 @@ def _tenant_twin(tid):
     Since 0.1.493 an integration client makes a twin for a tenant with no
     app, so an empty tenant can have one. An empty twin is not a holding:
     `tenant remove` drops it with the tenant. A twin with any row in any of
-    its tables (the one row `relay_watermark` is born with aside) is one.
+    its tables is one -- aside from the one row `relay_watermark` is born
+    with and the `type.*` events, which record the model, not data (found
+    on oaap-test: games2 held one, `type.created` of its probe type).
     Types of the tenant's own (`t.<tenant>.*`) without data are its model,
     like its logo: there is no verb that takes one back, so counted as a
     holding they would be the same dead end as B6 -- they go with the tenant
@@ -10713,6 +10715,7 @@ def _tenant_twin(tid):
         if tables:
             sql = " UNION ALL ".join(
                 f"SELECT '{t}', count(*) FROM \"{schema}\".\"{t}\""
+                + (" WHERE kind NOT LIKE 'type.%'" if t == "events" else "")
                 for t in tables)
             for line in _store_psql(sql).stdout.splitlines():
                 t, _, n = line.strip().partition("|")
