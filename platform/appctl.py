@@ -533,6 +533,7 @@ def instance_egress_closed(inst):
 
 
 EGRESS_ENV = "OAAP_EGRESS"
+CHANNEL_ENV = "OAAP_INSTANCE_CHANNEL"  # RFC-0146 stage 3, runtime 2.48
 
 
 def egress_tell(name, inst, closed):
@@ -21976,6 +21977,245 @@ def cmd_app_rights(args):
                                              group=getattr(args, "group", ""))
     print("\n".join(lines))
 
+# ------------------------------------------ flows test -> production (RFC-0146 §13)
+# A Node-RED test instance keeps its flows as a project in a repository of the
+# tenant's Forgejo; production receives exactly the commit the test instance
+# runs (D14) and edits nothing (D15). Credentials never travel (D16). Git
+# speaks SSH only inside: the platform links the instances with Forgejo
+# (RFC-0016), no port is open (D17). Every key is the instance's own and only
+# its public half passes the setup doors.
+FLOWS_KEY_WAIT = 45        # seconds a fresh instance gets to make its key
+
+
+class FlowsRefused(Exception):
+    """A sentence a person can act on."""
+
+
+def _flows_door_git(key, inst, actor="root", wait=0):
+    """The instance's answer to `GET ?kind=git`; waits for its key when asked."""
+    deadline = time.time() + wait
+    while True:
+        doc, why = setup_call(key, inst, "GET", query="kind=git", actor=actor)
+        if why:
+            raise FlowsRefused(why)
+        if doc.get("kind") != "git":
+            raise FlowsRefused(f"'{key}' does not know flows in Git (setup kind git; "
+                               "node-red 0.3.0 or newer)")
+        if doc.get("public_key") or time.time() >= deadline:
+            return doc
+        time.sleep(3)
+
+
+def _flows_post(key, inst, items, actor):
+    doc, why = setup_call(key, inst, "POST", body={"v": 1, "items": items}, actor=actor)
+    if why:
+        raise FlowsRefused(why)
+    res = (doc.get("results") or [{}])[0]
+    if res.get("result") not in ("made", "present"):
+        raise FlowsRefused(f"'{key}': {res.get('result') or 'no answer'} -- {res.get('note') or ''}".strip())
+    return res
+
+
+def _flows_link(reg, a, b):
+    """Link a with b (RFC-0016) unless they are; returns the refusal or ''."""
+    for who in (a, b):
+        why = rehearsal_refusal(reg, who, "a flows repository")
+        if why:
+            return why
+    why = egress_link_refusal(reg, a, b)
+    if why:
+        return why
+    inst = reg["instances"][a]
+    links = set(inst.get("links") or [])
+    if b not in links:
+        inst["links"] = sorted(links | {b})
+        save_registry(reg)
+    return setup_link_network(reg, a, b)
+
+
+def flows_remote(reg, fj, repo):
+    """The SSH address an instance linked with Forgejo `fj` reaches `repo` at."""
+    return f"ssh://git@{reg['instances'][fj]['container']}/{repo}.git"
+
+
+def _flows_production_of(reg, test):
+    """(key, record) of the production instance `test` promotes to, or (None, None)."""
+    local = instance_name(test, reg["instances"][test])
+    if not local.endswith("-test"):
+        return None, None
+    key, _t, existing = promotion_target(reg, test, local[:-5])
+    return (key, existing) if existing is not None else (None, None)
+
+
+def flows_connect(test, fj, repo="", who="root", role="root"):
+    """Give a Node-RED test instance (and its production instance, if there
+    is one) a repository in the tenant's Forgejo. Returns the lines said."""
+    reg = load_registry()
+    inst, fji = reg["instances"].get(test), reg["instances"].get(fj)
+    if not inst:
+        raise FlowsRefused(f"no instance named '{test}'")
+    if not fji or fji.get("app_id") != "forgejo":
+        raise FlowsRefused(f"'{fj}' is not a Forgejo instance")
+    tenant = resolve_tenant(inst.get("tenant"))
+    if resolve_tenant(fji.get("tenant")) != tenant:
+        raise FlowsRefused("the Forgejo instance belongs to another tenant -- flows stay in their tenant")
+    if is_rehearsal(inst) or (inst.get("channel") or "production") != "test":
+        raise FlowsRefused(f"'{test}' is not a test instance: the repository is written by the "
+                           "test instance, production only reads (D15)")
+    if not repo:
+        local = instance_name(test, inst)
+        repo = f"{tenant_slug(tenant) or 'oaap'}/{local[:-5] if local.endswith('-test') else local}"
+    if not re.match(r"^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$", repo):
+        raise FlowsRefused("--repo: <organisation>/<repository>")
+    said = []
+    tdoc = _flows_door_git(test, inst, who, wait=FLOWS_KEY_WAIT)
+    if not tdoc.get("public_key"):
+        raise FlowsRefused(f"'{test}' has no key yet -- start it once more")
+    prod, pinst = _flows_production_of(reg, test)
+    pdoc = _flows_door_git(prod, pinst, who, wait=FLOWS_KEY_WAIT) if prod else None
+    for k in [test] + ([prod] if prod else []):
+        why = _flows_link(reg, k, fj)
+        if why:
+            raise FlowsRefused(why)
+    said.append(f"Linked {test}{' and ' + prod if prod else ''} with {fj} (RFC-0016, SSH stays inside).")
+    item = {"kind": "repo", "id": repo, "writer": tdoc["public_key"],
+            "title": f"Flows von {instance_name(test, inst)} (OAAP)"}
+    if pdoc and pdoc.get("public_key"):
+        item["reader"] = pdoc["public_key"]
+    res = _flows_post(fj, fji, [item], who)
+    said.append(f"Forgejo {fj}: {repo} -- {res.get('note') or res.get('result')}.")
+    url = flows_remote(reg, fj, repo)
+    for k, i in [(test, inst)] + ([(prod, pinst)] if prod else []):
+        r = _flows_post(k, i, [{"kind": "git", "id": "remote", "url": url}], who)
+        said.append(f"{k}: {r.get('note') or r.get('result')}.")
+    reg = load_registry()
+    for k in [test] + ([prod] if prod else []):
+        rec = dict(reg["instances"][k].get("flows") or {})
+        rec.update({"forgejo": fj, "repo": repo})
+        reg["instances"][k]["flows"] = rec
+    save_registry(reg)
+    audit_tenant("instance.flows", tenant, test, who=who, role=role,
+                 detail=f"connect {repo} on {fj}" + (f", reader {prod}" if prod else ""))
+    return said
+
+
+def flows_promotable(source):
+    """The commit a promotion of `source` carries, '' when it keeps no flows
+    in Git. Raises FlowsRefused when the flows are not ready (D14)."""
+    reg = load_registry()
+    inst = reg["instances"].get(source) or {}
+    if not (inst.get("flows") or {}).get("repo"):
+        return ""
+    doc = _flows_door_git(source, inst)
+    if not doc.get("project"):
+        raise FlowsRefused(f"'{source}' has no active Node-RED project -- nothing to release")
+    if doc.get("running_is_head") is False:
+        raise FlowsRefused(f"Node-RED on '{source}' runs other flows than commit "
+                           f"{str(doc.get('head'))[:12]} -- deploy and commit in the editor, so "
+                           "that what runs is what goes (D14, F15)")
+    if not doc.get("clean"):
+        raise FlowsRefused(f"the flows on '{source}' are not committed (or it did not say what "
+                           "runs) -- commit them in the editor first (D14: what is tested goes)")
+    if not doc.get("promotable"):
+        why = doc.get("push_error") or "not yet in Forgejo; the instance pushes within a minute"
+        raise FlowsRefused(f"commit {str(doc.get('head'))[:12]} of '{source}' is not pushed ({why})")
+    return doc["head"]
+
+
+def flows_release(prod, commit, who="root", role="root", source=""):
+    """Give the production instance `prod` exactly `commit` (D14). Links it,
+    registers its reading key and its address first when it is new."""
+    reg = load_registry()
+    pinst = reg["instances"].get(prod)
+    if not pinst:
+        raise FlowsRefused(f"no instance named '{prod}'")
+    rec = dict(pinst.get("flows") or {})
+    if source and not rec.get("repo"):
+        rec.update({k: v for k, v in (reg["instances"][source].get("flows") or {}).items()
+                    if k in ("forgejo", "repo")})
+    fj, repo = rec.get("forgejo"), rec.get("repo")
+    if not (fj and repo and fj in reg["instances"]):
+        raise FlowsRefused(f"'{prod}' has no flows repository (oaap app flows connect)")
+    if (pinst.get("channel") or "production") != "production" or is_rehearsal(pinst):
+        raise FlowsRefused(f"'{prod}' is not a production instance")
+    pdoc = _flows_door_git(prod, pinst, who, wait=FLOWS_KEY_WAIT)
+    if not pdoc.get("public_key"):
+        raise FlowsRefused(f"'{prod}' has no key yet -- start it once more")
+    if pdoc.get("remote") != flows_remote(reg, fj, repo):
+        why = _flows_link(reg, prod, fj)
+        if why:
+            raise FlowsRefused(why)
+        test = source or next((k for k, i in reg["instances"].items()
+                               if (i.get("flows") or {}).get("repo") == repo
+                               and i.get("channel") == "test"), "")
+        writer = _flows_door_git(test, reg["instances"][test], who).get("public_key") if test else ""
+        if not writer:
+            raise FlowsRefused("the test instance that writes this repository is gone")
+        _flows_post(fj, reg["instances"][fj], [{"kind": "repo", "id": repo, "writer": writer,
+                                                 "reader": pdoc["public_key"]}], who)
+        _flows_post(prod, pinst, [{"kind": "git", "id": "remote",
+                                   "url": flows_remote(reg, fj, repo)}], who)
+    res = _flows_post(prod, pinst, [{"kind": "release", "id": commit}], who)
+    reg = load_registry()
+    cur = dict(reg["instances"][prod].get("flows") or {})
+    prev = cur.get("commit", "")
+    cur.update({"forgejo": fj, "repo": repo, "commit": commit,
+                "previous": prev if prev and prev != commit else cur.get("previous", ""),
+                "released": _iso_now(), "by": who})
+    reg["instances"][prod]["flows"] = cur
+    save_registry(reg)
+    audit_tenant("instance.flows", resolve_tenant(pinst.get("tenant")), prod, who=who, role=role,
+                 detail=f"release {commit[:12]}" + (f" from {source}" if source else ""))
+    return res.get("note") or res.get("result")
+
+
+def flows_lines(name, inst):
+    f = inst.get("flows") or {}
+    if not f.get("repo"):
+        return [f"'{name}' keeps no flows in Git (oaap app flows connect <test> --forgejo <instance>)."]
+    out = [f"{name}: repository {f['repo']} on {f['forgejo']}"]
+    if f.get("commit"):
+        out.append(f"  released {f['commit'][:12]} ({f.get('released', '')}, {f.get('by', '')})"
+                   + (f", before {f['previous'][:12]}" if f.get("previous") else ""))
+    try:
+        d = _flows_door_git(name, inst)
+        if d.get("project"):
+            out.append(f"  project {d['project']} on {d.get('branch') or '?'}, head {str(d.get('head'))[:12]}"
+                       + (", runs exactly this commit" if d.get("clean")
+                          else ", runs OTHER flows than this commit" if d.get("running_is_head") is False
+                          else ", flows NOT committed")
+                       + f", {'pushed' if d.get('pushed') else 'not pushed'}"
+                       + (f" ({d['push_error']})" if d.get("push_error") else ""))
+        if d.get("read_only"):
+            out.append("  the editor reads only (production with a release, D15)")
+    except FlowsRefused as e:
+        out.append(f"  the instance does not answer: {e}")
+    return out
+
+
+def cmd_app_flows(args):
+    reg = load_registry()
+    if args.name not in reg["instances"]:
+        die(f"no instance named '{args.name}'")
+    try:
+        if args.action == "status":
+            print("\n".join(flows_lines(args.name, reg["instances"][args.name])))
+        elif args.action == "connect":
+            if not args.forgejo:
+                die("connect needs --forgejo <instance>")
+            print("\n".join(flows_connect(args.name, args.forgejo, args.repo)))
+        elif args.action == "release":
+            commit = args.commit
+            if args.previous:
+                commit = (reg["instances"][args.name].get("flows") or {}).get("previous", "")
+                if not commit:
+                    die(f"'{args.name}' has no previous release")
+            if not re.match(r"^[0-9a-f]{40}$", commit or ""):
+                die("release needs a full commit (40 hex) or --previous")
+            print(f"{args.name}: {flows_release(args.name, commit)}")
+    except FlowsRefused as e:
+        die(str(e))
+
 
 def events_catalog_write(reg=None):
     """events-catalog.json: per instance with an events block (never a
@@ -29485,7 +29725,8 @@ RESERVED_ENV = {"OAAP_APP_SECRET", "OAAP_PLATFORM_KEY", "OAAP_TWIN_URL",
                 # RFC-0091 stage 3: written by `oaap idp app` only
                 "OAAP_OIDC_ISSUER", "OAAP_OIDC_CLIENT_ID",
                 "OAAP_OIDC_CLIENT_SECRET",
-                "OAAP_CARE_URL"}  # platform-owned, never operator-editable
+                "OAAP_CARE_URL",
+                "OAAP_INSTANCE_CHANNEL"}  # platform-owned, never operator-editable
 
 
 def tenant_dir(tid):
@@ -35523,6 +35764,10 @@ def _install_from_dir(pkg, args, source):
     # 0.1.308 (runtime 2.38, L5): where the administration finds this instance
     # in the portal -- an address, like OAAP_CARE_URL; empty without one.
     env["OAAP_PORTAL_URL"] = portal_instance_url(name, ident["tenant"])
+    # RFC-0146 stage 3 (runtime 2.48): which channel this instance runs on --
+    # production, test or rehearsal. A fact like OAAP_EGRESS: Node-RED stops
+    # editing on a production instance that received a release from test.
+    env[CHANNEL_ENV] = "rehearsal" if rehearsal else (channel or "production")
     # RFC-0116 (runtime 2.40): closed or open, before the first start too.
     env[EGRESS_ENV] = ("closed" if instance_egress_closed(
         dict(inst or {}, tenant=ident["tenant"], **({"rehearsal": True} if rehearsal else {})))
@@ -35776,6 +36021,10 @@ def _install_from_dir(pkg, args, source):
     # kept like a throttle -- and applied only while the manifest allows
     if inst and inst.get("granted") and not rehearsal:
         reg["instances"][name]["granted"] = granted_of(inst)
+    # RFC-0146 §13: the flows repository and the released commit -- an
+    # update of the package must not forget which flows production runs.
+    if inst and isinstance(inst.get("flows"), dict) and not rehearsal:
+        reg["instances"][name]["flows"] = dict(inst["flows"])
     # same for a throttle override (RFC-0010): a deployment must not
     # silently reset an operator's rate decision to the default
     if inst and inst.get("throttle") is not None:
@@ -44153,6 +44402,11 @@ def promotion_review(reg, source, target_name):
                 f"package is '{m['app']['id']}' — a promotion never turns one "
                 "app into another")
         running, new = target.get("version", ""), m["app"]["version"]
+        if new == running and (src.get("flows") or {}).get("repo"):
+            # RFC-0146 §13 (F14, measured 2026-12-08): flows change far more
+            # often than the package. The same version promotes its flows
+            # only -- nothing installs, so there is no envelope to weigh.
+            return path, m, []
         if not _version_gt(new, running):
             raise PromotionRefused(
                 f"production runs {running}, the tested package is {new} — "
@@ -44171,7 +44425,11 @@ def promotion_review(reg, source, target_name):
     return path, m, notes
 
 
-def promote_artifact(source, target_name, confirmed=False):
+# RFC-0146 §13: whether the last promote_artifact released flows only (F14)
+LAST_PROMOTION_FLOWS_ONLY = False
+
+
+def promote_artifact(source, target_name, confirmed=False, who="root"):
     """Install the tested artifact of `source` into the production
     instance called `target_name` inside the test instance's tenant
     (RFC-0020). Returns (version, sha, notes, key).
@@ -44191,8 +44449,29 @@ def promote_artifact(source, target_name, confirmed=False):
     src_rec = reg["instances"][source].get("source") or {}
     src_path = src_rec.get("path", "")
     key, tenant, _existing = promotion_target(reg, source, target_name)
+    # RFC-0146 §13 (D14): flows kept in Git go with the package -- exactly the
+    # commit the test instance runs. Asked BEFORE anything installs, so a
+    # refusal changes nothing.
+    try:
+        flows_commit = flows_promotable(source)
+    except FlowsRefused as e:
+        raise PromotionRefused(str(e))
+    global LAST_PROMOTION_FLOWS_ONLY
+    LAST_PROMOTION_FLOWS_ONLY = bool(
+        flows_commit and _existing is not None
+        and _existing.get("version") == m["app"]["version"])
+    if LAST_PROMOTION_FLOWS_ONLY:
+        try:
+            note = flows_release(key, flows_commit, who=who, source=source)
+        except FlowsRefused as e:
+            raise PromotionRefused(str(e))
+        print(f"Flows only: {key} keeps package {m['app']['version']} and runs commit "
+              f"{flows_commit[:12]} of {source} -- {note}")
+        return m["app"]["version"], flows_commit, [], key
     if src_rec.get("kind") == "git":
-        return _promote_git(source, src_rec, key, tenant, target_name, m) + (notes, key)
+        out = _promote_git(source, src_rec, key, tenant, target_name, m) + (notes, key)
+        _promote_flows(source, key, flows_commit, who)
+        return out
     version, sha = install_artifact(key, path, None,
                                     channel="production", path=src_path,
                                     origin=source,
@@ -44207,7 +44486,21 @@ def promote_artifact(source, target_name, confirmed=False):
                                     # promoted it (oaapx01, 2026-09-03).
                                     permit={"tenant": tenant,
                                             "name": target_name})
+    _promote_flows(source, key, flows_commit, who)
     return version, sha, notes, key
+
+
+def _promote_flows(source, key, commit, who="root"):
+    """After the package is installed: production gets the commit. A failure
+    here leaves the package installed and says how to finish (RFC-0146 §13)."""
+    if not commit:
+        return
+    try:
+        note = flows_release(key, commit, who=who, source=source)
+        print(f"Flows: {key} runs commit {commit[:12]} of {source} -- {note}")
+    except FlowsRefused as e:
+        print(f"WARNING: the package is promoted, the flows are not: {e}. "
+              f"Finish with 'oaap app flows release {key} {commit}'.")
 
 
 def _promote_git(source, src_rec, key, tenant, target_name, m):
@@ -44281,6 +44574,10 @@ def cmd_promote(args):
                                                 confirmed=bool(args.confirm))
     except (PromotionRefused, ArtifactRejected) as e:
         die(str(e))
+    if LAST_PROMOTION_FLOWS_ONLY:
+        print(f"Released the flows of commit {sha[:12]} to '{key}'; the package stays {version}.")
+        print(f"'oaap app flows release {key} --previous' is the way back.")
+        return
     print(f"Promoted {version} to '{key}' (sha {sha[:12]}).")
     print("The previous package is retained — 'oaap app artifact rollback "
           f"{key}' is the way back.")
@@ -47277,12 +47574,16 @@ def cmd_process_deploys(_args):
                 version, sha, notes, _key = promote_artifact(
                     str(req.get("from") or ""), local_name,
                     confirmed=(bool(req.get("confirmed"))
-                               and not act_role.startswith("bound:")))
+                               and not act_role.startswith("bound:")),
+                    who=actor or "portal")
                 revision = sha[:12]
                 ok = True
                 msg = (f"promoted {version} from '{req.get('from')}'"
                        + (" (envelope widened: " + "; ".join(notes) + ")"
                           if notes else ""))
+                if LAST_PROMOTION_FLOWS_ONLY:
+                    msg = (f"released the flows of commit {revision} from "
+                           f"'{req.get('from')}', package stays {version}")
             except (PromotionRefused, ArtifactRejected) as e:
                 msg = str(e)
             except SystemExit as e:
@@ -52217,6 +52518,17 @@ def build_parser():
                      help="write: the group type the instance writes on objects of the type "
                           "(D11); with revoke only the group goes")
     prg.set_defaults(fn=cmd_app_rights)
+    pfl = sub.add_parser("flows",
+                         help="Node-RED flows in the tenant's Forgejo, test -> production "
+                              "(RFC-0146 §13)")
+    pfl.add_argument("action", choices=["status", "connect", "release"])
+    pfl.add_argument("name", help="connect: the test instance; release: the production instance")
+    pfl.add_argument("commit", nargs="?", default="", help="release: the full commit")
+    pfl.add_argument("--forgejo", default="", help="connect: the Forgejo instance of the tenant")
+    pfl.add_argument("--repo", default="", help="connect: <organisation>/<repository> "
+                     "(default: <tenant>/<name without -test>)")
+    pfl.add_argument("--previous", action="store_true", help="release: the commit before the current one")
+    pfl.set_defaults(fn=cmd_app_flows)
     pdst = sub.add_parser("destination",
                           help="named targets an instance may be bound to "
                                "(oaap.net.destinations 0.1, RFC-0033)")
