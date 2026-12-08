@@ -10656,6 +10656,116 @@ def cmd_metrics(args):
             print(f"  {n[:44]:<44} {c:7.1f} {mb:8.1f}")
 
 
+def _retired_twin_principals(tid, users):
+    """The machine accounts of integration clients and remote readers of
+    this tenant that were removed (0.1.494, I-92 B6).
+
+    `remove-client` / `remove-reader` revoke the keys and deactivate the
+    principal instead of deleting it, and drop the record. Such an account
+    holds nothing any more -- but counted as a user it kept every tenant
+    that ever had a client from being removed. Only an inactive account
+    with one of the two prefixes and no record left counts here; one that
+    still has a record, or is active, is a real holding.
+    """
+    clients, readers = load_twin_clients(), load_twin_readers()
+    out = []
+    for u in users or []:
+        name = u.get("username") or ""
+        if resolve_tenant(u.get("tenant")) != tid or u.get("active", True):
+            continue
+        if name.startswith(TWIN_CLIENT_PREFIX) \
+                and name[len(TWIN_CLIENT_PREFIX):] not in clients:
+            out.append(name)
+        elif name.startswith(TWIN_REMOTE_PREFIX) \
+                and name[len(TWIN_REMOTE_PREFIX):] not in readers:
+            out.append(name)
+    return sorted(out)
+
+
+def _tenant_twin(tid):
+    """(schema or '', [what it holds], [its own type keys]) -- the tenant's
+    twin, asked (0.1.494, I-92 B7).
+
+    Since 0.1.493 an integration client makes a twin for a tenant with no
+    app, so an empty tenant can have one. An empty twin is not a holding:
+    `tenant remove` drops it with the tenant. A twin with any row in any of
+    its tables (the one row `relay_watermark` is born with aside) is one.
+    Types of the tenant's own (`t.<tenant>.*`) without data are its model,
+    like its logo: there is no verb that takes one back, so counted as a
+    holding they would be the same dead end as B6 -- they go with the tenant
+    and are named before --yes. One that another tenant has activated is a
+    holding. A store that cannot be read is a holding too.
+    """
+    if not has_profile("store"):
+        return "", [], []
+    if not _store_running():
+        return "", ["the store is not running, so the tenant's twin was not "
+                    "looked at -- start it first"], []
+    schema = f"twin_{tid}"
+    try:
+        if not _twin_schema_exists(schema):
+            return "", [], []
+        tables = [t.strip() for t in _store_psql(
+            "SELECT table_name FROM information_schema.tables WHERE "
+            f"table_schema = '{schema}' AND table_type = 'BASE TABLE' "
+            "ORDER BY 1").stdout.splitlines() if t.strip()]
+        rows = {}
+        if tables:
+            sql = " UNION ALL ".join(
+                f"SELECT '{t}', count(*) FROM \"{schema}\".\"{t}\""
+                for t in tables)
+            for line in _store_psql(sql).stdout.splitlines():
+                t, _, n = line.strip().partition("|")
+                if t and n.isdigit():
+                    rows[t] = int(n) - (1 if t == "relay_watermark" else 0)
+        own, used = [], []
+        if _store_psql("SELECT to_regclass('oaap_model.activations') "
+                       "IS NOT NULL").stdout.strip() == "t":
+            for line in _store_psql(
+                    "SELECT d.key, count(a.tenant_id) FROM oaap_model.type_definitions d "
+                    "LEFT JOIN oaap_model.activations a ON a.type_key = d.key "
+                    f"AND a.tenant_id <> '{tid}' WHERE d.origin = 'tenant:{tid}' "
+                    "GROUP BY d.key ORDER BY 1").stdout.splitlines():
+                k, _, n = line.strip().partition("|")
+                if k:
+                    (used if n.strip() not in ("", "0") else own).append(k)
+    except (subprocess.CalledProcessError, OSError, ValueError, SystemExit):
+        return schema, ["its twin could not be read, so it was not counted"], []
+    held = []
+    full = {t: n for t, n in rows.items() if n > 0}
+    if full:
+        held.append(f"a twin with {sum(full.values())} row(s) ("
+                    + ", ".join(f"{t} {n}" for t, n in sorted(full.items()))
+                    + ")")
+    if used:
+        held.append(f"{len(used)} type(s) of its own that another tenant uses: "
+                    + ", ".join(used))
+    return schema, held, own
+
+
+def _store_drop_role_schema(schema):
+    """Drop a schema, its role and the role's credential -- one way for
+    `data store drop` and `tenant remove` (0.1.494)."""
+    _store_psql(f'DROP SCHEMA "{schema}" CASCADE;')
+    # A twin role holds grants outside its schema (USAGE/SELECT and
+    # INSERT in oaap_model, default privileges there): DROP ROLE
+    # refuses while any remain, and the drop stopped right here --
+    # schema gone, role and its credential left behind (found
+    # measuring RFC-0145 across two nodes, oaap-demo, 2026-12-06).
+    # DROP OWNED BY takes those grants back; the role owns nothing
+    # else any more, the schema went first.
+    if _store_psql("SELECT 1 FROM pg_roles WHERE rolname = "
+                   f"'{schema}'").stdout.strip() == "1":
+        _store_psql(f'DROP OWNED BY "{schema}";')
+    _store_psql(f'DROP ROLE IF EXISTS "{schema}";')
+    # The credential of a role that no longer exists: left behind, the
+    # time-series job tried it every minute and the twin answered 503
+    # instead of "not enabled" (found building RFC-0086, 2026-11-12).
+    secrets_map = _twin_secrets_load()
+    if secrets_map.pop(schema, None) is not None:
+        _twin_secrets_save(secrets_map)
+
+
 def tenant_holdings(tid):
     """What still hangs off this tenant -- one sentence per kind, [] when
     nothing does (I-27).
@@ -10683,7 +10793,9 @@ def tenant_holdings(tid):
         held.append("the user store could not be read, so users were not "
                     "counted -- run it as root")
     else:
-        n = sum(1 for u in users if resolve_tenant(u.get("tenant")) == tid)
+        retired = set(_retired_twin_principals(tid, users))
+        n = sum(1 for u in users if resolve_tenant(u.get("tenant")) == tid
+                and u.get("username") not in retired)
         if n:
             held.append(f"{n} user account(s)")
     if idp.provider_of(t):
@@ -10705,6 +10817,7 @@ def tenant_holdings(tid):
             if r.get("tenant") == tid and access_alive(r)]
     if live:
         held.append(f"{len(live)} open remote access(es)")
+    held += _tenant_twin(tid)[1]
     return held
 
 
@@ -10738,8 +10851,16 @@ def _tenant_remove(args, tenants):
               "emptied on purpose.")
         sys.exit(1)
     host = load_external()
+    retired = _retired_twin_principals(tid, _read_identity_users() or [])
+    twin, _held, own_types = _tenant_twin(tid)
     print(f"Removing tenant '{label}'. It is empty. This takes away:")
     print("  - the tenant record, its logo and its creation permits")
+    if twin:
+        print(f"  - its empty twin ({twin}), its database role and credential")
+    if own_types:
+        print(f"  - its own type(s) without data: {', '.join(own_types)}")
+    if retired:
+        print(f"  - the account(s) of removed client(s): {', '.join(retired)}")
     if host:
         print(f"  - its address https://{label}.{host}/")
     aliases = former_labels(t)
@@ -10750,6 +10871,36 @@ def _tenant_remove(args, tenants):
     if not args.yes:
         print("")
         die("nothing was changed -- repeat with --yes to remove it")
+    # The pieces in other stores go first: if one of them fails, die()
+    # leaves the tenant record, and a second run finds what is left.
+    if retired:
+        _identity_exec(
+            "import json, os, app as m\n"
+            "names = set(json.loads(os.environ['OAAP_R_NAMES']))\n"
+            "live = {k['principal'] for k in m.load_keys() if not k.get('revoked')}\n"
+            "gone = []\n"
+            "with m.users_rw() as users:\n"
+            "    for u in list(users):\n"
+            "        if u.get('username') in names and not u.get('active', True) \\\n"
+            "                and u['username'] not in live:\n"
+            "            users.remove(u); gone.append(u)\n"
+            "    m.save_users(users)\n"
+            "with m.authz_rw() as st:\n"
+            "    if any([m.authz.end_for_subject(st, u.get('id', ''), who='tenant.remove')\n"
+            "            for u in gone]):\n"
+            "        m.save_authz(st)\n"
+            "print(json.dumps({'removed': [u['username'] for u in gone]}))\n",
+            {"OAAP_R_NAMES": json.dumps(retired)})
+    if twin:
+        if _store_psql("SELECT to_regclass('oaap_model.activations') "
+                       "IS NOT NULL").stdout.strip() == "t":
+            # aliases, bindings and activations follow by ON DELETE CASCADE
+            _store_psql(f"DELETE FROM oaap_model.activations WHERE tenant_id = '{tid}'; "
+                        "DELETE FROM oaap_model.type_definitions WHERE origin = "
+                        f"'tenant:{tid}' AND NOT EXISTS (SELECT 1 FROM "
+                        "oaap_model.activations a WHERE a.type_key = "
+                        "oaap_model.type_definitions.key);")
+        _store_drop_role_schema(twin)
     ex = load_backup_exclusions()
     if ex.pop(tid, None) is not None:
         save_backup_exclusions(ex)
@@ -17960,24 +18111,7 @@ def cmd_data(args):
         if not args.yes:
             die(f"dropping '{schema}' deletes its data permanently — "
                 "pass --yes to confirm. Nothing was changed.")
-        _store_psql(f'DROP SCHEMA "{schema}" CASCADE;')
-        # A twin role holds grants outside its schema (USAGE/SELECT and
-        # INSERT in oaap_model, default privileges there): DROP ROLE
-        # refuses while any remain, and the drop stopped right here --
-        # schema gone, role and its credential left behind (found
-        # measuring RFC-0145 across two nodes, oaap-demo, 2026-12-06).
-        # DROP OWNED BY takes those grants back; the role owns nothing
-        # else any more, the schema went first.
-        if _store_psql("SELECT 1 FROM pg_roles WHERE rolname = "
-                       f"'{schema}'").stdout.strip() == "1":
-            _store_psql(f'DROP OWNED BY "{schema}";')
-        _store_psql(f'DROP ROLE IF EXISTS "{schema}";')
-        # The credential of a role that no longer exists: left behind, the
-        # time-series job tried it every minute and the twin answered 503
-        # instead of "not enabled" (found building RFC-0086, 2026-11-12).
-        secrets_map = _twin_secrets_load()
-        if secrets_map.pop(schema, None) is not None:
-            _twin_secrets_save(secrets_map)
+        _store_drop_role_schema(schema)
         print(f"Schema '{schema}' and its role dropped.")
         return
 
