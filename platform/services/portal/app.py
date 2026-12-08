@@ -4313,6 +4313,41 @@ INSTANCE_EDIT_BODY = """
     <button>Speichern</button>
   </div>
 </form>
+{% if i.public %}
+<div class="card" id="oeffentlich">
+  <h2>Ohne Anmeldung</h2>
+  <p class="muted">Das Paket erlaubt, diese Routen je Instanz <strong>ohne Anmeldung</strong>
+     zu öffnen — etwa ein Dashboard für eine Hallenanzeige. Wer die Adresse kennt, sieht
+     dann alles dahinter und kann dort auch Eingaben machen. Der Editor und alle anderen
+     Routen bleiben hinter der Anmeldung.</p>
+  <table class="mini">
+    {% for r in i.public.rows %}
+    <tr>
+      <td><code>{{ r.path }}</code></td>
+      <td>{% if r.opened %}<strong>öffentlich</strong> seit {{ r.since }} ({{ r.by }})
+            {% if not r.effective %}<br><span class="muted">wirkt gerade nicht: Die Instanz
+            verlangt überall eine Anmeldung (Wartung oder Anmeldepflicht)</span>{% endif %}
+          {% else %}hinter der Anmeldung{% endif %}</td>
+      <td>{% if not i.rehearsal %}<form method="post" action="/instances/{{ i.key }}/public">
+            <input type="hidden" name="tab" value="zugang">
+            <input type="hidden" name="path" value="{{ r.path }}">
+            {% if r.opened %}
+            <input type="hidden" name="op" value="close">
+            <button class="secondary">Wieder hinter die Anmeldung</button>
+            {% else %}
+            <input type="hidden" name="op" value="open">
+            <label class="checkline"><input type="checkbox" name="confirm" value="yes" required>
+              Ja, ohne Anmeldung für alle mit der Adresse</label>
+            <button>Öffnen</button>
+            {% endif %}
+          </form>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% if i.rehearsal %}<p class="muted">Eine Generalprobe öffnet nichts ohne Anmeldung.</p>{% endif %}
+  <p class="muted">Auf der Kommandozeile: <code>oaap app public {{ i.key }} open|close &lt;route&gt;</code></p>
+</div>
+{% endif %}
 {% if i.has_public_route %}
 <form method="post" action="/instances/{{ i.key }}/throttle">
   <input type="hidden" name="tab" value="zugang">
@@ -4700,6 +4735,33 @@ INSTANCE_EDIT_BODY = """
      die Instanz ihren Schlüssel und startet einmal neu. Auf der Kommandozeile heißt das
      <code>oaap app rights {{ i.key }} grant|revoke …</code></p>
   {% endif %}
+</div>
+{% endif %}
+{% if i.targets %}
+<div class="card" id="ziele">
+  <h2>Ziele nach außen</h2>
+  <p class="muted">Mit wem die laufenden Flows sprechen — nur Schema, Host und Port, ohne
+     Pfad und Zugangsdaten. {% if i.targets.at %}Gelesen {{ i.targets.at }}.{% else %}Noch
+     nicht gelesen.{% endif %}</p>
+  {% if i.targets.rows %}
+  <table class="mini">
+    <tr><th>Ziel</th><th>Knoten</th></tr>
+    {% for t in i.targets.rows %}
+    <tr><td><code>{{ t.label }}</code></td><td>{{ t.types }} ({{ t.nodes }})</td></tr>
+    {% endfor %}
+  </table>
+  {% elif i.targets.at %}
+  <p>Keine festen Ziele.</p>
+  {% endif %}
+  {% for r in i.targets.runtime %}
+  <p class="muted">Zur Laufzeit gesetzt: {{ r.type }} ({{ r.nodes }} Knoten)</p>
+  {% endfor %}
+  {% if i.targets.egress_closed %}<p class="muted">Der Mandant ist nach außen geschlossen:
+     Die Regeln dafür gelten unverändert, auch wenn ein Flow ein Ziel nennt.</p>{% endif %}
+  <form method="post" action="/instances/{{ i.key }}/targets">
+    <input type="hidden" name="tab" value="netz">
+    <button class="secondary">Neu lesen</button>
+  </form>
 </div>
 {% endif %}
 </section>
@@ -6089,6 +6151,47 @@ def _rights_view(name, inst):
                         and (t.get("definition") or {}).get("on") in types)
     return {"twin": "twin" in rights, "events": "events" in rights, "rows": rows,
             "prefix": prefix, "types": types, "groups": groups}
+
+
+def _public_view(inst):
+    """The routes the package lets the tenant open without login (manifest
+    0.29 may_be_public, RFC-0146 §14), or None. The record's words only:
+    `public_optional` (declaration) and `public_opened` (decision). Whether
+    it is in effect mirrors the host's opened_paths_of() for DISPLAY; the
+    gateway site the host writes is the boundary, the worker asks again."""
+    optional = [p for p in inst.get("public_optional") or [] if isinstance(p, str)]
+    if not optional:
+        return None
+    opened = inst.get("public_opened") or {}
+    blocked = bool(inst.get("login_required") or inst.get("maintenance"))
+    have = {r.get("path") for r in inst.get("routes") or []}
+    rows = []
+    for p in optional:
+        o = opened.get(p) if isinstance(opened.get(p), dict) else None
+        rows.append({"path": p, "opened": bool(o), "since": (o or {}).get("since", ""),
+                     "by": (o or {}).get("by", ""), "effective": bool(o) and not blocked and p in have})
+    return {"rows": rows}
+
+
+def _targets_view(inst):
+    """D5/D21: the outward targets last read from the instance, or None for
+    an app that names none. Shown for an app with a setup door whose record
+    holds a reading, or that offers a public route (Node-RED)."""
+    rec = inst.get("targets") if isinstance(inst.get("targets"), dict) else None
+    if rec is None and not (inst.get("setup") and inst.get("instance_rights")):
+        return None
+    rec = rec or {}
+    items = []
+    for t in rec.get("items") or []:
+        if isinstance(t, dict) and t.get("scheme") and t.get("host"):
+            items.append({"label": f"{t['scheme']} {t['host']}" + (f":{t['port']}" if t.get("port") else ""),
+                          "types": ", ".join(str(x) for x in t.get("types") or []),
+                          "nodes": t.get("nodes", 0)})
+    runtime = [{"type": str(r.get("type")), "nodes": r.get("nodes", 0)}
+               for r in rec.get("runtime") or [] if isinstance(r, dict) and r.get("type")]
+    # "rows", not "items": Jinja would read i.targets.items as dict.items
+    return {"at": rec.get("at", ""), "rows": items, "runtime": runtime,
+            "egress_closed": False}
 
 
 def _load_destinations_all():
@@ -12597,7 +12700,8 @@ def _instance_page(name, inst, fresh=None, typed=None, msg=None, error=None,
          "alias_redirect": inst.get("alias_mode") == "redirect",
          "auto_address": auto,
          "has_public_route": any("public" in (r.get("roles") or [])
-                                 for r in inst.get("routes") or []),
+                                 for r in inst.get("routes") or [])
+                             or bool(inst.get("public_opened")),
          "tile_mode": iv.tile_mode(inst),
          "tile_reason": iv.tile_reason(inst),
          # app-to-app links (RFC-0016): the instances this one may reach,
@@ -12606,6 +12710,9 @@ def _instance_page(name, inst, fresh=None, typed=None, msg=None, error=None,
          "destinations": _destination_view(inst),
          # Rechte je Instanz (runtime 2.47, portal 2.31, RFC-0146 §12.1)
          "rights": _rights_view(name, inst),
+         # RFC-0146 §14: routes opened without login, targets of the flows
+         "public": _public_view(inst),
+         "targets": _targets_view(inst),
          "link_candidates": sorted(n for n in load_instances()
                                    if n != name
                                    and n not in (inst.get("links") or [])),
@@ -12834,6 +12941,52 @@ def instance_rights(name):
         return _inst_back(name, msg=("Recht vergeben." if op == "grant" else "Recht entzogen.")
                           if "nothing to change" not in str(res.get("message")) else
                           "Unverändert: So war es schon.")
+    return _inst_back(name, err=res.get("message", "Fehlgeschlagen."))
+
+
+PUBLIC_WAIT_SECONDS = 60  # a registry write and a gateway reload
+
+
+@app.post("/instances/<name>/public")
+def instance_public(name):
+    """Open a may_be_public route without login, or close it (RFC-0146 §14,
+    D20). server_admin or the tenant_admin of THIS instance; the tick is the
+    second confirmation and goes to the worker, which runs the same function
+    as `oaap app public` with every check -- the button is not the boundary."""
+    denied = require_instance_admin(name)
+    if denied:
+        return denied
+    if not load_instances().get(name):
+        return redirect(f"/instances?back=1&err={quote('Instanz nicht gefunden.')}", code=303)
+    op = request.form.get("op", "")
+    if op not in ("open", "close"):
+        return _inst_back(name, err="Unbekannte Aktion.")
+    if op == "open" and request.form.get("confirm") != "yes":
+        return _inst_back(name, err="Bitte bestätigen, dass die Route ohne Anmeldung erreichbar wird.")
+    res = _queue_and_wait(name, {"action": "public", "op": op,
+                                 "path": (request.form.get("path") or "").strip(),
+                                 "confirm": op == "open"}, PUBLIC_WAIT_SECONDS)
+    if res is None:
+        return _inst_back(name, err="Die Änderung läuft noch — bitte gleich erneut prüfen.")
+    if res.get("ok"):
+        return _inst_back(name, msg=("Ohne Anmeldung erreichbar." if op == "open"
+                                     else "Wieder hinter der Anmeldung."))
+    return _inst_back(name, err=res.get("message", "Fehlgeschlagen."))
+
+
+@app.post("/instances/<name>/targets")
+def instance_targets(name):
+    """Read the outward targets of the instance now (RFC-0146 §14, D5)."""
+    denied = require_instance_admin(name)
+    if denied:
+        return denied
+    if not load_instances().get(name):
+        return redirect(f"/instances?back=1&err={quote('Instanz nicht gefunden.')}", code=303)
+    res = _queue_and_wait(name, {"action": "targets"}, PUBLIC_WAIT_SECONDS)
+    if res is None:
+        return _inst_back(name, err="Das Lesen läuft noch — bitte gleich erneut prüfen.")
+    if res.get("ok"):
+        return _inst_back(name, msg="Ziele gelesen.")
     return _inst_back(name, err=res.get("message", "Fehlgeschlagen."))
 
 

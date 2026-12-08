@@ -1197,8 +1197,9 @@ def egress_facts(tid, t, reg=None, rule_check=None):
                 f["links"].append({"instance": n, "partner": p, "kind": "tenant"})
             elif not instance_egress_closed(reg["instances"].get(p) or {}):
                 f["links"].append({"instance": n, "partner": p, "kind": "open"})
-    f["public"] = [{"instance": n, "paths": public_route_paths(i.get("routes"))}
-                   for n, i in sorted(mine.items()) if public_route_paths(i.get("routes"))]
+    f["public"] = [{"instance": n, "paths": public_route_paths(open_routes(i.get("routes"), opened_paths_of(i)))}
+                   for n, i in sorted(mine.items())
+                   if public_route_paths(open_routes(i.get("routes"), opened_paths_of(i)))]
     f["access"] = [{"instance": r["instance"], "shape": r["shape"],
                     "holder": r["holder"], "expires": r["expires"]}
                    for r in access_list(tenant=tid)]
@@ -6785,7 +6786,7 @@ def _read_file(path):
 # node already in the field, or every extension to the format becomes a
 # flag day for the whole fleet.
 MANIFEST_MAJOR = 0
-MANIFEST_MINOR = 28     # 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
+MANIFEST_MINOR = 29     # 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
                         # 0.3 adds data_model/contributes/consumes
                         # (RFC-0031 Schritt 2, oaap.data.model 0.1);
                         # 0.4 adds launchpad.group/embeddable
@@ -7285,7 +7286,7 @@ INSTANCE_VERBS = ("rename", "remove", "visibility", "logs", "restart",
                   "ai-fetchers", "site-watch", "site-check", "people",
                   "diagnose", "endpoint", "tile", "resources", "config",
                   "address", "throttle", "artifact", "promote", "catalog-put", "rehearse",
-                  "rehearsal")
+                  "rehearsal", "public", "targets")
 
 
 def resolve_instance_args(args):
@@ -18458,6 +18459,17 @@ def validate_manifest(m):
             roles = set(r.get("roles") or [])
             if not roles or not roles <= ROLES:
                 errs.append(f"routes {r.get('path')}: roles must be non-empty subset of {sorted(ROLES)}")
+            # Manifest 0.29 (RFC-0146 §14): a route an operator may open per
+            # instance. An older node ignores the key -- the route then stays
+            # behind the login, the safe direction, so no must_understand.
+            mbp = r.get("may_be_public")
+            if mbp is not None:
+                if not isinstance(mbp, bool):
+                    errs.append(f"routes {r.get('path')}: may_be_public: true or false")
+                elif mbp and "public" in roles:
+                    errs.append(f"routes {r.get('path')}: may_be_public on a route that is public already")
+                elif mbp and rpath == "":
+                    errs.append("routes /: the catch-all cannot be marked may_be_public")
             # a route's target service must exist; it may be omitted only when
             # there is exactly one service to mean (RFC-0016)
             rsvc = r.get("service")
@@ -22166,6 +22178,11 @@ def flows_release(prod, commit, who="root", role="root", source=""):
     save_registry(reg)
     audit_tenant("instance.flows", resolve_tenant(pinst.get("tenant")), prod, who=who, role=role,
                  detail=f"release {commit[:12]}" + (f" from {source}" if source else ""))
+    # §14 D5: the instance page shows what production now speaks to
+    try:
+        targets_read(prod, who=who)
+    except PublicRouteRefused:
+        pass
     return res.get("note") or res.get("result")
 
 
@@ -22214,6 +22231,198 @@ def cmd_app_flows(args):
                 die("release needs a full commit (40 hex) or --previous")
             print(f"{args.name}: {flows_release(args.name, commit)}")
     except FlowsRefused as e:
+        die(str(e))
+
+
+# ------------------------------------------------ RFC-0146 stage 4 (§14)
+# A route the package marks `may_be_public` (manifest 0.29) is opened per
+# instance by the tenant admin or the operator, with a second confirmation
+# (D18-D20): the gateway then serves it without login. The record keeps the
+# DECLARATION (`routes`, `public_optional`) and the DECISION (`public_opened`)
+# apart; the effect is computed in one place, opened_paths_of(), and the one
+# body every entry point shares (site_body) applies it -- never a rewritten
+# copy of the manifest's routes in the record.
+
+class PublicRouteRefused(Exception):
+    pass
+
+
+def public_optional_of(m):
+    """The paths a manifest lets an operator open per instance. Never the
+    catch-all, never a route that is public already, never in an app that
+    holds the Docker socket (its routes are the server_admin's, 2.46)."""
+    if manifest_wants_socket(m):
+        return []
+    return sorted({r["path"] for r in m.get("routes") or []
+                   if r.get("may_be_public") is True and r.get("path") != "/"
+                   and "public" not in (r.get("roles") or [])})
+
+
+def opened_paths_of(inst):
+    """frozenset of the paths this instance serves without login because an
+    operator opened them -- the decision, limited to what the package still
+    allows and to routes it still has; nothing in a rehearsal (2.15.2)."""
+    if not inst or is_rehearsal(inst):
+        return frozenset()
+    allowed = set(inst.get("public_optional") or [])
+    have = {r.get("path") for r in inst.get("routes") or []}
+    return frozenset(p for p in (inst.get("public_opened") or {})
+                     if p in allowed and p in have)
+
+
+def open_routes(routes, opened):
+    """The routes with every opened path served without login."""
+    if not opened:
+        return list(routes or [])
+    return [dict(r, roles=["public"]) if r.get("path") in opened else r
+            for r in routes or []]
+
+
+def public_switch(name, path, on, confirm=False, who="root", role="root"):
+    """Open (on) or close a `may_be_public` route of instance `name`."""
+    reg = load_registry()
+    cur = reg["instances"].get(name)
+    if not cur:
+        raise PublicRouteRefused(f"no instance named '{name}'")
+    if is_rehearsal(cur):
+        raise PublicRouteRefused("a rehearsal serves no public route (2.15.2)")
+    optional = cur.get("public_optional") or []
+    if not optional:
+        raise PublicRouteRefused(f"the package of '{name}' marks no route that may be public "
+                                 "(manifest 0.29 may_be_public)")
+    path = (path or "").strip() or (optional[0] if len(optional) == 1 else "")
+    if path not in optional:
+        raise PublicRouteRefused("which route? the package lets these be public: "
+                                 + ", ".join(optional))
+    opened = dict(cur.get("public_opened") or {})
+    if on:
+        if path in opened:
+            return f"{path} is public already"
+        if not confirm:
+            raise PublicRouteRefused(f"{path} would be reachable WITHOUT login for anyone with the "
+                                     "address -- confirm it (--confirm-public, or the tick in the portal)")
+        opened[path] = {"since": _iso_now(), "by": who}
+    else:
+        if path not in opened:
+            return f"{path} is behind the login already"
+        del opened[path]
+    if opened:
+        cur["public_opened"] = opened
+    else:
+        cur.pop("public_opened", None)
+    save_registry(reg)
+    _republish_sites(name, cur)
+    state_view_write()
+    audit_tenant("instance.public-route", resolve_tenant(cur.get("tenant")) or ensure_default_tenant(),
+                 subject=name, who=who, role=role,
+                 detail=(f"{path} OHNE Anmeldung" if on else f"{path} wieder hinter der Anmeldung"))
+    if on and login_required_of(cur):
+        return (f"{path} is opened, but the instance asks for a login on every route "
+                "(oaap app login-required) -- it stays behind the login until that is off")
+    return (f"{path} is reachable without login now" if on
+            else f"{path} asks for a login again")
+
+
+def public_lines(name, inst):
+    optional = inst.get("public_optional") or []
+    if not optional:
+        return [f"'{name}': the package marks no route that may be public."]
+    opened = inst.get("public_opened") or {}
+    eff = opened_paths_of(inst)
+    out = [f"{name}:"]
+    for p in optional:
+        if p in opened:
+            o = opened[p]
+            out.append(f"  {p}  PUBLIC since {o.get('since', '?')} by {o.get('by', '?')}"
+                       + ("" if p in eff and not login_required_of(inst)
+                          else "  (not in effect: login on every route)"))
+        else:
+            out.append(f"  {p}  behind the login (may be opened)")
+    return out
+
+
+def cmd_app_public(args):
+    reg = load_registry()
+    if args.name not in reg["instances"]:
+        die(f"no instance named '{args.name}'")
+    if not args.action:
+        print("\n".join(public_lines(args.name, reg["instances"][args.name])))
+        return
+    try:
+        print(f"{args.name}: " + public_switch(args.name, args.path, args.action == "open",
+                                              confirm=args.confirm_public))
+    except PublicRouteRefused as e:
+        die(str(e))
+
+
+# D5/D21: the outward targets an app names at its setup door
+# (`GET ?kind=targets&id=flows`): scheme, host and port only. Read when
+# asked, kept in the record with the time it was read -- what the
+# instance page shows is a dated observation, never a live promise.
+TARGETS_MAX = 200
+
+
+def _target_row(x):
+    if not isinstance(x, dict):
+        return None
+    scheme = str(x.get("scheme") or "")[:16]
+    host = str(x.get("host") or "")[:253]
+    if not re.fullmatch(r"[a-z][a-z0-9+.-]*", scheme) or not re.fullmatch(r"[A-Za-z0-9.:\[\]_-]+", host):
+        return None
+    port = x.get("port")
+    port = port if isinstance(port, int) and 0 < port < 65536 else None
+    types = [str(t)[:60] for t in (x.get("types") or []) if isinstance(t, str)][:10]
+    nodes = x.get("nodes") if isinstance(x.get("nodes"), int) else 0
+    return {"scheme": scheme, "host": host, "port": port, "types": types, "nodes": nodes}
+
+
+def targets_read(name, who="root"):
+    """Ask instance `name` which targets it names; record and return them."""
+    reg = load_registry()
+    inst = reg["instances"].get(name)
+    if not inst:
+        raise PublicRouteRefused(f"no instance named '{name}'")
+    doc, why = setup_call(name, inst, "GET", query="kind=targets&id=flows", actor=who)
+    if why and " 400" in why:
+        # a door that does not know the kind answers 400 (2.39): not a fault
+        raise PublicRouteRefused(f"'{name}' names no targets (its setup door has no kind targets)")
+    if why:
+        raise PublicRouteRefused(why)
+    if doc.get("kind") != "targets":
+        raise PublicRouteRefused(f"'{name}' names no targets (setup kind targets; node-red 0.4.0 or newer)")
+    items = [r for r in (_target_row(x) for x in (doc.get("items") or [])[:TARGETS_MAX]) if r]
+    runtime = [{"type": str(x.get("type"))[:60], "nodes": x.get("nodes") if isinstance(x.get("nodes"), int) else 0}
+               for x in (doc.get("runtime") or [])[:50] if isinstance(x, dict) and x.get("type")]
+    rec = {"at": _iso_now(), "items": items, "runtime": runtime}
+    reg = load_registry()
+    if name in reg["instances"]:
+        reg["instances"][name]["targets"] = rec
+        save_registry(reg)
+    return rec
+
+
+def target_label(t):
+    return f"{t['scheme']} {t['host']}" + (f":{t['port']}" if t.get("port") else "")
+
+
+def targets_lines(name, rec):
+    out = [f"{name}: targets of the running flows, read {rec.get('at', '?')}"]
+    for t in rec.get("items") or []:
+        out.append(f"  {target_label(t)}  ({', '.join(t.get('types') or [])}; {t.get('nodes', 0)} node(s))")
+    for r in rec.get("runtime") or []:
+        out.append(f"  set at runtime: {r['type']} ({r['nodes']} node(s))")
+    if not (rec.get("items") or rec.get("runtime")):
+        out.append("  none -- the flows speak to nobody outside")
+    return out
+
+
+def cmd_app_targets(args):
+    reg = load_registry()
+    if args.name not in reg["instances"]:
+        die(f"no instance named '{args.name}'")
+    try:
+        print("\n".join(targets_lines(args.name, targets_read(args.name))))
+    except PublicRouteRefused as e:
         die(str(e))
 
 
@@ -26193,7 +26402,7 @@ def _cases_sites_behind():
 
 
 def site_body(routes, container, svc_port, groups=None, scope="", throttle=None,
-              edge="", services=None, tenant="", login_only=None):
+              edge="", services=None, tenant="", login_only=None, opened=None):
     """Shared handler block for one app instance (LAN and external sites).
 
     /auth/* is reserved on every entry point, not only the portal apex
@@ -26255,6 +26464,14 @@ def site_body(routes, container, svc_port, groups=None, scope="", throttle=None,
     # /platform/* and the doors with their own credential stay as they are,
     # which is why this is not simply login_only.
     strict = bool(scope) and scope in strict_keys()
+    # RFC-0146 §14: the routes an operator opened. Looked up from `scope`
+    # like the rehearsal, passed where the record cannot answer yet (the
+    # install). Never against a rehearsal, maintenance or the operator's
+    # "login on every route" -- each of those asks identity everywhere.
+    if opened is None:
+        opened = opened_keys().get(scope, frozenset()) if scope else frozenset()
+    if opened and not login_only and not strict:
+        routes = open_routes(routes, opened)
     # While a diagnosis window is open, THIS instance's requests are
     # logged to a file of its own (RFC-0038 D3). Here, in the one body
     # every entry point shares, so the window covers the LAN port, the
@@ -26369,7 +26586,7 @@ def site_body(routes, container, svc_port, groups=None, scope="", throttle=None,
 
 
 def caddy_site(port, routes, container, svc_port, groups=None, scope="",
-               throttle=None, services=None, tenant="", login_only=None):
+               throttle=None, services=None, tenant="", login_only=None, opened=None):
     """Generate a LAN gateway listener for one app instance.
 
     The throttle scope is the instance name on every entry point, so a
@@ -26379,7 +26596,7 @@ def caddy_site(port, routes, container, svc_port, groups=None, scope="",
     lines = ([f":{port} {{"]
              + site_body(routes, container, svc_port, groups, scope, throttle,
                          services=services, tenant=tenant,
-                         login_only=login_only)
+                         login_only=login_only, opened=opened)
              + ["}"])
     return "\n".join(lines) + "\n"
 
@@ -31899,7 +32116,7 @@ def maintenance_of(inst):
 
 _MODE_CACHE = {"stamp": None, "standby": frozenset(), "maintained": frozenset(),
                "strict": frozenset(), "noindex": frozenset(), "ai": {},
-               "nocompress": frozenset(), "noheaders": frozenset()}
+               "nocompress": frozenset(), "noheaders": frozenset(), "opened": {}}
 
 
 def noindex_of(inst):
@@ -32132,6 +32349,13 @@ def login_required_of(inst):
     return m if isinstance(m, dict) and m else None
 
 
+def opened_keys():
+    """{instance: frozenset(paths)} an operator opened (RFC-0146 §14), from
+    the same cached reading of the registry as mode_keys()."""
+    mode_keys()
+    return _MODE_CACHE["opened"]
+
+
 def strict_keys():
     """The instances whose every route asks identity (RFC-0092), from the
     same cached reading of the registry as mode_keys()."""
@@ -32161,6 +32385,8 @@ def mode_keys():
             k for k, i in insts.items() if maintenance_of(i))
         _MODE_CACHE["strict"] = frozenset(
             k for k, i in insts.items() if login_required_of(i))
+        _MODE_CACHE["opened"] = {k: o for k, o in
+                                 ((k, opened_paths_of(i)) for k, i in insts.items()) if o}
         _MODE_CACHE["noindex"] = frozenset(
             k for k, i in insts.items() if noindex_of(i))
         _MODE_CACHE["ai"] = {k: lv for k, lv in
@@ -34426,7 +34652,8 @@ def cmd_throttle(args):
     inst = reg["instances"].get(name)
     if not inst:
         die(f"no instance named '{name}'")
-    public = sorted(_public_paths(inst.get("routes")))
+    # RFC-0146 §14: a route an operator opened is braked like a declared one
+    public = sorted(_public_paths(open_routes(inst.get("routes"), opened_paths_of(inst))))
     has_public = bool(public)
     route = getattr(args, "route", None)
     if route is not None:
@@ -35845,7 +36072,12 @@ def _install_from_dir(pkg, args, source):
                            # said explicitly: the registry entry below
                            # does not exist yet, so site_body cannot look
                            # this up for a rehearsal being created
-                           login_only=bool(rehearsal)))
+                           login_only=bool(rehearsal),
+                           # RFC-0146 §14: likewise what stays opened under
+                           # the NEW manifest (the record still holds the old)
+                           opened=frozenset() if rehearsal or not inst else frozenset(
+                               p for p in (inst.get("public_opened") or {})
+                               if p in public_optional_of(m))))
     reload_gateway()
 
     reg["instances"][name] = {
@@ -35945,6 +36177,9 @@ def _install_from_dir(pkg, args, source):
         # the chat's model way without a key, and the model gateway that
         # serves it.
         "setup": ({"path": setup_door(m)} if setup_door(m) else {}),
+        # manifest 0.29 (RFC-0146 §14): the routes the package lets an
+        # operator open per instance -- re-read on every install
+        "public_optional": public_optional_of(m),
         "ai_client": ai_client_wanted(m),
         "ai_gateway": ai_gateway_wanted(m),
         # Manifest 0.13 (RFC-0075): the sandbox page for MCP App views; the
@@ -36025,6 +36260,19 @@ def _install_from_dir(pkg, args, source):
     # update of the package must not forget which flows production runs.
     if inst and isinstance(inst.get("flows"), dict) and not rehearsal:
         reg["instances"][name]["flows"] = dict(inst["flows"])
+    # RFC-0146 §14: an opened route is the operator's decision, kept while
+    # the package still allows it; what it no longer allows is closed and said.
+    if inst and inst.get("public_opened") and not rehearsal:
+        allowed = set(public_optional_of(m))
+        keep = {p: v for p, v in inst["public_opened"].items() if p in allowed}
+        if keep:
+            reg["instances"][name]["public_opened"] = keep
+        for p in sorted(set(inst["public_opened"]) - set(keep)):
+            print(f"NOTE: {p} was public; version {(m.get('app') or {}).get('version') or '?'} "
+                  "no longer lets it be -- it asks for a login again.")
+    # D5: the targets read last, a dated observation of the running flows
+    if inst and isinstance(inst.get("targets"), dict) and not rehearsal:
+        reg["instances"][name]["targets"] = dict(inst["targets"])
     # same for a throttle override (RFC-0010): a deployment must not
     # silently reset an operator's rate decision to the default
     if inst and inst.get("throttle") is not None:
@@ -48212,6 +48460,36 @@ def cmd_process_deploys(_args):
                     ok, msg = True, "; ".join(l.strip() for l in lines)
                 except SystemExit:
                     msg = LAST_DIE or "refused"
+        elif action in ("public", "targets"):
+            # RFC-0146 §14 (D20): the tenant admin of the instance or a
+            # server_admin opens a may_be_public route, with the tick as
+            # the second confirmation; reading the targets asks the same.
+            # The same functions as the command line; public_switch writes
+            # its own tenant-log line.
+            who = actor or "portal"
+            if not inst:
+                msg = "unknown instance"
+            elif actor and act_role not in ("server_admin", "tenant_admin"):
+                msg = "this requires server_admin or tenant_admin"
+                if action == "public":
+                    audit_tenant("instance.public-route", resolve_tenant(inst.get("tenant"))
+                                 or ensure_default_tenant(), subject=name, result="denied",
+                                 who=who, role=act_role or "-", detail=msg)
+            else:
+                try:
+                    if action == "public":
+                        op = str(req.get("op") or "")
+                        if op not in ("open", "close"):
+                            raise PublicRouteRefused(f"unknown op '{op}'")
+                        msg = public_switch(name, str(req.get("path") or ""), op == "open",
+                                            confirm=req.get("confirm") is True,
+                                            who=who, role=act_role or "-")
+                    else:
+                        rec = targets_read(name, who=who)
+                        msg = f"{len(rec['items'])} target(s), {len(rec['runtime'])} set at runtime"
+                    ok = True
+                except PublicRouteRefused as e:
+                    msg = str(e)
         elif action == "mcp_idp":
             # A gateway's sign-in from the portal (oaap.core.portal 2.16,
             # RFC-0073 stage 3). server_admin, or (0.1.309, L4) the
@@ -52529,6 +52807,22 @@ def build_parser():
                      "(default: <tenant>/<name without -test>)")
     pfl.add_argument("--previous", action="store_true", help="release: the commit before the current one")
     pfl.set_defaults(fn=cmd_app_flows)
+    ppub = sub.add_parser("public",
+                          help="open a route the package marks may_be_public without login, "
+                               "or close it again (RFC-0146 §14)")
+    ppub.add_argument("name")
+    ppub.add_argument("action", nargs="?", choices=["open", "close"], default=None,
+                      help="leave out to list")
+    ppub.add_argument("path", nargs="?", default="",
+                      help="the route, e.g. /dashboard (may be left out when there is one)")
+    ppub.add_argument("--confirm-public", dest="confirm_public", action="store_true",
+                      help="open: the second confirmation -- anyone with the address gets in")
+    ppub.set_defaults(fn=cmd_app_public)
+    ptg = sub.add_parser("targets",
+                         help="the outward targets an instance names (scheme, host, port), "
+                              "read now (RFC-0146 §14, D5)")
+    ptg.add_argument("name")
+    ptg.set_defaults(fn=cmd_app_targets)
     pdst = sub.add_parser("destination",
                           help="named targets an instance may be bound to "
                                "(oaap.net.destinations 0.1, RFC-0033)")
