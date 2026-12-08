@@ -64,6 +64,8 @@ def _apply(name, reg=None, quiet=False):
 
 m.instance_rights_apply = _apply
 m.model_type_index = lambda: [{"key": "StockArticle"}, {"key": "StockNode"}]
+m.model_show = lambda k: ({"kind": "group_types", "definition": {"on": "StockArticle"}}
+                          if k == "sortiment.article" else None)
 os.makedirs(m.APPS_DIR, exist_ok=True)
 DEFAULT = m.ensure_default_tenant()
 KUNDE, _ = m.tenant_create("kunde")
@@ -151,6 +153,14 @@ r = queue("karin", "kunde-shop", op="grant", kind="read", what="StockArticle")
 ok("ein Paket ohne instance_rights: abgewiesen", not r["ok"] and "does not let" in r["message"], r)
 r = queue("karin", "kunde-flows", op="frobnicate", kind="read", what="StockArticle")
 ok("eine unbekannte Aktion: abgewiesen", not r["ok"], r)
+r = queue("karin", "kunde-flows", op="grant", kind="write", what="StockArticle",
+          group="sortiment.article")
+ok("D11: schreiben mit Gruppe über den Worker", r["ok"] and granted().get("groups")
+   == {"StockArticle": "sortiment.article"}, r)
+ok("... das Protokoll nennt die Gruppe",
+   any(e.get("detail", "").endswith("group sortiment.article") for e in log(KUNDE)), log(KUNDE))
+r = queue("karin", "kunde-flows", op="grant", kind="write", what="StockArticle", group="falsch.g")
+ok("... eine unbekannte Gruppe: Satz", not r["ok"] and "group type" in r["message"], r)
 r = queue("root", "kunde-flows", op="revoke", kind="read", what="StockArticle")
 ok("der server_admin entzieht", r["ok"] and granted()["reads"] == [], r)
 
@@ -162,7 +172,10 @@ tree = ast.parse(src)
 ns = {"caller_scope": lambda: ("tenant_admin", KUNDE), "resolve_tenant": lambda t: t,
       "_twin_types_or_error": lambda: ([{"kind": "object_types", "key": "StockArticle",
                                           "title": "Artikel"},
-                                         {"kind": "group_types", "key": "G", "title": "G"}], None),
+                                         {"kind": "group_types", "key": "G", "title": "G"},
+                                         {"kind": "group_types", "key": "sortiment.article",
+                                          "title": "Artikel", "definition": {"on": "StockArticle"}}],
+                                        None),
       "twin_view": types.SimpleNamespace(object_types=lambda ts: [t for t in ts
                                                                    if t["kind"] == "object_types"])}
 for node in tree.body:
@@ -171,10 +184,13 @@ for node in tree.body:
 view = ns["_rights_view"]
 ok("ohne instance_rights und ohne Rechte: keine Karte", view("kunde-shop", {"app_id": "shop"}) is None)
 v = view("kunde-flows", {"app_id": "node-red", "tenant": KUNDE, "instance_rights": ["twin", "events"],
-                         "granted": {"reads": ["StockArticle"],
+                         "granted": {"reads": ["StockArticle"], "writes": ["StockArticle"],
+                                     "groups": {"StockArticle": "sortiment.article"},
                                      "publishes": [{"type": "app.nodered.kundeflows.a.v1",
                                                     "title": "A", "audience": "addressed"}]}})
-ok("Zeilen je Recht, Namensraum der Instanz", [r["kind"] for r in v["rows"]] == ["read", "publish"]
+ok("D11: die Gruppen der Objekttypen werden angeboten", v["groups"] == ["sortiment.article"], v)
+ok("D11: die Schreibzeile nennt die Gruppe", v["rows"][1]["note"] == "mit der Gruppe sortiment.article", v)
+ok("Zeilen je Recht, Namensraum der Instanz", [r["kind"] for r in v["rows"]] == ["read", "write", "publish"]
    and v["prefix"] == "app.nodered.kundeflows.", v)
 ok("die Typen des eigenen Mandanten, nur Objekttypen", v["types"] == ["StockArticle"], v)
 ns["caller_scope"] = lambda: ("server_admin", DEFAULT)
@@ -189,7 +205,8 @@ end = src.index("{% endif %}\n</section>", start) + len("{% endif %}")
 TPL = Environment(autoescape=True).from_string(src[start:end])
 html = TPL.render(i={"key": "kunde-flows", "rehearsal": None, "rights": v})
 ok("Formulare für Zwilling und Ereignisse, Entziehen je Zeile",
-   html.count('action="/instances/kunde-flows/rights"') == 2 + 3 and "Entziehen" in html
+   html.count('action="/instances/kunde-flows/rights"') == 3 + 3 and "Entziehen" in html
+   and 'name="group"' in html and '<option value="sortiment.article">' in html
    and 'value="app.nodered.kundeflows."' in html and '<option value="StockArticle">' in html, html)
 ok("„nur Adressierte“ steht in der Zeile", "nur Adressierte" in html)
 v4 = dict(v, events=False)
@@ -205,6 +222,7 @@ fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "
 fsrc = ast.get_source_segment(src, fn)
 ok("prüft die Instanz-Verwaltung zuerst", fsrc.index("require_instance_admin") < fsrc.index("_queue_and_wait"))
 ok("gibt den Auftrag `rights` an den Worker", '"action": "rights"' in fsrc)
+ok("die Gruppe nur beim Schreiben", '"group"' in fsrc and 'if kind == "write"' in fsrc)
 ok("der Worker-Zweig ruft dieselbe Funktion wie die Kommandozeile",
    "instance_rights_change(" in inspect.getsource(m.cmd_process_deploys))
 

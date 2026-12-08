@@ -65,7 +65,7 @@ ok("manifest 0.28 is read", a.MANIFEST_MINOR >= 28)
 
 print("2. grants and namespace")
 g = a.granted_of({"granted": {"reads": ["StockArticle", 3], "publishes": [{"type": "x"}, "y"]}})
-ok("one shape", set(g) == {"reads", "writes", "publishes", "subscribes"})
+ok("one shape", set(g) == {"reads", "writes", "groups", "publishes", "subscribes"})
 ok("junk dropped", g["reads"] == ["StockArticle"] and g["publishes"] == [{"type": "x"}])
 ok("empty record", a.granted_of(None)["writes"] == [])
 pfx = a.instance_event_prefix("node-red", "inv1-flows")
@@ -154,6 +154,80 @@ ok("platform key also for granted twin types", "contributes or consumes or twin_
 bind_src = inspect.getsource(a.instance_rights_bind)
 ok("bind deletes only marked rows", "declared_as = {_sql_lit(INSTANCE_RIGHT_MARK)}" in bind_src)
 ok("a write is a contribution as owner", "'owner' if direction == 'contributes'" in bind_src)
+
+ok("the write binding carries the granted group (D11)", "group_key = EXCLUDED.group_key" in bind_src
+   and "groups.get(key" in bind_src)
+
+print("6. a write grant with its group (D11)")
+a.model_show = lambda k: {"StockArticle.core": {"kind": "group_types",
+                                                "definition": {"on": "StockArticle"}},
+                          "node.core": {"kind": "group_types", "definition": {"on": "StockNode"}},
+                          "StockNode": {"kind": "object_types", "definition": {}}}.get(k)
+F = REG["instances"]["inv1-flows"]
+ok("group only with write", "only with write" in dies(ch, "inv1-flows", "grant", "read", "StockArticle",
+                                                       group="StockArticle.core"))
+ok("unknown group", "no registered group type" in dies(ch, "inv1-flows", "grant", "write",
+                                                       "StockArticle", group="nope.g"))
+ok("an object type is no group", "no registered group type" in dies(ch, "inv1-flows", "grant", "write",
+                                                                    "StockArticle", group="StockNode"))
+ok("a group on another type", "attaches to 'StockNode'" in dies(ch, "inv1-flows", "grant", "write",
+                                                                "StockArticle", group="node.core"))
+lines, changed = ch("inv1-flows", "grant", "write", "StockArticle", group="StockArticle.core")
+ok("write with group granted", changed and F["granted"]["writes"] == ["StockArticle"]
+   and F["granted"]["groups"] == {"StockArticle": "StockArticle.core"}, F["granted"])
+ok("audited with the group", audits[-1][1]["detail"] == "grant write StockArticle group StockArticle.core")
+ok("shown with the group", "group StockArticle.core" in " | ".join(a.rights_lines("inv1-flows", F)))
+lines, changed = ch("inv1-flows", "grant", "write", "StockArticle", group="StockArticle.core")
+ok("again: nothing", not changed)
+lines, changed = ch("inv1-flows", "revoke", "write", "StockArticle", group="StockArticle.core")
+ok("revoke only the group", changed and F["granted"]["writes"] == ["StockArticle"]
+   and F["granted"]["groups"] == {}, F["granted"])
+ch("inv1-flows", "grant", "write", "StockArticle", group="StockArticle.core")
+lines, changed = ch("inv1-flows", "revoke", "write", "StockArticle")
+ok("revoke the write takes the group along", changed and F["granted"]["writes"] == []
+   and F["granted"]["groups"] == {}, F["granted"])
+ok("a group of a type no longer written is dropped",
+   a.granted_of({"granted": {"writes": [], "groups": {"X": "X.g"}}})["groups"] == {})
+
+print("7. the twin writes a granted group, and only that one")
+sys.path.insert(0, os.path.join(PLATFORM, "services", "twin"))
+sys.path.insert(0, os.path.join(PLATFORM, "services"))
+try:
+    import twin_sync as tsy
+except ImportError as e:            # psycopg missing outside the runner
+    tsy = None
+    print(f"  SKIP  twin_sync not importable here ({e})")
+if tsy:
+    ok("the same mark as appctl", tsy.INSTANCE_RIGHT_MARK == a.INSTANCE_RIGHT_MARK)
+
+    class Cur:
+        def __enter__(self): return self
+        def __exit__(self, *x): return False
+        def execute(self, *x): pass
+        def fetchone(self): return None          # nothing activated for the tenant
+
+    class Conn:
+        def cursor(self): return Cur()
+
+    tsy._type_row = lambda conn, k: ({"kind": "group_types", "origin": "app:sortiment"},
+                                     {"on": "StockArticle"})
+    granted_b = [{"type_key": "StockArticle", "direction": "contributes", "role": "owner",
+                  "group_key": "sortiment.article", "declared_as": a.INSTANCE_RIGHT_MARK}]
+    manifest_b = [dict(granted_b[0], declared_as="Artikel")]
+    d = tsy.Door(Conn(), "t1", "inv1-flows", "app:inv1-flows", granted_b)
+    ok("granted group accepted though not active", d._group_type("sortiment.article", "StockArticle")
+       == {"on": "StockArticle"})
+    try:
+        d._group_type("sortiment.other", "StockArticle")
+        ok("another group refused", False)
+    except Exception as e:
+        ok("another group refused", "not active" in str(e), e)
+    d2 = tsy.Door(Conn(), "t1", "inv1-x", "app:inv1-x", manifest_b)
+    try:
+        d2._group_type("sortiment.article", "StockArticle")
+        ok("a manifest's group_key opens nothing", False)
+    except Exception as e:
+        ok("a manifest's group_key opens nothing", "not active" in str(e), e)
 
 print()
 print("ALL PASS" if not fails else f"{fails} FAILED")

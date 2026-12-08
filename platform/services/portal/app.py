@@ -4652,6 +4652,16 @@ INSTANCE_EDIT_BODY = """
         <option value="write">schreiben (Objekte dieses Typs anlegen und ändern)</option>
       </select>
     </label>
+    <label>Gruppe (nur beim Schreiben)
+      <input name="group" list="rights-groups-{{ i.key }}" placeholder="z. B. sortiment.article"
+             aria-label="Gruppe, die die Instanz schreibt">
+    </label>
+    {% if i.rights.groups %}<datalist id="rights-groups-{{ i.key }}">
+      {% for g in i.rights.groups %}<option value="{{ g }}">{% endfor %}
+    </datalist>{% endif %}
+    <p class="muted">Beim Schreiben braucht ein neues Objekt eine Gruppe seines Typs. Die
+       Instanz schreibt nur Gruppen, die sie selbst angelegt hat — die Daten anderer Apps
+       bleiben deren.</p>
     <button>Vergeben</button>
   </form>
   {% endif %}
@@ -6046,6 +6056,7 @@ def _rights_view(name, inst):
     g = inst.get("granted") or {}
     reads = [t for t in g.get("reads") or [] if isinstance(t, str)]
     writes = [t for t in g.get("writes") or [] if isinstance(t, str)]
+    wgroups = {t: gk for t, gk in (g.get("groups") or {}).items() if isinstance(gk, str)}
     pubs = [p for p in g.get("publishes") or [] if isinstance(p, dict)]
     subs = [s for s in g.get("subscribes") or [] if isinstance(s, dict)]
     if not rights and not (reads or writes or pubs or subs):
@@ -6053,7 +6064,9 @@ def _rights_view(name, inst):
     app_id = str(inst.get("app_id") or "")
     prefix = "app." + app_id.replace("-", "") + "." + str(name).replace("-", "") + "."
     rows = ([{"kind": "read", "label": "Zwilling lesen", "what": t, "note": ""} for t in reads]
-            + [{"kind": "write", "label": "Zwilling schreiben", "what": t, "note": ""}
+            + [{"kind": "write", "label": "Zwilling schreiben", "what": t,
+                "note": ("mit der Gruppe " + wgroups[t]) if wgroups.get(t) else
+                        "ohne Gruppe: legt nur Objekte mit einer im Mandanten aktiven Gruppe an"}
                for t in writes]
             + [{"kind": "publish", "label": "Ereignis senden", "what": p.get("type", ""),
                 "note": (p.get("title") or "") + (" · nur Adressierte"
@@ -6067,12 +6080,15 @@ def _rights_view(name, inst):
     # The type list for the form: the caller's own tenant's object types,
     # offered only when that is the instance's tenant (a server_admin on
     # another tenant's instance types the key; the worker checks it).
-    types = []
+    types, groups = [], []
     if "twin" in rights and caller_scope()[1] == resolve_tenant(inst.get("tenant")):
         got, _err = _twin_types_or_error()
         types = [t["key"] for t in twin_view.object_types(got)]
+        # D11: the group types on those object types, for a write grant
+        groups = sorted(t["key"] for t in got if t.get("kind") == "group_types"
+                        and (t.get("definition") or {}).get("on") in types)
     return {"twin": "twin" in rights, "events": "events" in rights, "rows": rows,
-            "prefix": prefix, "types": types}
+            "prefix": prefix, "types": types, "groups": groups}
 
 
 def _load_destinations_all():
@@ -12808,7 +12824,9 @@ def instance_rights(name):
     res = _queue_and_wait(name, {"action": "rights", "op": op, "kind": kind, "what": what,
                                  "title": (request.form.get("title") or "").strip(),
                                  "why": (request.form.get("why") or "").strip(),
-                                 "audience": request.form.get("audience", "")},
+                                 "audience": request.form.get("audience", ""),
+                                 "group": (request.form.get("group") or "").strip()
+                                 if kind == "write" else ""},
                           RIGHTS_WAIT_SECONDS)
     if res is None:
         return _inst_back(name, err="Die Änderung läuft noch — bitte gleich erneut prüfen.")

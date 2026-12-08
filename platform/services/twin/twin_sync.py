@@ -335,6 +335,11 @@ def _object(conn, oid):
         return cur.fetchone()
 
 
+# the mark appctl puts on a binding the tenant granted per instance
+# (oaap.apps.runtime 2.47; appctl.INSTANCE_RIGHT_MARK, the same words)
+INSTANCE_RIGHT_MARK = "(instance right)"
+
+
 class Door:
     """What one client may do in one call: its principal, origin, tenant and
     the types it reads and writes (from client_bindings)."""
@@ -346,6 +351,12 @@ class Door:
         self.writable = {b["type_key"] for b in bindings if b["direction"] == "contributes"}
         self.owns = {b["type_key"] for b in bindings
                      if b["direction"] == "contributes" and b["role"] == "owner"}
+        # RFC-0146 D11: a group type the tenant granted this instance with a
+        # write right (oaap.apps.runtime 2.47) -- the binding's group_key,
+        # only on a binding the tenant granted, never one a manifest declares
+        self.granted_groups = {b.get("group_key") for b in bindings
+                               if b["direction"] == "contributes" and b.get("group_key")
+                               and b.get("declared_as") == INSTANCE_RIGHT_MARK}
 
     # -- finding objects
     def resolve(self, ref, key=None):
@@ -379,7 +390,7 @@ class Door:
         with self.conn.cursor() as cur:
             cur.execute("SELECT 1 FROM oaap_model.activations WHERE tenant_id = %s "
                         "AND type_key = %s", (self.tenant_id, gkey))
-            active = cur.fetchone() is not None
+            active = cur.fetchone() is not None or gkey in self.granted_groups
             if not active and row is not None and row["origin"] == self.origin:
                 # 0.24: an app's own group types are activated with their
                 # object type at install, not one by one -- the app writes

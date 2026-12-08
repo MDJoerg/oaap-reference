@@ -21680,11 +21680,17 @@ def instance_rights_of(m):
 
 
 def granted_of(inst):
-    """The record's grants in one shape: {reads, writes, publishes,
-    subscribes}, empty lists where nothing is granted."""
+    """The record's grants in one shape: {reads, writes, groups, publishes,
+    subscribes}, empty where nothing is granted."""
     g = (inst or {}).get("granted") or {}
+    writes = [t for t in g.get("writes") or [] if isinstance(t, str)]
+    # D11 (RFC-0146 §12.4): a write grant names the group type the instance
+    # writes on objects of that type -- {object type: group type}; only for
+    # a type still granted for writing
+    groups = {t: gk for t, gk in (g.get("groups") or {}).items()
+              if isinstance(gk, str) and gk and t in writes}
     return {"reads": [t for t in g.get("reads") or [] if isinstance(t, str)],
-            "writes": [t for t in g.get("writes") or [] if isinstance(t, str)],
+            "writes": writes, "groups": groups,
             "publishes": [p for p in g.get("publishes") or [] if isinstance(p, dict)],
             "subscribes": [s for s in g.get("subscribes") or [] if isinstance(s, dict)]}
 
@@ -21734,17 +21740,25 @@ def instance_rights_bind(name, tenant_id, inst):
     g = granted_of(inst) if "twin" in ((inst or {}).get("instance_rights") or []) else {}
     want = [("consumes", t) for t in g.get("reads") or []] + \
            [("contributes", t) for t in g.get("writes") or []]
+    groups = g.get("groups") or {}
     for direction, key in want:
         _store_psql(
             "INSERT INTO oaap_model.activations (tenant_id, type_key) VALUES "
             f"({_sql_lit(tenant_id)}, {_sql_lit(key)}) ON CONFLICT DO NOTHING;")
+        # D11: the granted group rides on the write binding (group_key, the
+        # column a manifest's `contributes ... group` fills); the twin lets
+        # the instance write exactly that group type -- a group stays its
+        # creator's (twin_write), so another app's groups are never touched
+        gk = groups.get(key, "") if direction == "contributes" else ""
         _store_psql(
             "INSERT INTO oaap_model.bindings "
             "(instance, type_key, direction, declared_as, role, group_key, fields) "
             f"VALUES ({_sql_lit(name)}, {_sql_lit(key)}, {_sql_lit(direction)}, "
             f"{_sql_lit(INSTANCE_RIGHT_MARK)}, "
-            f"{_sql_lit('owner' if direction == 'contributes' else '')}, '', '') "
-            "ON CONFLICT (instance, type_key, direction) DO NOTHING;")
+            f"{_sql_lit('owner' if direction == 'contributes' else '')}, {_sql_lit(gk)}, '') "
+            "ON CONFLICT (instance, type_key, direction) DO UPDATE SET "
+            "group_key = EXCLUDED.group_key "
+            f"WHERE oaap_model.bindings.declared_as = {_sql_lit(INSTANCE_RIGHT_MARK)};")
     keep = " OR ".join(f"(type_key = {_sql_lit(k)} AND direction = {_sql_lit(d)})"
                        for d, k in want) or "FALSE"
     _store_psql("DELETE FROM oaap_model.bindings "
@@ -21824,7 +21838,9 @@ def rights_lines(name, inst):
            + (f"({', '.join(rights)})" if rights else "-- the manifest declares none (0.28)")]
     for kind, key in (("read", "reads"), ("write", "writes")):
         for t in g[key]:
-            out.append(f"  {kind:<9} {t}" + ("" if "twin" in rights else "   (not applied)"))
+            grp = g["groups"].get(t) if kind == "write" else ""
+            out.append(f"  {kind:<9} {t}" + (f"  group {grp}" if grp else "")
+                       + ("" if "twin" in rights else "   (not applied)"))
     for p in g["publishes"]:
         out.append(f"  publish   {p.get('type')}  {p.get('audience') or 'tenant'}  "
                    f"\"{p.get('title') or ''}\"" + ("" if "events" in rights else "   (not applied)"))
@@ -21839,7 +21855,7 @@ def rights_lines(name, inst):
 
 
 def instance_rights_change(name, op, kind, what, title="", why="", audience="",
-                           who="root", role="root"):
+                           who="root", role="root", group=""):
     """Grant or revoke one right (op 'grant'|'revoke'). Dies with the
     sentence on a refusal; returns (lines said, changed)."""
     reg = load_registry()
@@ -21857,6 +21873,9 @@ def instance_rights_change(name, op, kind, what, title="", why="", audience="",
     what = str(what or "").strip()
     g = granted_of(inst)
     changed = False
+    group = str(group or "").strip()
+    if group and kind != "write":
+        die("--group: only with write (the group type the instance writes, D11)")
     if kind in ("read", "write"):
         lst = g["reads" if kind == "read" else "writes"]
         if op == "grant":
@@ -21864,11 +21883,30 @@ def instance_rights_change(name, op, kind, what, title="", why="", audience="",
                 die(f"'{what}' is not a type key")
             if what not in {t["key"] for t in model_type_index()}:
                 die(f"no registered type '{what}' on this node (oaap model types)")
+            if group:
+                if not GRANT_TYPE_KEY_RE.match(group):
+                    die(f"'{group}' is not a group type key")
+                gt = model_show(group)
+                if not gt or gt.get("kind") != "group_types":
+                    die(f"no registered group type '{group}' on this node (oaap model types)")
+                on = (gt.get("definition") or {}).get("on")
+                if on != what:
+                    die(f"group type '{group}' attaches to '{on}', not '{what}'")
             if what not in lst:
                 lst.append(what)
                 changed = True
+            if group and g["groups"].get(what) != group:
+                g["groups"][what] = group
+                changed = True
+        elif kind == "write" and group:
+            # revoke only the group: the type stays writable
+            if g["groups"].get(what) == group:
+                del g["groups"][what]
+                changed = True
         elif what in lst:
             lst.remove(what)
+            if kind == "write":
+                g["groups"].pop(what, None)
             changed = True
     else:
         key = "publishes" if kind == "publish" else "subscribes"
@@ -21911,13 +21949,14 @@ def instance_rights_change(name, op, kind, what, title="", why="", audience="",
         elif idx:
             del lst[idx[0]]
             changed = True
+    act = f"{op} {kind} {what}" + (f" group {group}" if group else "")
     if not changed:
-        return [f"{name}: nothing to change ({op} {kind} {what})"], False
+        return [f"{name}: nothing to change ({act})"], False
     inst["granted"] = g
     said = instance_rights_apply(name, reg)
     audit_tenant("instance.rights", resolve_tenant(inst.get("tenant")) or "", name, who=who, role=role,
-                 detail=f"{op} {kind} {what}")
-    return [f"{name}: {op} {kind} {what}"] + [f"  {s}" for s in said], True
+                 detail=act)
+    return [f"{name}: {act}"] + [f"  {s}" for s in said], True
 
 
 def cmd_app_rights(args):
@@ -21929,10 +21968,12 @@ def cmd_app_rights(args):
         print("\n".join(rights_lines(args.name, inst)))
         return
     if args.op not in ("grant", "revoke") or not args.kind or not args.what:
-        die("usage: oaap app rights <instance> [grant|revoke <read|write|publish|subscribe> <what>]")
+        die("usage: oaap app rights <instance> [grant|revoke <read|write|publish|subscribe> <what>"
+            " [--group <group type>]]")
     lines, _changed = instance_rights_change(args.name, args.op, args.kind, args.what,
                                              title=args.title, why=args.why,
-                                             audience=args.audience)
+                                             audience=args.audience,
+                                             group=getattr(args, "group", ""))
     print("\n".join(lines))
 
 
@@ -47866,7 +47907,7 @@ def cmd_process_deploys(_args):
                         name, op, kind, what, title=str(req.get("title") or ""),
                         why=str(req.get("why") or ""),
                         audience=str(req.get("audience") or ""),
-                        who=who, role=act_role or "-")
+                        who=who, role=act_role or "-", group=str(req.get("group") or ""))
                     ok, msg = True, "; ".join(l.strip() for l in lines)
                 except SystemExit:
                     msg = LAST_DIE or "refused"
@@ -52172,6 +52213,9 @@ def build_parser():
     prg.add_argument("--why", default="", help="subscribe: why the instance wants it")
     prg.add_argument("--audience", default="", choices=["", "tenant", "addressed"],
                      help="publish: tenant (default) or addressed")
+    prg.add_argument("--group", default="",
+                     help="write: the group type the instance writes on objects of the type "
+                          "(D11); with revoke only the group goes")
     prg.set_defaults(fn=cmd_app_rights)
     pdst = sub.add_parser("destination",
                           help="named targets an instance may be bound to "
