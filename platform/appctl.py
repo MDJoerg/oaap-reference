@@ -24774,6 +24774,19 @@ def twin_client_problem(label, tid, reads, active_types, writes="", models=False
     return ""
 
 
+def twin_client_ensure_twin(tid):
+    """The tenant's twin schema with its secret, made when missing -> True if
+    it had to be made (or repaired). Without a running store there is no twin
+    to make; the caller's own check answers that."""
+    if not has_profile("store") or not _store_running():
+        return False
+    schema = f"twin_{tid}"
+    if _twin_schema_exists(schema) and schema in _twin_secrets_load():
+        return False
+    _twin_ensure_schema(tid)
+    return True
+
+
 def twin_client_add(label, tid, reads, days=None, who="root", active_types=None, issue=True,
                     writes="", models=False, events=False, share=None):
     """RFC-0120 stage 0: `client:<label>` in tenant `tid`, reading exactly
@@ -24786,6 +24799,13 @@ def twin_client_add(label, tid, reads, days=None, who="root", active_types=None,
     why = twin_client_problem(label, tid, reads, active_types, writes, models, events, share)
     if why:
         die(why)
+    # A client needs its tenant's twin (its event store lives there too). Until
+    # 0.1.493 only an app install made it, so a client of a tenant with no app
+    # carrying a data model got a key and then "this tenant has no twin yet"
+    # on every call (I-92 spike P4, 2026-12-08, B1). Made here, before the key,
+    # for both doors (the CLI and the portal's job); idempotent, and cheap when
+    # schema and secret are already there.
+    twin_client_ensure_twin(tid)
     wtypes = _type_list(writes)
     types = sorted(set(_type_list(reads)) | set(wtypes))
     principal = TWIN_CLIENT_PREFIX + label
