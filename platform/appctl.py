@@ -19961,6 +19961,29 @@ def _twin_ensure_tables(schema):
             SELECT * FROM "{schema}".relations WHERE superseded_by IS NULL;
         CREATE OR REPLACE VIEW "{schema}".current_activities AS
             SELECT * FROM "{schema}".activities WHERE superseded_by IS NULL;
+        -- RFC-0147 §5 (oaap.data.twin 0.28 §2.37): what the integration
+        -- clients did at /twin/v1, counted per day, client, face (rest, mcp),
+        -- operation (route or tool) and result class -- never an argument,
+        -- body or object id. Bookkeeping: counters are UPDATEd, rows older
+        -- than 400 days deleted. 'client_refusals' keeps each client's last
+        -- refusal in words for the portal.
+        CREATE TABLE IF NOT EXISTS "{schema}".client_usage (
+            day date NOT NULL,
+            principal text NOT NULL,
+            face text NOT NULL,
+            operation text NOT NULL,
+            result text NOT NULL,
+            calls bigint NOT NULL DEFAULT 0,
+            PRIMARY KEY (day, principal, face, operation, result)
+        );
+        CREATE TABLE IF NOT EXISTS "{schema}".client_refusals (
+            principal text PRIMARY KEY,
+            at timestamptz NOT NULL,
+            face text NOT NULL,
+            operation text NOT NULL,
+            status integer NOT NULL,
+            sentence text NOT NULL
+        );
         GRANT ALL ON ALL TABLES IN SCHEMA "{schema}" TO "{schema}";
         GRANT ALL ON ALL SEQUENCES IN SCHEMA "{schema}" TO "{schema}";
         ALTER DEFAULT PRIVILEGES IN SCHEMA "{schema}" GRANT ALL ON TABLES TO "{schema}";

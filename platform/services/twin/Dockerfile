@@ -33,9 +33,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 # bus_push.py the push into the app, run by the 'bus' service (0.3).
 # gate_events.py hands the gates' events to the bus (RFC-0135 stage 2b):
 # the host runs it here when its outbox has something (docker exec).
+# v1_mcp.py the MCP face of /twin/v1 and client_usage.py the clients' usage
+# (RFC-0147 stage 1).
 COPY app.py relay.py timeseries.py ts_admin.py fleet.py \
      twin_write.py twin_read.py twin_values.py twin_sync.py twin_inbound.py twin_status.py twin_tree.py twin_share.py twin_app_share.py twin_share_in.py twin_erase.py hooks.py semantic.py fleet_model.py fleet_twin.py fleet_sink.py \
-     fleet_affected.py assets_model.py assets_twin.py assets_run.py mcp_door.py \
+     fleet_affected.py assets_model.py assets_twin.py assets_run.py mcp_door.py v1_mcp.py client_usage.py \
      shortlinks_model.py shortlinks_run.py \
      bus_model.py bus_door.py bus_push.py gate_events.py ./
 EXPOSE 8000

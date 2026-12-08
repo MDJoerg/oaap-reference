@@ -6921,16 +6921,32 @@ Mandanten anlegen (RFC-0120). Die Beschreibung der Tür liefert <code>/twin/v1/o
 <div class="card">
 <h2>Clients</h2>
 {% if clients %}
-<table><tr><th>Client</th><th>liest</th><th>schreibt</th><th>Schlüssel</th><th></th></tr>
+<table><tr><th>Client</th><th>liest</th><th>schreibt</th><th>Schlüssel</th><th>Nutzung (30 Tage)</th><th></th></tr>
 {% for c in clients %}<tr><td><code>client:{{ c.label }}</code></td><td>{{ c.reads|join(', ') or '–' }}</td>
 <td>{{ c.writes|join(', ') or '–' }}{% if c.models %}<br><span class="muted">modelliert</span>{% endif %}{% if c.events %}<br><span class="muted">nur Ereignisse</span>{% endif %}</td>
 <td>{% if c.client_keys %}{% for k in c.client_keys %}{{ k.id }} bis {{ k.expires[:10] }}<br>{% endfor %}{% else %}<span class="muted">keiner</span>{% endif %}</td>
+<td>{% if c.usage and c.usage.total %}{{ c.usage.total }} Aufrufe<br><span class="muted">REST {{ c.usage.faces.rest.calls }} · MCP {{ c.usage.faces.mcp.calls }}{% set refused = c.usage.faces.rest.refused + c.usage.faces.mcp.refused %}{% if refused %} · abgewiesen {{ refused }}{% endif %}</span>{% else %}<span class="muted">keine</span>{% endif %}
+{% if c.usage and c.usage.last_refusal %}<br><span class="muted" title="{{ c.usage.last_refusal.operation }}">zuletzt abgewiesen {{ c.usage.last_refusal.at[:16]|replace('T', ' ') }}: {{ c.usage.last_refusal.sentence }}</span>{% endif %}</td>
 <td><form method="post" action="/zugaenge/integration/{{ c.label }}/schluessel" style="display:inline">
 <input name="days" value="90" size="3"> Tage <button class="btn">Schlüssel ausstellen</button></form>
 <form method="post" action="/zugaenge/integration/{{ c.label }}/entfernen" style="display:inline"
 onsubmit="return confirm('Client und alle seine Schlüssel entfernen?')"><button class="rowaction">Entfernen</button></form></td></tr>
 {% endfor %}</table>
 {% else %}<p class="muted">Noch kein Client.</p>{% endif %}
+{% if connect %}<details><summary><strong>So verbindet sich ein Client</strong> -- über REST oder MCP, mit demselben Schlüssel</summary>
+<p class="muted">Beide Wege haben dieselben Rechte: die Typen, die du dem Client gibst. Den Schlüssel
+setzt der Client als Variable <code>OAAP_TWIN_KEY</code>; er steht nie in einer Datei, die du
+weitergibst. Gezählt wird jeder Aufruf, nie sein Inhalt (RFC-0147).</p>
+<p><strong>REST</strong> <code>{{ connect.base }}</code> · Beschreibung <code>{{ connect.openapi }}</code></p>
+<pre>{{ connect.curl }}</pre>
+<p><strong>MCP</strong> <code>{{ connect.mcp }}</code> -- für KI-Clients und Agenten.</p>
+<p class="muted">Claude Code, als Befehl:</p>
+<pre>{{ connect.claude_cli }}</pre>
+<p class="muted">Claude Code, als Datei <code>.mcp.json</code>:</p>
+<pre>{{ connect.claude }}</pre>
+<p class="muted">VS Code, als Datei <code>.vscode/mcp.json</code> (fragt nach dem Schlüssel):</p>
+<pre>{{ connect.vscode }}</pre>
+</details>{% endif %}
 </div>
 <div class="card">
 <h2>Freigaben für Partner</h2>
@@ -7109,6 +7125,31 @@ def _integration_twin(tid, what):
 
 def _integration_hooks(tid):
     return _integration_twin(tid, "webhooks")
+
+
+def _integration_connect(label):
+    """How a client connects (RFC-0147 §6): the door's address, its OpenAPI,
+    a curl line and the MCP entries for Claude Code and VS Code -- the key
+    only as the variable OAAP_TWIN_KEY, never its value (as RFC-0107)."""
+    base = _place_url(label, "/twin/v1")
+    if not base:
+        return None
+    mcp = base + "/mcp"
+    name = f"oaap-twin-{label}"
+    claude = json.dumps({"mcpServers": {name: {
+        "type": "http", "url": mcp,
+        "headers": {"Authorization": "Bearer ${OAAP_TWIN_KEY}"}}}}, indent=2)
+    vscode = json.dumps({"servers": {name: {
+        "type": "http", "url": mcp,
+        "headers": {"Authorization": "Bearer ${input:oaap-twin-key}"}}},
+        "inputs": [{"type": "promptString", "id": "oaap-twin-key",
+                    "description": f"Schlüssel des Clients für {label}", "password": True}]},
+        indent=2)
+    return {"base": base, "openapi": base + "/openapi.json", "mcp": mcp,
+            "curl": f'curl -H "Authorization: Bearer $OAAP_TWIN_KEY" {base}/types',
+            "claude_cli": (f"claude mcp add --transport http {name} {mcp} "
+                           '--header "Authorization: Bearer $OAAP_TWIN_KEY"'),
+            "claude": claude, "vscode": vscode}
 
 
 COUPLE_SHARE_BODY = """
@@ -7363,8 +7404,12 @@ def integration_page():
     tid, label, _role = sc
     clients = _integration_clients(tid)
     known = {c["label"] for c in clients}
+    usage = {u.get("client"): u for u in _integration_twin(tid, "usage")}
+    for c in clients:
+        c["usage"] = usage.get("client:" + c["label"])
     return page(INTEGRATION_BODY, "Integration", "keys", label=label,
                 clients=clients, hooks=_integration_hooks(tid),
+                connect=_integration_connect(label),
                 shares=_integration_twin(tid, "shares"),
                 app_shares=bool((load_tenants().get(tid) or {}).get("app_shares")),
                 incoming=_integration_twin(tid, "incoming"),

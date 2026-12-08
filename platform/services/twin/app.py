@@ -98,6 +98,7 @@ from flask import Flask, jsonify, request
 
 import assets_model
 import assets_twin
+import client_usage as cu
 import fleet_affected
 import mcp_door
 import semantic
@@ -114,6 +115,8 @@ import twin_erase as te
 import twin_sync as tsy
 import twin_values as tv
 import twin_write as tw
+import v1_mcp
+from urllib.parse import urlencode
 
 app = Flask(__name__)
 
@@ -731,7 +734,13 @@ def openapi_doc(types):
             "/types": {"get": {"summary": "The types this key may read or write",
                                "responses": {"200": {"description": "types"}}}},
             "/openapi.json": {"get": {"summary": "This document",
-                                      "responses": {"200": {"description": "OpenAPI 3.1"}}}}},
+                                      "responses": {"200": {"description": "OpenAPI 3.1"}}}},
+            "/mcp": {"post": {"summary": "The same door over MCP (RFC-0147)",
+                              "description": "JSON-RPC over Streamable HTTP, JSON answers, no "
+                                             "session; the same key and the same rights as "
+                                             "these paths. Tools: " + ", ".join(
+                                                 t["name"] for t in v1_mcp.TOOLS) + ".",
+                              "responses": {"200": {"description": "a JSON-RPC answer"}}}}},
         "x-oaap-types": [{"key": t["key"], "access": t["access"]} for t in types],
         "x-oaap-stage": "RFC-0120 stage 3 -- reads, graph, export, change feed, "
                         "periods and series; types of the tenant, upsert by key, batch, "
@@ -1282,6 +1291,122 @@ def v1_openapi():
     finally:
         conn.close()
     return jsonify(openapi_doc(types))
+
+
+# ------------------------------------------------ RFC-0147: the MCP face, usage
+# The door's MCP face (oaap.data.twin 0.28 §2.36): the same callers, key and
+# rights as REST, because every tool runs one GET of this door through its own
+# route (v1_mcp.request_for) -- with the caller's headers, in a nested request
+# marked INNER so it is not counted twice.
+INNER = "oaap.twin.mcp-inner"
+_CALLER_HEADERS = ("X-OAAP-User", "X-OAAP-Roles", "X-OAAP-User-Id", "X-OAAP-Display-Name",
+                   TWIN_DOOR_HEADER, "Authorization")
+
+
+def _client_tenant(user):
+    if not is_client(user):
+        return None
+    return (resolve_client(user[len(CLIENT_PREFIX):]) or {}).get("tenant")
+
+
+def _count(user, face, operation, status, sentence=None):
+    tenant = _client_tenant(user)
+    if tenant:
+        cu.count(tenant, user, face, operation, status, sentence, connect=get_conn)
+
+
+@app.after_request
+def _count_rest(resp):
+    """REST calls of an integration client (RFC-0147 §5): the route, not the
+    path -- no object id is ever counted."""
+    if (request.environ.get(INNER) or not request.path.startswith("/twin/v1/")
+            or request.path == "/twin/v1/mcp"):
+        return resp
+    user = request.headers.get("X-OAAP-User", "")
+    if not is_client(user):
+        return resp
+    rule = request.url_rule.rule if request.url_rule is not None else "unmatched"
+    sentence = None
+    if resp.status_code >= 400 and resp.mimetype == "application/json":
+        try:
+            sentence = (json.loads(resp.get_data(as_text=True)) or {}).get("error")
+        except (ValueError, AttributeError):
+            sentence = None
+    _count(user, "rest", f"{request.method} {rule}", resp.status_code, sentence)
+    return resp
+
+
+def _run_inner(path, query):
+    """One GET of the door as the caller of this request -> (status, body)."""
+    headers = {h: request.headers[h] for h in _CALLER_HEADERS if h in request.headers}
+    with app.test_request_context(path, method="GET", headers=headers,
+                                  query_string=urlencode(query),
+                                  environ_base={INNER: True}):
+        rv = app.full_dispatch_request()
+        return rv.status_code, rv.get_data(as_text=True)
+
+
+@app.post("/twin/v1/mcp")
+def v1_mcp_door():
+    caller, err, code = require_caller()
+    if err:
+        return jsonify({"error": err}), code
+    user = caller[0]
+    if not (request.content_type or "").startswith("application/json"):
+        return jsonify({"error": "MCP speaks JSON (Content-Type: application/json)"}), 415
+    if (request.content_length or 0) > 1024 * 1024:
+        return jsonify({"error": "body too large (1 MB)"}), 413
+    try:
+        msg = json.loads(request.get_data(cache=False) or b"{}")
+    except ValueError:
+        return jsonify({"jsonrpc": "2.0", "id": None,
+                        "error": {"code": -32700, "message": "Parse error"}})
+    out, operation, result = v1_mcp.answer(msg, _run_inner)
+    sentence = None
+    if result != "2xx" and isinstance(out, dict):
+        r = out.get("result") or {}
+        sentence = ((r.get("content") or [{}])[0].get("text") if r.get("isError")
+                    else (out.get("error") or {}).get("message"))
+    _count(user, "mcp", operation, result, sentence)
+    if out is None:
+        return "", 202
+    resp = app.response_class(json.dumps(out, ensure_ascii=False, default=str),
+                              mimetype="application/json")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.get("/twin/v1/mcp")
+def v1_mcp_door_get():
+    # Streamable HTTP without a server stream: JSON answers only, no session
+    return "", 405, {"Allow": "POST"}
+
+
+@app.get("/internal/twin/usage")
+def twin_usage_person():
+    """The tenant's clients' usage of the last `days` days (RFC-0147 §5) --
+    the portal's page *Integration*. Never an argument or an object."""
+    person, err, code = require_person()
+    if err:
+        return err, code
+    _u, tenant_id, roles = person
+    if not (roles & {"admin", "tenant_admin", "server_admin"}):
+        return "the usage of the clients is the tenant admin's page", 403
+    try:
+        days = max(1, min(400, int(request.args.get("days") or 30)))
+    except ValueError:
+        days = 30
+    cu.flush(get_conn)
+    conn = get_conn(tenant_id)
+    if conn is None:
+        return jsonify({"usage": []})
+    try:
+        with conn:
+            return jsonify({"usage": cu.summary(conn, days)})
+    except psycopg2.errors.UndefinedTable:
+        return jsonify({"usage": []})
+    finally:
+        conn.close()
 
 
 # ------------------------------------------------ RFC-0120 stage 3: sync writes
