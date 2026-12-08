@@ -736,5 +736,117 @@ ok("Seite Integration: Schalter „Apps dürfen Freigaben anlegen: ja“, App-Fr
    and "/zugaenge/integration/freigabe-koppeln" not in ih, ih[ih.find("Freigaben für"):][:1500])
 
 print("")
+print("=== der Schlüssel eines Clients des Zwillings (RFC-0147 Stufe 2, twin-client) ===")
+_probe2 = cp.probe_trust
+cp.probe_trust = lambda *a, **k: {}
+with ident.users_rw() as us:
+    us.append(user("client:viewer", ["user"], KUNDE, "machine"))
+    ident.save_users(us)
+
+
+def make_client(principal="client:viewer", instance="oaap.twin", roles=("user",)):
+    code, link = cp.new_code(), cp.new_link()
+    r = cl.post("/internal/couplings", headers=H, json={
+        "actor": "karin", "principal": principal, "roles": list(roles), "instance": instance,
+        "label": "Integration viewer", "days": "90", "window": "1440", "kind": "twin-client",
+        "code_hash": cp.digest(code), "link_hash": cp.digest(link)})
+    return r.status_code, (r.get_json() or {}), code, link
+
+
+ok("Kopplungsarten: twin-client bekannt, ein Schlüssel des Zwillings",
+   "twin-client" in cp.KINDS and "twin-client" in cp.KEY_KINDS and "twin-client" in cp.TWIN_KINDS)
+st, j, code8, link8 = make_client()
+c8 = j.get("coupling") or {}
+ok("201: eine Kopplung der Art twin-client, noch kein Schlüssel",
+   st == 201 and c8.get("kind") == "twin-client" and not keys_of("client:viewer"), j)
+for args, why in ((dict(principal="m-lager", instance=""), "ein Prinzipal, der kein Client ist"),
+                  (dict(instance=""), "ohne Begrenzung auf den Zwilling"),
+                  (dict(roles=("user", "keyuser")), "mit einer Rolle mehr")):
+    st_, j_, _c, _l = make_client(**args)
+    ok(f"twin-client {why}: 400", st_ == 400 and "Client" in j_.get("error", ""), (st_, j_))
+g = cl.get(f"/couple-door/{link8}", headers={"X-OAAP-Couple-Tenant": KUNDE})
+gt = g.get_data(as_text=True)
+ok("der Browser-Link: ein Knopf, der Schlüssel des Clients für den Zwilling über REST und MCP",
+   g.status_code == 200 and "Integrations-Clients" in gt and "REST und MCP" in gt
+   and "oaapk_" not in gt, gt[:400])
+p = cl.post(f"/couple-door/{link8}", headers={"X-OAAP-Couple-Tenant": KUNDE})
+pt = p.get_data(as_text=True)
+ok("der Klick: Schlüssel einmal, mit den Adressen für REST, OpenAPI und MCP",
+   p.status_code == 200 and "oaapk_" in pt and "https://kunde.node.example/twin/v1/mcp" in pt
+   and "/twin/v1/openapi.json" in pt and "OAAP_TWIN_KEY" in pt
+   and [k["instance"] for k in keys_of("client:viewer")] == ["oaap.twin"], pt[:600])
+st, j, code9, _l9 = make_client()
+res = redeem(code9)
+a9 = res.get_json() or {}
+ok("einlösen mit dem Code: JSON mit Schlüssel, Zwilling, OpenAPI und MCP",
+   res.status_code == 200 and a9.get("kind") == "twin-client"
+   and a9.get("twin") == "https://kunde.node.example/twin/v1"
+   and a9.get("openapi") == "https://kunde.node.example/twin/v1/openapi.json"
+   and a9.get("mcp") == "https://kunde.node.example/twin/v1/mcp" and "share" not in a9, a9)
+ok("... ein zweites Mal: 410", redeem(code9).status_code == 410)
+tkc = cp.client_ticket({"address": "https://kunde.node.example", "principal": "client:viewer",
+                        "redeem": "https://kunde.node.example/platform/couple/redeem",
+                        "browser": "https://kunde.node.example/platform/couple/"}, "c1_x", "L")
+ok("das Ticket nennt beide Wege der Tür und den Browser-Link",
+   tkc["kind"] == "twin-client" and tkc["mcp"].endswith("/twin/v1/mcp")
+   and tkc["openapi"].endswith("/twin/v1/openapi.json")
+   and tkc["links"]["browser"].endswith("/platform/couple/L"))
+# the portal: Koppeln is the default, „Schlüssel sofort zeigen“ stays
+portal._integration_clients = lambda tid: [{"label": "viewer", "reads": ["t.kunde.Knoten"],
+                                            "writes": [], "rate": 120}]
+with portal.app.test_request_context("/zugaenge/integration/viewer/schluessel", method="POST",
+                                     data={"days": "30", "window": "60", "how": "couple"},
+                                     headers={"X-OAAP-User": "karin",
+                                              "X-OAAP-Roles": "tenant_admin,user"}):
+    portal._same_origin = lambda: True
+    body = text_of(portal.integration_key("viewer"))
+line8 = _html.unescape((re.search(r"OAAP-COUPLE1\.[A-Za-z0-9_-]+", body) or [""])[0])
+tk8 = cp.decode(line8) if line8 else {}
+ok("Portal: „Koppeln“ am Client -> Ticket twin-client mit REST, MCP und Browser-Link",
+   tk8.get("kind") == "twin-client" and tk8.get("user") == "client:viewer"
+   and tk8.get("mcp") == "https://kunde.node.example/twin/v1/mcp" and tk8.get("links", {}).get("browser")
+   and tk8.get("key_days") == 30 and "oaapk_" not in body, (tk8, body[:300]))
+ok("... die Seite Kopplungen nennt sie „Client des Zwillings“ mit Zurückziehen",
+   "Client des Zwillings" in tpl("COUPLINGS_BODY").render(
+       v=gv.coupling_view(listed("karin")["couplings"], KUNDE), label="kunde", q="", msg=None,
+       error=None))
+ih2 = tpl("INTEGRATION_BODY").render(
+    label="kunde", clients=[{"label": "viewer", "reads": ["t.kunde.Knoten"], "writes": [],
+                             "client_keys": [], "rate": 120,
+                             "usage": {"total": 9, "limited": 4, "faces": {
+                                 "rest": {"calls": 5, "refused": 4},
+                                 "mcp": {"calls": 4, "refused": 0}}}}],
+    hooks=[], incoming=[], receivers=[], job=None, windows=cp.WINDOW_CHOICES, error=None,
+    msg=None, app_shares=False, shares=[])
+ok("Seite Integration: Koppeln, Schlüssel sofort zeigen, Grenze je Minute mit Zähler",
+   'value="couple"' in ih2 and 'value="show"' in ih2 and "/zugaenge/integration/viewer/grenze" in ih2
+   and 'name="rate" value="120"' in ih2 and "4 × an der Grenze" in ih2, ih2[ih2.find("<h2>Clients"):][:2000])
+ENQ2 = []
+portal.management_api.enqueue = lambda *a_, **k_: ENQ2.append(a_) or "0" * 32
+with portal.app.test_request_context("/zugaenge/integration/viewer/grenze", method="POST",
+                                     data={"rate": "30"}, headers={"X-OAAP-User": "karin",
+                                                                   "X-OAAP-Roles": "tenant_admin,user"}):
+    portal.integration_rate("viewer")
+portal.management_api.enqueue = _real_enqueue
+ok("„Setzen“ gibt die Grenze als Auftrag twin-client-rate weiter",
+   ENQ2 and ENQ2[-1][2] == "twin-client-rate" and ENQ2[-1][3] == {
+       "tenant": "kunde", "label": "viewer", "rate": "30"}, ENQ2)
+# the host keeps the limit in the client's record
+_saved = {}
+m.load_twin_clients = lambda: {"viewer": {"tenant": KUNDE, "reads": ["t.kunde.Knoten"]}} \
+    if not _saved else _saved["c"]
+m.save_twin_clients = lambda c: _saved.update(c=c)
+okr, msgr = m.twin_client_rate("viewer", KUNDE, "30", who="karin")
+ok("appctl: die Grenze steht im Eintrag des Clients, mit Protokoll",
+   okr and _saved["c"]["viewer"].get("rate") == 30 and "30 Aufrufe" in msgr
+   and log(KUNDE, "twin.client.rate"), (okr, msgr, _saved))
+okr2, _m2 = m.twin_client_rate("viewer", KUNDE, "120", who="karin")
+ok("... der Standard wieder: das Feld fällt weg", okr2 and "rate" not in _saved["c"]["viewer"])
+ok("... 0, 7000 und fremder Mandant: abgewiesen",
+   not m.twin_client_rate("viewer", KUNDE, "0")[0] and not m.twin_client_rate("viewer", KUNDE, "7000")[0]
+   and not m.twin_client_rate("viewer", ANDERE, "30")[0])
+cp.probe_trust = _probe2
+
+print("")
 print("ALL PASS" if not fails else f"{fails} FAILURES")
 sys.exit(1 if fails else 0)

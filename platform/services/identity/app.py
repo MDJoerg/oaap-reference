@@ -3027,10 +3027,11 @@ def coupling_create_key(actor_name, principal, roles, instance, label, key_days,
     roles = sorted({r for r in (roles or []) if r in ASSIGNABLE_ROLES})
     if kind not in coupling.KEY_KINDS:
         return 400, {"error": "Diese Art der Kopplung gibt es nicht."}
-    if kind == "twin-share" and (not principal.startswith("client:") or instance != TWIN_SCOPE
-                                 or roles != ["user"]):
-        return 400, {"error": "Eine Freigabe koppelt den Schlüssel ihres Integrations-Clients, "
-                              "begrenzt auf den Zwilling (RFC-0145)."}
+    if kind in coupling.TWIN_KINDS and (not principal.startswith("client:")
+                                        or instance != TWIN_SCOPE or roles != ["user"]):
+        return 400, {"error": ("Eine Freigabe" if kind == "twin-share" else "Ein Client")
+                     + " koppelt den Schlüssel ihres Integrations-Clients, begrenzt auf den "
+                       "Zwilling (RFC-0145, RFC-0147)."}
     now = time.time()
     with users_rw() as users:
         role, _at, _e = authority(actor_name)
@@ -3060,7 +3061,8 @@ def coupling_create_key(actor_name, principal, roles, instance, label, key_days,
             rec["share"] = _share_summary(share)
         _save(COUPLINGS_FILE, coupling.prune(recs, now) + [rec])
     audit("coupling.issue", tid, subject=principal, who=actor_name, role=role,
-          detail=f"ticket {rec['id']}, {'share' if kind == 'twin-share' else 'platform key'}, "
+          detail=f"ticket {rec['id']}, "
+                 f"{ {'twin-share': 'share', 'twin-client': 'twin client'}.get(kind, 'platform key')}, "
                  f"roles {','.join(roles)}"
                  + (f", instance {instance}" if instance else "")
                  + f", label {label}, until {rec['until']}")
@@ -3097,9 +3099,14 @@ def _redeem_key_ticket(users, rec, ip, via):
            "instance": krec.get("instance") or "", "address": rec.get("address") or "",
            "expires": krec["expires"], "label": rec["label"],
            "use": "Authorization: Bearer <key>"}
-    if rec.get("kind") == "twin-share":
+    if rec.get("kind") in coupling.TWIN_KINDS:
         ans["twin"] = (rec.get("address") or "") + "/twin/v1"
+    if rec.get("kind") == "twin-share":
         ans["share"] = rec.get("share") or {}
+    if rec.get("kind") == "twin-client":
+        # RFC-0147 §6: both faces of the door, one key
+        ans["openapi"] = ans["twin"] + "/openapi.json"
+        ans["mcp"] = ans["twin"] + "/mcp"
     return 200, ans
 
 
@@ -3212,7 +3219,15 @@ COUPLE_PAGE = _HEAD + "<title>Kopplung — OAAP</title>" + _CARD_STYLE + "{{ the
   diese Seite lässt sich nicht noch einmal öffnen.</p>
   <p><code style="word-break:break-all;font-size:1.05rem">{{ key }}</code></p>
   <p class="hint">Gültig bis {{ ans.expires[:10] }}.</p>
-  {% if ans.kind == "platform-key" %}
+  {% if ans.kind == "twin-client" %}
+  <h2>Verwendung</h2>
+  <p>Als Kopfzeile <code>Authorization: Bearer &lt;Schlüssel&gt;</code>, am besten aus der
+  Variablen <code>OAAP_TWIN_KEY</code>. Derselbe Schlüssel gilt für beide Wege in den Zwilling:</p>
+  <p>REST <code>{{ ans.twin }}</code> · Beschreibung <code>{{ ans.openapi }}</code><br>
+  MCP <code>{{ ans.mcp }}</code> -- für KI-Clients und Agenten.</p>
+  <p class="hint">Er handelt als <code>{{ ans.principal }}</code> mit genau den Typen, die
+  der Mandant diesem Client gibt.</p>
+  {% elif ans.kind == "platform-key" %}
   <h2>Verwendung</h2>
   <p>Als Kopfzeile <code>Authorization: Bearer &lt;Schlüssel&gt;</code> an
   <code>{{ ans.address }}</code>{% if ans.instance %}, begrenzt auf
@@ -3228,7 +3243,10 @@ COUPLE_PAGE = _HEAD + "<title>Kopplung — OAAP</title>" + _CARD_STYLE + "{{ the
   <code>{{ ans.address }}/template?form=placeholders</code></p>
   {% endif %}
 {% else %}
-  {% if rec.kind == "platform-key" %}
+  {% if rec.kind == "twin-client" %}
+  <p>Hier entsteht der Schlüssel <strong>{{ rec.label }}</strong> des Integrations-Clients
+  <code>{{ rec.principal }}</code> für den Zwilling an {{ rec.address }} -- über REST und MCP.</p>
+  {% elif rec.kind == "platform-key" %}
   <p>Hier entsteht ein Schlüssel <strong>{{ rec.label }}</strong> für
   <code>{{ rec.principal }}</code> an {{ rec.address }}{% if rec.instance %}, begrenzt auf
   <code>{{ rec.instance }}</code>{% endif %}.</p>

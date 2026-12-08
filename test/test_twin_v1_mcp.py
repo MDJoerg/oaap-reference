@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Der MCP-Eingang der Tür /twin/v1 und die Nutzung je Client (RFC-0147 Stufe 1)
+"""Der MCP-Eingang der Tür /twin/v1 und die Nutzung je Client (RFC-0147 Stufen 1-2)
 gegen eine echte PostgreSQL.
 
 Ein kleiner Zwilling: zwei Hallen, drei Anlagen, ein Objekt eines Typs, den
@@ -23,7 +23,14 @@ Festgehalten wird:
   REST-Route zählt mit ihrer Regel, nie mit einer Objektkennung; die letzte
   Abweisung steht in Worten da; die Seite der Mandanten-Admins liest es, ein
   einfacher Benutzer nicht;
-- die OpenAPI nennt den MCP-Eingang.
+- die OpenAPI nennt den MCP-Eingang;
+- Stufe 2: ein schreibender Client bekommt die fünf schreibenden Werkzeuge,
+  ein lesender sieht sie nicht und darf sie nicht rufen; jedes schreibt über
+  die Route mit ihren Prüfungen und Sätzen, ein Objekt auch über den eigenen
+  Schlüssel; ein Stapel ganz oder gar nicht;
+- die Grenze je Client und Minute: REST und MCP teilen sie, ein Werkzeug
+  zählt einmal, darüber 429 mit Satz und Retry-After, gezählt in der Nutzung;
+  ein Speicher, der nicht antwortet, lässt den Aufruf durch.
 
 Aufruf: TS_DSN=... python3 test/test_twin_v1_mcp.py   (im Linux-Runner)
 """
@@ -74,8 +81,9 @@ a._model_ensure_schema()
 a._twin_ensure_tables("twin_t1")
 a._twin_ensure_tables("twin_t2")
 a._store_psql = real
-ok("0 das Schema kennt client_usage und client_refusals",
-   any("client_usage" in s for s in DDL) and any("client_refusals" in s for s in DDL))
+ok("0 das Schema kennt client_usage, client_refusals und client_rate",
+   any("client_usage" in s for s in DDL) and any("client_refusals" in s for s in DDL)
+   and any("UNLOGGED TABLE IF NOT EXISTS \"twin_t1\".client_rate" in s for s in DDL))
 admin = psycopg2.connect(DSN)
 admin.autocommit = True
 with admin.cursor() as cur:
@@ -109,7 +117,9 @@ typ("Secret", "object_types", {"key": "Secret", "title": "Geheim"})
 typ("power", "attribute_types", {"key": "power", "value_type": "decimal"})
 typ("plant.core", "group_types", {"key": "plant.core", "on": "Machine", "attributes": ["power"]})
 typ("isPartOf", "relation_types", {"key": "isPartOf"})
-for t in ("Site", "Machine", "Secret", "power", "plant.core"):
+typ("co2e", "attribute_types", {"key": "co2e", "value_type": "decimal", "periodic": True})
+typ("plant.env", "group_types", {"key": "plant.env", "on": "Machine", "attributes": ["co2e"]})
+for t in ("Site", "Machine", "Secret", "power", "plant.core", "co2e", "plant.env"):
     q("INSERT INTO oaap_model.activations (tenant_id, type_key) VALUES ('t1', %s)", t)
 for t in ("Site", "Machine"):
     q("INSERT INTO oaap_model.activations (tenant_id, type_key) VALUES ('t2', %s)", t)
@@ -163,7 +173,12 @@ with open(twin.REGISTRY_FILE, "w") as f:
     json.dump({"instances": {"plant": {"tenant": "t1", "app_id": "plant"}}}, f)
 with open(twin.CLIENTS_FILE, "w") as f:
     json.dump({"clients": {"viewer": {"tenant": "t1", "reads": ["Site", "Machine"]},
-                           "fremd": {"tenant": "t2", "reads": ["Site", "Machine"]}}}, f)
+                           "fremd": {"tenant": "t2", "reads": ["Site", "Machine"]},
+                           "pfleger": {"tenant": "t1", "reads": ["Site", "Machine"],
+                                       "writes": ["Machine"]},
+                           "eilig": {"tenant": "t1", "reads": ["Site"], "rate": 3},
+                           "komisch": {"tenant": "t1", "reads": ["Site"], "rate": True},
+                           "modeller": {"tenant": "t1", "reads": [], "models": True}}}, f)
 
 
 def get_conn(tid):
@@ -342,6 +357,133 @@ ok("30 die OpenAPI nennt den MCP-Eingang mit seinen Werkzeugen",
    "/mcp" in r["paths"] and "twin_list" in r["paths"]["/mcp"]["post"]["description"], r["paths"].get("/mcp"))
 path, query = v1_mcp.request_for("twin_object", {"key": "a/b c"})
 ok("31 ein eigener Schlüssel wird für den Pfad kodiert", path == "/twin/v1/objects/by-key/a%2Fb%20c", path)
+
+# ------------------------------------------------------------- stage 2: writing
+P = "client:pfleger"
+st, b = rpc("tools/list", who=P)
+wt = b["result"]["tools"]
+ok("32 ein schreibender Client: neun lesende und fünf schreibende Werkzeuge, nicht lesend markiert",
+   [t["name"] for t in wt[9:]] == ["twin_upsert", "twin_set_group", "twin_add_period",
+                                   "twin_set_status", "twin_batch"]
+   and all(t["annotations"]["readOnlyHint"] is False for t in wt[9:])
+   and all(t["annotations"]["readOnlyHint"] is True for t in wt[:9]), [t["name"] for t in wt])
+st, b = rpc("initialize", {}, who=P)
+ins = b["result"]["instructions"]
+ok("33 die Anweisung nennt Mandant, Typen und was schreibt",
+   "It writes: Machine" in ins and "reads: Machine, Site" in ins and "twin_upsert" in ins, ins)
+st, b = rpc("initialize", {})
+ok("34 ein lesender Client: die Anweisung sagt „reads only“",
+   "reads only" in b["result"]["instructions"], b["result"]["instructions"])
+GROUPS = {"plant.core": {"attributes": {"power": 7}}}
+err, d, text = tool("twin_upsert", key="m-x", type="Machine", title="X", groups=GROUPS)
+ok("35 ein lesender Client ruft ein schreibendes Werkzeug: Satz, nichts geschrieben",
+   err is True and "reads only" in text and not q("SELECT 1 FROM twin_t1.objects WHERE title = 'X'"),
+   text)
+err, d, text = tool("twin_upsert", who=P, key="m-9", type="Machine", title="Anlage Z", groups=GROUPS)
+ok("36 twin_upsert legt ein Objekt an", err is False and d and d.get("created") is True, text)
+NEW = (d or {}).get("id", "")
+err, d, text = tool("twin_upsert", who=P, key="m-9", type="Machine", title="Anlage Z", groups=GROUPS)
+ok("37 derselbe Aufruf noch einmal: nichts neu", err is False and d and d.get("created") is False, text)
+err, d, text = tool("twin_set_group", who=P, key="m-9", group="plant.core", attributes={"power": 9})
+_e, o, _t = tool("twin_object", who=P, key="m-9")
+ok("38 twin_set_group über den eigenen Schlüssel; gelesen steht 9",
+   err is False and o and o["groups"]["plant.core"]["attributes"]["power"] == 9, (text, o))
+err, d, text = tool("twin_add_period", who=P, id=NEW, group="plant.env", attribute="co2e",
+                    value=12.5, valid_from="2025-01-01", valid_to="2025-12-31", unit="t")
+_e, pr, _t = tool("twin_periods", who=P, id=NEW)
+ok("39 twin_add_period schreibt einen Wert mit Zeitraum, twin_periods liest ihn",
+   err is False and d and d.get("written") is True and "12.5" in json.dumps(pr), (text, pr))
+err, d, text = tool("twin_set_status", who=P, id=NEW, to="active")
+ok("40 twin_set_status ohne erklärten Status: der Satz der Route", err is True
+   and text.startswith("HTTP 4"), text)
+err, d, text = tool("twin_set_group", who=P, id=urn("S1"), group="plant.site", attributes={})
+ok("41 ein Typ, den er nicht schreibt: HTTP 403 mit dem Satz der Route",
+   err is True and text.startswith("HTTP 403") and "may not write type 'Site'" in text, text)
+err, d, text = tool("twin_set_group", who=P, key="gibt-es-nicht", group="plant.core")
+ok("42 ein unbekannter eigener Schlüssel: HTTP 404", err is True and "HTTP 404" in text, text)
+err, d, text = tool("twin_set_group", who=P, id=NEW, key="m-9", group="plant.core")
+ok("43 id und key zugleich: Satz", err is True and "either 'id' or 'key'" in text, text)
+err, d, text = tool("twin_set_group", who=P, id=NEW, group="../x")
+ok("44 eine Gruppe, die ein Pfad sein will: Satz", err is True and "'group'" in text, text)
+OPS = [{"op": "upsert", "key": "m-10", "type": "Machine", "title": "Anlage Y",
+        "groups": {"plant.core": {"attributes": {"power": 3}}}},
+       {"op": "group", "key": "m-9", "group": "plant.core", "attributes": {"power": 11}}]
+err, d, text = tool("twin_batch", who=P, id="b-1", operations=OPS)
+err2, d2, _t2 = tool("twin_batch", who=P, id="b-1", operations=OPS)
+ok("45 twin_batch schreibt alles; dieselbe id noch einmal schreibt nichts",
+   err is False and d and d["replayed"] is False and len(d["results"]) == 2
+   and d2 and d2["replayed"] is True, (text, d2))
+err, d, text = tool("twin_batch", who=P, id="b-2", operations=[
+    {"op": "upsert", "key": "m-11", "type": "Machine", "title": "W", "groups": GROUPS},
+    {"op": "group", "key": "nope", "group": "plant.core"}])
+ok("46 ein Stapel mit einem Fehler: nichts geschrieben",
+   err is True and "nothing of this batch" in text
+   and not q("SELECT 1 FROM twin_t1.objects WHERE title = 'W'"), text)
+st, r = rest("/twin/v1/objects/by-key/m-10", who=P)
+ok("47 was MCP schrieb, liest REST", st == 200 and r["title"] == "Anlage Y", r)
+cu.flush(twin.get_conn)
+got = {(r["face"], r["operation"], r["result"]): r["calls"] for r in q(
+    "SELECT face, operation, result, calls FROM twin_t1.client_usage WHERE principal = %s", P)}
+ok("48 Schreiben zählt je Werkzeug; die inneren Aufrufe zählen nicht als REST",
+   got.get(("mcp", "twin_upsert", "2xx")) == 2 and got.get(("mcp", "twin_batch", "2xx")) == 2
+   and got.get(("rest", "GET /twin/v1/objects/by-key/<path:key>", "2xx")) == 1
+   and not any(k[0] == "rest" and "PUT" in k[1] for k in got), got)
+
+# ------------------------------------------------------------- stage 2: the limit
+import time  # noqa: E402
+if time.time() % 60 > 55:          # all of the next calls inside one minute
+    time.sleep(61 - time.time() % 60)
+q("DELETE FROM twin_t1.client_rate")
+tool("twin_set_group", who=P, key="m-9", group="plant.core", attributes={"power": 12})
+n = q("SELECT calls FROM twin_t1.client_rate WHERE principal = %s", P)
+ok("49 ein Werkzeug zählt einmal gegen die Grenze, auch mit zwei inneren Aufrufen",
+   n and n[0]["calls"] == 1, n)
+E = "client:eilig"
+codes = [rest("/twin/v1/types", who=E)[0] for _ in range(2)]
+st1, _b1 = rpc("tools/list", who=E)
+rv = client.post("/twin/v1/mcp", data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+                 headers={"X-OAAP-User": E}, content_type="application/json")
+ok("50 Grenze 3 je Minute: zwei REST und ein MCP gehen durch, der vierte (MCP) 429 mit Satz "
+   "und Retry-After",
+   codes == [200, 200] and st1 == 200 and rv.status_code == 429
+   and 1 <= int(rv.headers.get("Retry-After", "0")) <= 60
+   and "limit of this client" in (rv.get_json() or {}).get("error", ""),
+   (codes, st1, rv.status_code, rv.get_data(as_text=True)))
+st, b = rest("/twin/v1/types", who=E)
+ok("51 REST teilt die Grenze: danach auch 429", st == 429, (st, b))
+cu.flush(twin.get_conn)
+st, b = usage("tenant_admin")
+e = next((u for u in (b or {}).get("usage") or [] if u["client"] == E), {})
+ok("52 die Nutzung zählt die Abweisungen an der Grenze, die letzte in Worten",
+   e.get("limited") == 2 and "limit of this client" in e.get("last_refusal", {}).get("sentence", ""), e)
+ok("53 eine Grenze, die keine Zahl ist, gilt als Standard (120)",
+   twin.resolve_client("komisch")["rate"] == cu.RATE_DEFAULT
+   and twin.resolve_client("eilig")["rate"] == 3)
+
+
+def down(_t):
+    raise RuntimeError("store down")
+
+
+ok("54 ein Speicher, der nicht antwortet: der Aufruf geht durch",
+   cu.over_limit("t1", E, 1, connect=down) == 0)
+st, b = rest("/twin/v1/types", who="client:viewer")
+ok("55 andere Clients berührt die Grenze eines Clients nicht", st == 200, st)
+wm, wp, wb = v1_mcp.write_for("twin_set_status", {"to": "done"}, "urn:oaap:obj:" + IDS["M1"])
+ok("56 write_for: Methode, Pfad der Route und Rumpf",
+   (wm, wp, wb) == ("POST", f"/twin/v1/objects/urn:oaap:obj:{IDS['M1']}/status", {"to": "done"}),
+   (wm, wp, wb))
+
+q("INSERT INTO oaap_model.type_definitions (key, kind, origin, package, version, definition) "
+  "VALUES ('t.t1.Werk', 'object_types', 'tenant:t1', 't1', '1.0.0', %s)",
+  json.dumps({"key": "t.t1.Werk", "title": "Werk", "created_by": "client:modeller"}))
+q("INSERT INTO oaap_model.activations (tenant_id, type_key) VALUES ('t1', 't.t1.Werk')")
+st, b = rpc("tools/list", who="client:modeller")
+st2, b2 = rpc("initialize", {}, who="client:modeller")
+ok("57 ein modellierender Client schreibt die Typen, die er anlegte, ohne `writes`: "
+   "er bekommt die schreibenden Werkzeuge (gefunden auf oaap-test, client:sascha)",
+   len(b["result"]["tools"]) == 14 and "It writes: t.t1.Werk" in b2["result"]["instructions"],
+   (len(b["result"]["tools"]), b2["result"]["instructions"]))
 
 print(f"\n{'OK' if not fails else f'{fails} FEHLER'}")
 sys.exit(1 if fails else 0)

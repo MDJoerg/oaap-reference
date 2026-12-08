@@ -21,8 +21,10 @@ from datetime import datetime, timezone
 
 PREFIX = "OAAP-COUPLE1."
 VERSION = 1
-KINDS = ("gate-access", "platform-key", "twin-share")  # stage 1 (D6), stage 2; RFC-0145
-KEY_KINDS = ("platform-key", "twin-share")   # a key for a principal that was there before
+KINDS = ("gate-access", "platform-key", "twin-share",   # stage 1 (D6), stage 2; RFC-0145
+         "twin-client")                                 # RFC-0147 §6, D8
+KEY_KINDS = ("platform-key", "twin-share", "twin-client")  # a key for a principal that was there before
+TWIN_KINDS = ("twin-share", "twin-client")   # the key of an integration client, scoped to the twin
 WINDOW_DEFAULT_MIN = 15                # D3
 WINDOW_MAX_MIN = 7 * 24 * 60           # D3: up to 7 days for a hand-over by mail
 WINDOW_CHOICES = ((15, "15 Minuten"), (60, "1 Stunde"), (24 * 60, "1 Tag"),
@@ -178,6 +180,28 @@ def share_ticket(detail, code):
            "redeem": detail.get("redeem") or "", "code": code,
            "until": detail.get("until") or "", "key_days": detail.get("key_days"),
            "twin": addr + "/twin/v1" if addr else "", "share": detail.get("share") or {},
+           "issuer": detail.get("issuer") or "", "issued": detail.get("issued") or ""}
+    if detail.get("pin"):
+        doc["pin"] = detail["pin"]
+    if detail.get("ca"):
+        doc["ca"] = detail["ca"]
+    return doc
+
+
+def client_ticket(detail, code, link):
+    """The ticket of an integration client (RFC-0147 §6, D8): a platform key
+    for `client:<label>`, scoped to the twin -- redeemed by the partner (the
+    code, a POST) or by a person at the browser link. It names both faces of
+    the door: REST with its OpenAPI, and MCP."""
+    addr = detail.get("address") or ""
+    twin = addr + "/twin/v1" if addr else ""
+    doc = {"v": VERSION, "kind": "twin-client", "address": addr,
+           "label": detail.get("label") or "", "user": detail.get("principal") or "",
+           "redeem": detail.get("redeem") or "", "code": code,
+           "until": detail.get("until") or "", "key_days": detail.get("key_days"),
+           "twin": twin, "openapi": twin + "/openapi.json" if twin else "",
+           "mcp": twin + "/mcp" if twin else "",
+           "links": {"browser": (detail.get("browser") or "") + link},
            "issuer": detail.get("issuer") or "", "issued": detail.get("issued") or ""}
     if detail.get("pin"):
         doc["pin"] = detail["pin"]

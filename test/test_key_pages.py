@@ -361,12 +361,17 @@ ok("die Seite nennt Client, Typen, Schlüssel und die Tür /twin/v1",
 ok("eine Ablehnung des Host-Auftrags steht mit ihrem Satz da", "not active for this tenant" in html)
 ok("Entfernen fragt nach", "confirm(" in html and "/entfernen" in html)
 ok("kein Geheimnis auf der Seite", "oaapk_" not in html and "secret" not in html.lower())
-src = SRC[SRC.index("def integration_key"):SRC.index("@app.get(\"/keys/new\")")]
+# RFC-0147 D8: the shown key is the second way; the ticket (_integration_couple) follows
+src = SRC[SRC.index("def integration_key"):SRC.index("COUPLE_CLIENT_BODY = ")]
 ok("der Schlüssel kommt direkt von identity und wird einmal gezeigt, nie über eine Adresse",
    'INTERNAL.post(f"{IDENTITY}/internal/keys"' in src and "KEY_SHOWN_BODY" in src
    and "redirect(" not in src)
 ok("… begrenzt auf den Zwilling, Rolle user, nur für einen Client dieses Mandanten",
    '"instance": "oaap.twin"' in src and '"roles": ["user"]' in src and "_integration_clients(tid)" in src)
+csrc = SRC[SRC.index("def _integration_couple"):SRC.index("def integration_rate")]
+ok("… Koppeln: identity bekommt nur die Hashes, eine Umleitung trägt nur den Satz eines Fehlers",
+   '"code_hash": coupling.digest(code)' in csrc and '"kind": "twin-client"' in csrc
+   and csrc.count("redirect(") == 1 and 'body.get("error") or "Die Kopplung' in csrc)
 jobsrc = SRC[SRC.index("def integration_new"):SRC.index("def integration_key")]
 ok("Anlegen und Entfernen laufen als Host-Auftrag ohne Schlüssel, mit Herkunftsprüfung",
    "twin-client-add" in jobsrc and "twin-client-remove" in jobsrc

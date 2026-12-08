@@ -114,7 +114,8 @@ def _when(ts):
 
 
 KIND_TITLES = {"gate-access": "Zugang zu einem Tor", "platform-key": "Plattformschlüssel",
-               "twin-share": "Freigabe für einen Partner"}
+               "twin-share": "Freigabe für einen Partner",
+               "twin-client": "Client des Zwillings"}
 VIA_TITLES = {"code": "Programm (Code)", "link": "Mensch (Link)"}
 
 

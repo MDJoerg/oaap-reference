@@ -6903,6 +6903,7 @@ def keys_list():
 # the twin trusts) and issues each one's key here, straight from identity --
 # shown once, never written into a job's files.
 TWIN_CLIENTS = "/apps-registry/twin-clients.json"
+TWIN_RATE_DEFAULT = 120      # RFC-0147 D7 -- the twin's client_usage.RATE_DEFAULT
 CLIENT_LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,38}[a-z0-9]$")
 
 INTEGRATION_BODY = """
@@ -6921,22 +6922,31 @@ Mandanten anlegen (RFC-0120). Die Beschreibung der Tür liefert <code>/twin/v1/o
 <div class="card">
 <h2>Clients</h2>
 {% if clients %}
-<table><tr><th>Client</th><th>liest</th><th>schreibt</th><th>Schlüssel</th><th>Nutzung (30 Tage)</th><th></th></tr>
+<table><tr><th>Client</th><th>liest</th><th>schreibt</th><th>Schlüssel</th><th>Nutzung (30 Tage)</th><th>Grenze</th><th></th></tr>
 {% for c in clients %}<tr><td><code>client:{{ c.label }}</code></td><td>{{ c.reads|join(', ') or '–' }}</td>
 <td>{{ c.writes|join(', ') or '–' }}{% if c.models %}<br><span class="muted">modelliert</span>{% endif %}{% if c.events %}<br><span class="muted">nur Ereignisse</span>{% endif %}</td>
 <td>{% if c.client_keys %}{% for k in c.client_keys %}{{ k.id }} bis {{ k.expires[:10] }}<br>{% endfor %}{% else %}<span class="muted">keiner</span>{% endif %}</td>
 <td>{% if c.usage and c.usage.total %}{{ c.usage.total }} Aufrufe<br><span class="muted">REST {{ c.usage.faces.rest.calls }} · MCP {{ c.usage.faces.mcp.calls }}{% set refused = c.usage.faces.rest.refused + c.usage.faces.mcp.refused %}{% if refused %} · abgewiesen {{ refused }}{% endif %}</span>{% else %}<span class="muted">keine</span>{% endif %}
 {% if c.usage and c.usage.last_refusal %}<br><span class="muted" title="{{ c.usage.last_refusal.operation }}">zuletzt abgewiesen {{ c.usage.last_refusal.at[:16]|replace('T', ' ') }}: {{ c.usage.last_refusal.sentence }}</span>{% endif %}</td>
+<td><form method="post" action="/zugaenge/integration/{{ c.label }}/grenze" style="display:inline;white-space:nowrap">
+<input name="rate" value="{{ c.rate }}" size="4" aria-label="Aufrufe pro Minute"> / Min.
+<button class="rowaction">Setzen</button></form>{% if c.usage and c.usage.limited %}<br><span class="muted">{{ c.usage.limited }} × an der Grenze</span>{% endif %}</td>
 <td><form method="post" action="/zugaenge/integration/{{ c.label }}/schluessel" style="display:inline">
-<input name="days" value="90" size="3"> Tage <button class="btn">Schlüssel ausstellen</button></form>
+<input name="days" value="90" size="3"> Tage, einlösbar
+<select name="window">{% for m, t in windows %}<option value="{{ m }}"{% if m == 1440 %} selected{% endif %}>{{ t }}</option>{% endfor %}</select>
+<button class="btn" name="how" value="couple">Koppeln</button>
+<button class="rowaction" name="how" value="show" title="Der Schlüssel erscheint einmal auf dieser Seite">Schlüssel sofort zeigen</button></form>
 <form method="post" action="/zugaenge/integration/{{ c.label }}/entfernen" style="display:inline"
 onsubmit="return confirm('Client und alle seine Schlüssel entfernen?')"><button class="rowaction">Entfernen</button></form></td></tr>
 {% endfor %}</table>
 {% else %}<p class="muted">Noch kein Client.</p>{% endif %}
 {% if connect %}<details><summary><strong>So verbindet sich ein Client</strong> -- über REST oder MCP, mit demselben Schlüssel</summary>
-<p class="muted">Beide Wege haben dieselben Rechte: die Typen, die du dem Client gibst. Den Schlüssel
-setzt der Client als Variable <code>OAAP_TWIN_KEY</code>; er steht nie in einer Datei, die du
-weitergibst. Gezählt wird jeder Aufruf, nie sein Inhalt (RFC-0147).</p>
+<p class="muted">Beide Wege haben dieselben Rechte: die Typen, die du dem Client gibst. Einem
+Client, der schreibt, bietet MCP auch die schreibenden Werkzeuge an. Den Schlüssel setzt der Client
+als Variable <code>OAAP_TWIN_KEY</code>; er steht nie in einer Datei, die du weitergibst. Am
+einfachsten übergibst du ihn mit <strong>Koppeln</strong>: ein Ticket oder ein Link, der Schlüssel
+entsteht erst beim Einlösen. Gezählt wird jeder Aufruf, nie sein Inhalt; über der Grenze je Minute
+antwortet die Tür mit 429 (RFC-0147).</p>
 <p><strong>REST</strong> <code>{{ connect.base }}</code> · Beschreibung <code>{{ connect.openapi }}</code></p>
 <pre>{{ connect.curl }}</pre>
 <p><strong>MCP</strong> <code>{{ connect.mcp }}</code> -- für KI-Clients und Agenten.</p>
@@ -7093,6 +7103,7 @@ def _integration_clients(tid):
         out.append({"label": label, "reads": c.get("reads") or [],
                     "writes": c.get("writes") or [], "models": c.get("models") is True,
                     "events": c.get("events") is True,
+                    "rate": c.get("rate") or TWIN_RATE_DEFAULT,
                     "client_keys": [k for k in keys if k["principal"] == "client:" + label
                              and str(k.get("expires") or "") > now]})
     return out
@@ -7473,6 +7484,8 @@ def integration_key(name):
     tid, label, _role = sc
     if not any(c["label"] == name for c in _integration_clients(tid)):
         return "Diesen Client gibt es in diesem Mandanten nicht.", 404
+    if request.form.get("how") != "show":
+        return _integration_couple(name)
     resp = INTERNAL.post(f"{IDENTITY}/internal/keys", json={
         "actor": caller_name(), "principal": "client:" + name, "roles": ["user"],
         "instance": "oaap.twin", "label": f"Integration {name} (RFC-0120)",
@@ -7486,6 +7499,88 @@ def integration_key(name):
                 clients=_integration_clients(tid),
                 job={"id": "", "state": "failed",
                      "message": (resp.json() or {}).get("error", "Ausstellen fehlgeschlagen.")})
+
+
+COUPLE_CLIENT_BODY = """
+<a class="back" href="/zugaenge/integration">← Zurück zur Integration</a>
+<h1>Kopplung des Clients {{ d.principal }}</h1>
+<div class="card">
+  <p><strong>Einlösbar bis {{ d.until.replace("T", " ")[:16] }} UTC, genau einmal.</strong>
+  Der Schlüssel entsteht erst beim Einlösen und gilt dann {{ d.key_days }} Tage, nur für den
+  Zwilling -- mit genau den Typen, die du dem Client gibst. Diese Seite zeigt das Ticket nur jetzt.</p>
+  <textarea readonly rows="5" style="width:100%;font-family:monospace;font-size:.85rem"
+    onfocus="this.select()">{{ line }}</textarea>
+  <p><a class="btn" download="client-{{ d.principal|replace(':', '-') }}-{{ d.id }}.json"
+        href="data:application/json;charset=utf-8;base64,{{ file }}">Als Datei herunterladen</a></p>
+  <p class="muted">Kopplung <code>{{ d.id }}</code> -- sie steht auf der Seite
+  <a href="/kopplungen">Kopplungen</a>, bis jemand einlöst.</p>
+</div>
+<div class="card">
+  <h2>Für einen Menschen</h2>
+  <p>Diesen Link schicken; wer ihn öffnet, sieht einen Knopf, und erst der Klick erzeugt den
+  Schlüssel und zeigt ihn einmal -- mit den Adressen für REST und MCP.</p>
+  <p><code style="word-break:break-all">{{ t.links.browser }}</code></p>
+</div>
+<div class="card">
+  <h2>Für ein Programm</h2>
+  <p>Ein <code>POST</code> mit dem Code löst ein und bekommt den Schlüssel als JSON, dazu
+  <code>twin</code>, <code>openapi</code> und <code>mcp</code>:</p>
+  <pre style="white-space:pre-wrap;word-break:break-all">curl {% if t.pin %}--pinnedpubkey '{{ t.pin }}' -k {% endif %}-H 'Content-Type: application/json' \\
+  -d '{"code":"{{ t.code }}"}' {{ t.redeem }}</pre>
+  <p>Danach: REST <code>{{ t.twin }}</code> (Beschreibung <code>{{ t.openapi }}</code>),
+  MCP <code>{{ t.mcp }}</code>.</p>
+</div>
+<a class="btn" href="/zugaenge/integration">Fertig</a>
+"""
+
+
+def _integration_couple(name):
+    """RFC-0147 §6, D8: the client's key handed over by coupling (kind
+    twin-client) -- the default; „Schlüssel sofort zeigen“ stays. Code and
+    link are made here, identity gets their SHA-256 and makes the key at
+    redemption, scoped to the twin."""
+    try:
+        days = int((request.form.get("days") or "90").strip()[:3])
+    except ValueError:
+        days = 90
+    code, link = coupling.new_code(), coupling.new_link()
+    try:
+        resp = INTERNAL.post(f"{IDENTITY}/internal/couplings", json={
+            "actor": caller_name(), "principal": "client:" + name, "roles": ["user"],
+            "instance": "oaap.twin", "label": f"Integration {name} (RFC-0147)", "days": days,
+            "window": request.form.get("window") or 1440, "kind": "twin-client",
+            "code_hash": coupling.digest(code), "link_hash": coupling.digest(link)}, timeout=5)
+        body = resp.json() or {}
+    except Exception:  # noqa: BLE001 -- identity unreachable is a sentence, not a 500
+        resp, body = None, {"error": "Die Anmeldung antwortet gerade nicht."}
+    if resp is None or resp.status_code != 201 or not isinstance(body.get("coupling"), dict):
+        return redirect("/zugaenge/integration?error=" + quote(
+            body.get("error") or "Die Kopplung wurde nicht erzeugt."))
+    d = dict(body["coupling"])
+    d.update(coupling.probe_trust(d.get("address", "")[len("https://"):]))
+    tk = coupling.client_ticket(d, code, link)
+    return page(COUPLE_CLIENT_BODY, "Kopplung des Clients", "keys", t=tk, d=d,
+                line=coupling.encode(tk), file=base64.b64encode(json.dumps(
+                    tk, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii"))
+
+
+@app.post("/zugaenge/integration/<name>/grenze")
+def integration_rate(name):
+    """RFC-0147 D7: a client's calls per minute (a job -- the host keeps the
+    record the twin reads)."""
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    tid, label, role = sc
+    if not CLIENT_LABEL_RE.match(name or ""):
+        return "Unbekannter Client.", 404
+    jid = management_api.enqueue(tid, role, "twin-client-rate",
+                                 {"tenant": label, "label": name,
+                                  "rate": (request.form.get("rate") or "").strip()[:5]},
+                                 action="tenant-recipe")
+    return redirect(f"/zugaenge/integration?job={jid}")
 
 
 @app.get("/keys/new")
@@ -22169,7 +22264,7 @@ Einlösen erzeugt den Schlüssel. Erzeugt werden sie auf den Seiten <a href="/to
     {% for c in v.open %}
     <tr><td>{{ c.kind_title }}</td><td><code>{{ c.target }}</code></td><td>{{ c.label }}</td>
       <td><code>{{ c.id }}</code></td><td>{{ c.until }}</td><td class="muted">{{ c.issuer }}</td>
-      <td>{% if c.kind in ("platform-key", "twin-share") %}<form method="post" action="/kopplungen/withdraw{{ q }}" style="display:inline">
+      <td>{% if c.kind in ("platform-key", "twin-share", "twin-client") %}<form method="post" action="/kopplungen/withdraw{{ q }}" style="display:inline">
         <input type="hidden" name="coupling" value="{{ c.id }}">
         <button class="rowaction">Zurückziehen</button></form>
       {% else %}<form method="post" action="/tore/withdraw{{ q }}" style="display:inline">
@@ -22189,7 +22284,7 @@ Einlösen erzeugt den Schlüssel. Erzeugt werden sie auf den Seiten <a href="/to
     {% for c in v.redeemed %}
     <tr><td><code>{{ c.target }}</code></td><td>{{ c.label }}</td><td><code>{{ c.id }}</code></td>
       <td>{{ c.redeemed }}</td><td class="muted">{{ c.redeemed_from }}</td><td>{{ c.via_title }}</td>
-      <td><a href="{{ '/keys/' ~ c.key_id if c.kind in ("platform-key", "twin-share") else '/tore' ~ q }}"><code>{{ c.key_id }}</code></a></td></tr>
+      <td><a href="{{ '/keys/' ~ c.key_id if c.kind in ("platform-key", "twin-share", "twin-client") else '/tore' ~ q }}"><code>{{ c.key_id }}</code></a></td></tr>
     {% endfor %}
   </table>
   {% else %}<p class="muted">Noch keine.</p>{% endif %}

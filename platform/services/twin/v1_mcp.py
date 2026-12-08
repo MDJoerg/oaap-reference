@@ -1,4 +1,4 @@
-"""The MCP face of the door /twin/v1 (RFC-0147 stage 1, oaap.data.twin 0.28 §2.36).
+"""The MCP face of the door /twin/v1 (RFC-0147 stages 1-2, oaap.data.twin 0.29 §2.36).
 
 An integration client -- a partner's agent, a modelling tool, an AI client
 outside the platform -- reaches its tenant's twin over MCP with the SAME key
@@ -6,7 +6,9 @@ and EXACTLY the same rights as over REST. That is why no tool here reads the
 database: each tool names one REST request of the door (`request_for`), and
 app.py runs that request through the door's own route, with the caller's
 headers. One rule, two doors (§2.15): a tool can never reach further than
-the route it names.
+the route it names. Stage 2: a writing client (one with `writes`) also
+gets the writing tools -- each names one write of the door (`write_for`),
+with the route's checks and sentences; retire stays REST only (D5).
 
 JSON-RPC only -- no Flask, no Postgres, testable alone. The shape of every
 OAAP door: JSON answers, no session.
@@ -20,7 +22,7 @@ from urllib.parse import quote
 
 MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 SERVER = "oaap-twin-v1"
-VERSION = "0.28"
+VERSION = "0.29"
 # A page over MCP is smaller than over REST (500): an answer goes into a
 # model's context.
 LIST_MAX = 100
@@ -37,13 +39,17 @@ INSTRUCTIONS = (
     "Ids are urn:oaap:obj:<uuid>. Every answer names its moment 'at'.")
 
 
-def _tool(name, title, description, properties=None, required=()):
+def _tool(name, title, description, properties=None, required=(), writes=False,
+          idempotent=True):
+    ann = {"title": title, "readOnlyHint": not writes, "destructiveHint": False,
+           "openWorldHint": False}
+    if writes:
+        ann["idempotentHint"] = idempotent
     return {"name": name, "title": title, "description": description,
             "inputSchema": {"type": "object", "properties": properties or {},
                             **({"required": list(required)} if required else {}),
                             "additionalProperties": False},
-            "annotations": {"title": title, "readOnlyHint": True,
-                            "destructiveHint": False, "openWorldHint": False}}
+            "annotations": ann}
 
 
 _ID = {"type": "string", "description": "object id: urn:oaap:obj:<uuid> or the bare uuid"}
@@ -128,6 +134,60 @@ TOOLS = [
                      "description": "default 200"}}),
 ]
 NAMES = {t["name"] for t in TOOLS}
+
+# Stage 2 (D5): the writes of the door for a writing client -- never for a
+# reading one, which does not see them in tools/list. An object is named by
+# 'id' or by 'key', the key this client gave it.
+_KEY = {"type": "string", "description": "this client's own key of the object"}
+_GROUP = {"type": "string", "description": "group key (from twin_types)"}
+WRITE_TOOLS = [
+    _tool("twin_upsert", "Create or update object",
+          "Finds the object this client knows by 'key' or creates it, and writes the groups "
+          "given. A new object needs 'type' (one this client creates objects of), 'title' and "
+          "at least one group -- the first is its core group. 'groups' maps a group key to "
+          "{attributes: {key: value}, relations: [{type, target}]}. The same call again "
+          "changes nothing.",
+          {"key": _KEY, "type": {"type": "string", "description": "type key, for a new object"},
+           "title": {"type": "string"},
+           "groups": {"type": "object", "description": "{group key: {attributes, relations}}"}},
+          required=("key",), writes=True),
+    _tool("twin_set_group", "Write a group",
+          "Writes one group of an object: its attributes and relations as this client says "
+          "them now. Only groups this client may write, only types it writes.",
+          {"id": _ID, "key": _KEY, "group": _GROUP,
+           "attributes": {"type": "object", "description": "{attribute key: value}"},
+           "relations": {"type": "array", "items": {"type": "object"},
+                         "description": "[{type, target}] -- target an object id"},
+           "valid_from": {"type": "string"}, "valid_to": {"type": "string"}},
+          required=("group",), writes=True),
+    _tool("twin_add_period", "Add a value with a period",
+          "Adds one value of a periodic attribute (e.g. a yearly CO2e) from valid_from to "
+          "valid_to; the same bounds again correct the value, value null withdraws it. "
+          "Periods of one attribute must not overlap.",
+          {"id": _ID, "key": _KEY, "group": _GROUP,
+           "attribute": {"type": "string", "description": "attribute key within the group"},
+           "value": {"description": "the value; null withdraws the period"},
+           "valid_from": {"type": "string", "description": "date or date-time"},
+           "valid_to": {"type": "string", "description": "date (last day) or date-time"},
+           "unit": {"type": "string"}, "source": {"type": "string"},
+           "quality": {"type": "string"}},
+          required=("group", "attribute", "valid_from", "valid_to"), writes=True),
+    _tool("twin_set_status", "Change status",
+          "Moves an object to another status along a transition its type declares "
+          "(twin_status lists them).",
+          {"id": _ID, "key": _KEY, "to": {"type": "string", "description": "the new status"},
+           "reason": {"type": "string"}},
+          required=("to",), writes=True, idempotent=False),
+    _tool("twin_batch", "Write a batch",
+          "Several writes, all or nothing, under an 'id': the same id again answers the first "
+          "result and writes nothing. Each operation is {op: upsert|group|period|status, ...} "
+          "with the fields of the single tool and 'object' (id) or 'key'; at most 500.",
+          {"id": {"type": "string", "description": "the batch's id, 1..100 of [A-Za-z0-9._:-]"},
+           "operations": {"type": "array", "items": {"type": "object"}}},
+          required=("id", "operations"), writes=True),
+]
+WRITE_NAMES = {t["name"] for t in WRITE_TOOLS}
+GROUP_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,119}$")
 
 
 class Wrong(Exception):
@@ -257,6 +317,110 @@ def request_for(name, args):
     raise Wrong(f"unknown tool '{name}'")
 
 
+def _key(args):
+    key = _s(args, "key")
+    if key is not None and not KEY_RE.match(key):
+        raise Wrong("'key' is at most 300 printable characters")
+    return key
+
+
+def target_of(args):
+    """(id, key) naming the object of a write -- exactly one of them."""
+    oid, key = _oid(args, "id", False), _key(args)
+    if bool(oid) == bool(key):
+        raise Wrong("give either 'id' or 'key'")
+    return oid, key
+
+
+def by_key(key):
+    """The path that names an object by this client's key."""
+    return "/twin/v1/objects/by-key/" + quote(key, safe="")
+
+
+def _group(args):
+    g = _s(args, "group", True)
+    if not GROUP_KEY_RE.match(g):
+        raise Wrong("'group' is a group key (from twin_types)")
+    return quote(g, safe="")
+
+
+def write_for(name, args, oid):
+    """(method, path, body) of the write this tool is, for the object `oid`
+    (already resolved from 'key' where the tool names one). Raises Wrong."""
+    body = {}
+    if name == "twin_upsert":
+        key = _key(args)
+        if not key:
+            raise Wrong("'key' is required -- this client's own key of the object")
+        for k in ("type", "title"):
+            v = _s(args, k)
+            if v is not None:
+                body[k] = v
+        groups = args.get("groups")
+        if groups is not None:
+            if not isinstance(groups, dict):
+                raise Wrong("'groups' is an object {group key: {attributes, relations}}")
+            body["groups"] = groups
+        return "PUT", by_key(key), body
+    if name == "twin_batch":
+        bid = _s(args, "id", True)
+        ops = args.get("operations")
+        if not isinstance(ops, list) or not ops:
+            raise Wrong("'operations' is a list of at least one operation")
+        return "POST", "/twin/v1/batch", {"id": bid, "operations": ops}
+    path = "/twin/v1/objects/" + quote(str(oid), safe=":")
+    if name == "twin_set_group":
+        attrs = args.get("attributes")
+        if attrs is not None and not isinstance(attrs, dict):
+            raise Wrong("'attributes' is an object {attribute key: value}")
+        rels = args.get("relations")
+        if rels is not None and not isinstance(rels, list):
+            raise Wrong("'relations' is a list [{type, target}]")
+        body = {"attributes": attrs or {}, "relations": rels or []}
+        for k in ("valid_from", "valid_to"):
+            v = _s(args, k)
+            if v is not None:
+                body[k] = v
+        return "PUT", f"{path}/groups/{_group(args)}", body
+    if name == "twin_add_period":
+        if "value" not in args:
+            raise Wrong("'value' is needed (null withdraws the period)")
+        body = {"attribute": _s(args, "attribute", True), "value": args.get("value"),
+                "valid_from": _s(args, "valid_from", True),
+                "valid_to": _s(args, "valid_to", True)}
+        for k in ("unit", "source", "quality"):
+            v = _s(args, k)
+            if v is not None:
+                body[k] = v
+        return "POST", f"{path}/groups/{_group(args)}/periods", body
+    if name == "twin_set_status":
+        body = {"to": _s(args, "to", True)}
+        reason = _s(args, "reason")
+        if reason is not None:
+            body["reason"] = reason
+        return "POST", f"{path}/status", body
+    raise Wrong(f"unknown tool '{name}'")
+
+
+def instructions(ctx):
+    """The server's instructions: the fixed text, then (RFC-0147 §4) the
+    tenant, the client's types and which tools write."""
+    ctx = ctx or {}
+    out = INSTRUCTIONS
+    if ctx.get("tenant"):
+        out += f" Tenant: {ctx['tenant']}."
+    if ctx.get("reads"):
+        out += " This client reads: " + ", ".join(ctx["reads"]) + "."
+    if ctx.get("writes"):
+        out += (" It writes: " + ", ".join(ctx["writes"]) + " -- with twin_upsert (by its own "
+                "key), twin_set_group, twin_add_period, twin_set_status and twin_batch; it "
+                "writes only its own groups, never what a person, an app or the platform "
+                "keeps. Retiring an object is REST only.")
+    else:
+        out += " This client reads only."
+    return out
+
+
 def tool_result(status, body):
     """The tool's answer from the route's (status, body text)."""
     try:
@@ -281,11 +445,13 @@ def said(text):
     return {"content": [{"type": "text", "text": text}], "isError": True}
 
 
-def answer(msg, run):
+def answer(msg, run, ctx=None):
     """The answer to one JSON-RPC message; None for a notification.
 
     `run(path, query)` runs one GET of the door as the caller and returns
-    (status, body text) -- app.py's job. Returns (answer, operation, result)
+    (status, body text) -- app.py's job; `run(path, [], method, body)` one
+    write (stage 2). `ctx` says who calls: tenant, reads, writes -- with
+    `writes` the writing tools are listed and callable. Returns (answer, operation, result)
     where operation names what is counted (the method, or the tool) and
     result its class -- 2xx, 4xx or 5xx, a tool call the class of the route's
     answer (RFC-0147 §5)."""
@@ -308,11 +474,12 @@ def answer(msg, run):
         return ok({"protocolVersion": asked if asked in MCP_VERSIONS else MCP_VERSIONS[0],
                    "capabilities": {"tools": {}},
                    "serverInfo": {"name": SERVER, "version": VERSION},
-                   "instructions": INSTRUCTIONS}), method, "2xx"
+                   "instructions": instructions(ctx)}), method, "2xx"
     if method == "ping":
         return ok({}), method, "2xx"
+    writer = bool((ctx or {}).get("writes"))
     if method == "tools/list":
-        return ok({"tools": TOOLS}), method, "2xx"
+        return ok({"tools": TOOLS + (WRITE_TOOLS if writer else [])}), method, "2xx"
     if method == "prompts/list":
         return ok({"prompts": []}), method, "2xx"
     if method == "resources/list":
@@ -320,14 +487,44 @@ def answer(msg, run):
     if method != "tools/call":
         return err(-32601, "Method not found"), method, "4xx"
     name = params.get("name")
-    if name not in NAMES:
+    if name not in NAMES and name not in WRITE_NAMES:
         return err(-32602, "Unknown tool"), "tools/call", "4xx"
     args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+    if name in WRITE_NAMES:
+        if not writer:
+            return ok(said("this client reads only -- the tenant admin gives a client types "
+                           "to write (RFC-0147 D5)")), name, "4xx"
+        return write_call(name, args, run, ok)
     try:
         path, query = request_for(name, args)
     except Wrong as e:
         return ok(said(str(e))), name, "4xx"
     status, body = run(path, query)
+    return ok(tool_result(status, body)), name, result_class(status)
+
+
+def write_call(name, args, run, ok):
+    """One writing tool: an object named by 'key' is resolved through the
+    door's own GET first (a key this client may not read is refused there),
+    then the write -- each a request of the door as the caller."""
+    try:
+        oid = None
+        if name not in ("twin_upsert", "twin_batch"):
+            oid, key = target_of(args)
+            if key:
+                status, body = run(by_key(key), [])
+                if not 200 <= status < 300:
+                    return ok(tool_result(status, body)), name, result_class(status)
+                try:
+                    oid = (json.loads(body) or {}).get("id")
+                except ValueError:
+                    oid = None
+                if not oid:
+                    return ok(said("the object of this key has no id")), name, "5xx"
+        method, path, payload = write_for(name, args, oid)
+    except Wrong as e:
+        return ok(said(str(e))), name, "4xx"
+    status, body = run(path, [], method, payload)
     return ok(tool_result(status, body)), name, result_class(status)
 
 

@@ -14006,6 +14006,18 @@ def tenant_recipe_job(req, act_tenant, role, actor):
                 return False, "this switch is the tenant admin's", {}
             ok, msg = tenant_app_shares_apply(tid, a.get("on") is True, who=actor)
             return ok, msg, {}
+        elif op == "twin-client-rate":
+            # RFC-0147 D7: the tenant admin sets a client's calls per minute
+            tid, _t = tenant_by_label(label.strip().lower(), include_former=False)
+            if not tid:
+                return False, f"there is no tenant '{label}'", {}
+            if role == "tenant_admin" and tid != act_tenant:
+                return False, "a tenant_admin manages their own tenant's clients only", {}
+            if role not in ("tenant_admin", "server_admin", "root"):
+                return False, "integration clients need tenant_admin or server_admin", {}
+            name = str(a.get("label") or "").strip().lower()
+            ok, msg = twin_client_rate(name, tid, a.get("rate"), who=actor)
+            return ok, msg, ({"client": name} if ok else {})
         elif op in ("twin-client-add", "twin-client-remove"):
             # RFC-0120 stage 0 (D2): the tenant admin makes and removes the
             # integration clients of their own tenant; the key comes from the
@@ -19984,6 +19996,16 @@ def _twin_ensure_tables(schema):
             status integer NOT NULL,
             sentence text NOT NULL
         );
+        -- RFC-0147 D7 (stage 2): each client's calls in the current minute,
+        -- one budget for every worker of the twin. UNLOGGED: a counter of
+        -- seconds, nothing to keep across a crash; rows older than five
+        -- minutes are deleted by the twin itself.
+        CREATE UNLOGGED TABLE IF NOT EXISTS "{schema}".client_rate (
+            principal text NOT NULL,
+            minute timestamptz NOT NULL,
+            calls integer NOT NULL DEFAULT 0,
+            PRIMARY KEY (principal, minute)
+        );
         GRANT ALL ON ALL TABLES IN SCHEMA "{schema}" TO "{schema}";
         GRANT ALL ON ALL SEQUENCES IN SCHEMA "{schema}" TO "{schema}";
         ALTER DEFAULT PRIVILEGES IN SCHEMA "{schema}" GRANT ALL ON TABLES TO "{schema}";
@@ -25022,6 +25044,35 @@ def twin_client_add(label, tid, reads, days=None, who="root", active_types=None,
                  + (f", share from {share['root']} along {','.join(share['relations'])}"
                     if share else "") + f", key {res['id']}")
     return res["secret"], res["expires"]
+
+
+TWIN_RATE_DEFAULT = 120     # RFC-0147 D7 -- the twin's client_usage.RATE_DEFAULT
+TWIN_RATE_MAX = 6000
+
+
+def twin_client_rate(label, tid, rate, who="root"):
+    """RFC-0147 D7: `client:<label>` makes at most `rate` calls a minute at
+    /twin/v1 (REST and MCP together); the default again drops the field.
+    -> (ok, sentence). The twin reads the file on every call."""
+    clients = load_twin_clients()
+    c = clients.get(label)
+    if not c or c.get("tenant") != tid:
+        return False, f"this tenant has no integration client '{label}'"
+    try:
+        n = int(str(rate).strip())
+    except (TypeError, ValueError):
+        return False, f"the limit is a number of calls per minute, 1 to {TWIN_RATE_MAX}"
+    if not 1 <= n <= TWIN_RATE_MAX:
+        return False, f"the limit is a number of calls per minute, 1 to {TWIN_RATE_MAX}"
+    before = c.get("rate") or TWIN_RATE_DEFAULT
+    if n == TWIN_RATE_DEFAULT:
+        c.pop("rate", None)
+    else:
+        c["rate"] = n
+    save_twin_clients(clients)
+    audit_tenant("twin.client.rate", tid, subject=TWIN_CLIENT_PREFIX + label, who=who,
+                 detail=f"{before} -> {n} calls per minute")
+    return True, f"Client „{label}“: höchstens {n} Aufrufe pro Minute (REST und MCP zusammen)."
 
 
 def app_shares_end_all(instance, tid, who="root"):

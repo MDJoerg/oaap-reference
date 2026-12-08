@@ -6,6 +6,10 @@ What a client did at the door /twin/v1, counted per day, client, face
 addresses. Plus the client's last refusal in words, so the portal can say
 why a partner's calls fail. The base for limits (stage 2) and billing.
 
+The limit (stage 2, D7) is not counted here in memory: gunicorn has several
+workers, and a minute's budget must be one -- `over_limit` counts it in the
+tenant's store (an UNLOGGED table, one row per client and minute).
+
 Counted in memory per process and written every FLUSH_SECONDS by a small
 thread of that process (started with its first count), or at once when the
 buffer grows -- so a call costs no extra connection, and a worker that gets
@@ -24,6 +28,8 @@ FLUSH_ENTRIES = 200
 KEEP_DAYS = 400
 SENTENCE_MAX = 200
 FACES = ("rest", "mcp")
+RATE_DEFAULT = 120   # D7: calls per minute, REST and MCP together
+RATE_MAX = 6000
 
 log = logging.getLogger("twin.usage")
 _lock = threading.Lock()
@@ -162,9 +168,11 @@ def summary(conn, days=30, principals=None):
             continue
         c = out.setdefault(p, {"client": p, "days": days, "total": 0,
                                "faces": {f: {"calls": 0, "refused": 0} for f in FACES},
-                               "per_day": {}, "operations": {}})
+                               "per_day": {}, "operations": {}, "limited": 0})
         n = int(r["calls"])
         c["total"] += n
+        if r["result"] == "429":
+            c["limited"] += n         # stage 2: calls above the client's limit
         f = c["faces"].setdefault(r["face"], {"calls": 0, "refused": 0})
         f["calls"] += n
         if r["result"] != "2xx":
@@ -178,10 +186,52 @@ def summary(conn, days=30, principals=None):
             continue
         c = out.setdefault(p, {"client": p, "days": days, "total": 0,
                                "faces": {f: {"calls": 0, "refused": 0} for f in FACES},
-                               "per_day": {}, "operations": {}})
+                               "per_day": {}, "operations": {}, "limited": 0})
         c["last_refusal"] = {"at": r["at"].isoformat(), "face": r["face"],
                              "operation": r["operation"], "status": r["status"],
                              "sentence": r["sentence"]}
     for c in out.values():
         c["operations"] = dict(sorted(c["operations"].items(), key=lambda kv: -kv[1])[:8])
     return sorted(out.values(), key=lambda c: c["client"])
+
+
+_rate_pruned = {}   # tenant -> the minute its old rate rows were deleted
+
+
+def over_limit(tenant, principal, limit, connect):
+    """0 when this call stays within `limit` calls of the current minute,
+    else the seconds until the next minute (Retry-After). One budget for all
+    workers: the counter is a row of the tenant's `client_rate`. A refused
+    call counts too (a client that hammers stays refused). A store that
+    does not answer, or a schema not yet migrated, lets the call through --
+    the limit protects, it never breaks the door (logged once)."""
+    try:
+        conn = connect(tenant)
+        if conn is None:
+            return 0
+        try:
+            with conn, conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO client_rate (principal, minute, calls) "
+                    "VALUES (%s, date_trunc('minute', now()), 1) "
+                    "ON CONFLICT (principal, minute) DO UPDATE "
+                    "SET calls = client_rate.calls + 1 "
+                    "RETURNING calls, ceil(extract(epoch FROM date_trunc('minute', now()) "
+                    "+ interval '1 minute' - now()))::int AS wait", (principal,))
+                row = cur.fetchone()
+                minute = int(time.time() // 60)
+                if _rate_pruned.get(tenant) != minute:
+                    _rate_pruned[tenant] = minute
+                    cur.execute("DELETE FROM client_rate "
+                                "WHERE minute < now() - interval '5 minutes'")
+        finally:
+            conn.close()
+    except Exception as e:  # noqa: BLE001 -- the limit never fails the door
+        if ("rate", tenant) not in _warned:
+            _warned.add(("rate", tenant))
+            log.warning("client rate of tenant %s not counted: %s", tenant, e)
+        return 0
+    if row is None:
+        return 0
+    calls, wait = (row["calls"], row["wait"]) if isinstance(row, dict) else (row[0], row[1])
+    return 0 if calls <= limit else max(1, int(wait or 1))

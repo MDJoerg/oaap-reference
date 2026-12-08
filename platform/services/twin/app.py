@@ -238,10 +238,14 @@ def resolve_client(label):
         return None
     if c.get("app") and (c.get("share") or {}).get("ended"):
         return None                   # an app's share that ended has no client any more
+    rate = c.get("rate")
     return {"tenant": c["tenant"], "origin": CLIENT_PREFIX + label,
             "reads": [t for t in c.get("reads") or [] if isinstance(t, str)],
             "writes": [t for t in c.get("writes") or [] if isinstance(t, str)],
-            "models": c.get("models") is True}
+            "models": c.get("models") is True,
+            # RFC-0147 D7: calls per minute, REST and MCP together
+            "rate": rate if isinstance(rate, int) and not isinstance(rate, bool)
+            and 1 <= rate <= cu.RATE_MAX else cu.RATE_DEFAULT}
 
 
 def _client_record(label):
@@ -1336,12 +1340,41 @@ def _count_rest(resp):
     return resp
 
 
-def _run_inner(path, query):
-    """One GET of the door as the caller of this request -> (status, body)."""
+@app.before_request
+def _limit_clients():
+    """RFC-0147 §5, D7: an integration client makes at most its `rate`
+    calls a minute at /twin/v1 -- REST and MCP share the one budget, a tool
+    call counts once (its nested request is INNER). Above it 429 with a
+    sentence and Retry-After; counted like every refusal."""
+    if request.environ.get(INNER) or not request.path.startswith("/twin/v1/"):
+        return None
+    user = request.headers.get("X-OAAP-User", "")
+    if not is_client(user):
+        return None
+    c = resolve_client(user[len(CLIENT_PREFIX):])
+    if c is None:
+        return None                      # the route refuses it in its words
+    wait = cu.over_limit(c["tenant"], user, c["rate"], connect=get_conn)
+    if not wait:
+        return None
+    sentence = (f"'{user}' made more than {c['rate']} calls in this minute -- the limit of "
+                f"this client (RFC-0147 D7); again in {wait} s")
+    if request.path == "/twin/v1/mcp":
+        _count(user, "mcp", "limit", 429, sentence)   # REST: counted by _count_rest
+    resp = jsonify({"error": sentence})
+    resp.status_code = 429
+    resp.headers["Retry-After"] = str(wait)
+    return resp
+
+
+def _run_inner(path, query, method="GET", body=None):
+    """One request of the door as the caller of this request -> (status,
+    body): a GET of a reading tool, a write of a writing one (stage 2)."""
     headers = {h: request.headers[h] for h in _CALLER_HEADERS if h in request.headers}
-    with app.test_request_context(path, method="GET", headers=headers,
+    extra = {"json": body} if body is not None else {}
+    with app.test_request_context(path, method=method, headers=headers,
                                   query_string=urlencode(query),
-                                  environ_base={INNER: True}):
+                                  environ_base={INNER: True}, **extra):
         rv = app.full_dispatch_request()
         return rv.status_code, rv.get_data(as_text=True)
 
@@ -1361,7 +1394,7 @@ def v1_mcp_door():
     except ValueError:
         return jsonify({"jsonrpc": "2.0", "id": None,
                         "error": {"code": -32700, "message": "Parse error"}})
-    out, operation, result = v1_mcp.answer(msg, _run_inner)
+    out, operation, result = v1_mcp.answer(msg, _run_inner, _mcp_ctx(caller))
     sentence = None
     if result != "2xx" and isinstance(out, dict):
         r = out.get("result") or {}
@@ -1376,9 +1409,39 @@ def v1_mcp_door():
     return resp
 
 
+def _mcp_ctx(caller):
+    """Who calls the MCP face: tenant label, types read and written. Only an
+    integration client with `writes` gets the writing tools (D5) -- an app
+    instance or a remote reader reads here."""
+    name, tenant_id, _origin = caller
+    ctx = {"tenant": (tenant_record(tenant_id) or {}).get("label") or ""}
+    if not is_client(name):
+        return ctx
+    # the door's own bindings: a modelling client writes the types it created
+    # without naming them in `writes` (found on oaap-test with client:sascha)
+    conn = get_conn(tenant_id)
+    if conn is None:
+        return ctx
+    try:
+        with conn:
+            binds = _bindings(conn, name)
+    except psycopg2.Error:
+        binds = []
+    finally:
+        conn.close()
+    ctx["reads"] = sorted({b["type_key"] for b in binds})
+    ctx["writes"] = sorted({b["type_key"] for b in binds if b["direction"] == "contributes"})
+    return ctx
+
+
 @app.get("/twin/v1/mcp")
 def v1_mcp_door_get():
-    # Streamable HTTP without a server stream: JSON answers only, no session
+    # Streamable HTTP without a server stream: JSON answers only, no session.
+    # Who is no caller hears that first, like on every other route of the
+    # door (test_twin_partner_doors: no answer from /twin/v1 without a key).
+    _caller, err, code = require_caller()
+    if err:
+        return jsonify({"error": err}), code
     return "", 405, {"Allow": "POST"}
 
 
