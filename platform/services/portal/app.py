@@ -48,6 +48,8 @@ import twin_view
 import metrics_view
 import nav_view
 import gates_view
+# RFC-0147 §2: a gate's OpenAPI from its field list (shared with identity)
+import gate_openapi
 import interfaces_view
 import coupling  # noqa: E402  (RFC-0136, beside app.py in the image)
 import qr  # noqa: E402  (RFC-0136 F6: the browser link as a QR code)
@@ -7468,7 +7470,7 @@ unten sind ohne Anmeldung offen. Verwaltet wird jedes Angebot auf seiner eigenen
 {% if gates %}
 <table><tr><th>Tor</th><th>Adresse</th><th>Abos (Zugänge)</th><th>zuletzt genutzt</th><th>Zustand</th></tr>
 {% for g in gates %}<tr><td><span class="dot {{ {'green':'ok','yellow':'warn','red':'err'}[g.light] }}"></span><strong>{{ g.name }}</strong></td>
-<td><code>{{ g.url or "/gate/" ~ g.name }}</code></td>
+<td><code>{{ g.url or "/gate/" ~ g.name }}</code><br><a href="/interfaces/gate/{{ g.name }}/openapi">Beschreibung lesen</a></td>
 <td>{{ g.valid }} gültig{% if g.accesses != g.valid %} von {{ g.accesses }}{% endif %}{% if g.pending %} · {{ g.pending }} Kopplung wartet{% endif %}</td>
 <td>{{ g.last_use or '–' }}</td><td>{{ g.why }}{% if g.counts %}<br><span class="muted">heute {{ g.counts.today }}</span>{% endif %}</td></tr>
 {% endfor %}</table>
@@ -7513,6 +7515,19 @@ Paket dafür vorsieht, für diese Instanz geöffnet; sie antwortet jedem, der di
 </div>
 """
 
+# the operations of an OpenAPI document as cards (interfaces_view.openapi_ops)
+OPENAPI_OPS = """
+{% for o in ops %}<div class="card" style="margin:.5rem 0">
+<h3 style="margin:.2rem 0"><code>{{ o.method }} {{ o.path }}</code> <span class="muted" style="font-weight:normal">{{ o.summary }}</span></h3>
+{% if o.description %}<p class="muted">{{ o.description }}</p>{% endif %}
+{% if o.params %}<table><tr><th>Parameter</th><th>wo</th><th>Art</th><th></th></tr>
+{% for p in o.params %}<tr><td><code>{{ p.name }}</code>{% if p.required %} *{% endif %}</td><td>{{ p.in }}</td><td>{{ p.type }}</td><td>{{ p.description }}</td></tr>{% endfor %}</table>{% endif %}
+{% if o.body %}<table><tr><th>Feld im Inhalt (JSON)</th><th>Art</th><th></th></tr>
+{% for f in o.body %}<tr><td><code>{{ f.name }}</code>{% if f.required %} *{% endif %}</td><td>{{ f.type }}</td><td>{{ f.description }}</td></tr>{% endfor %}</table>{% endif %}
+<p class="muted">Antworten: {{ o.responses|join(', ') }}</p>
+</div>{% endfor %}
+"""
+
 OPENAPI_BODY = """
 <a class="back" href="/interfaces">← Zurück zu den Schnittstellen</a>
 <div class="pagehead"><h1>Beschreibung der Tür des Zwillings</h1></div>
@@ -7535,17 +7550,33 @@ Typen dazu zu sehen.{% endif %}</p>
 <td>{{ t.access|join(', ')|replace('read', 'lesen')|replace('write', 'schreiben') }}</td></tr>{% endfor %}</table>
 {% else %}<p class="muted">Dieser Client ist an keinen Typ gebunden.</p>{% endif %}{% endif %}
 </div>
-{% for o in ops %}<div class="card" style="margin:.5rem 0">
-<h3 style="margin:.2rem 0"><code>{{ o.method }} {{ o.path }}</code> <span class="muted" style="font-weight:normal">{{ o.summary }}</span></h3>
-{% if o.description %}<p class="muted">{{ o.description }}</p>{% endif %}
-{% if o.params %}<table><tr><th>Parameter</th><th>wo</th><th>Art</th><th></th></tr>
-{% for p in o.params %}<tr><td><code>{{ p.name }}</code>{% if p.required %} *{% endif %}</td><td>{{ p.in }}</td><td>{{ p.type }}</td><td>{{ p.description }}</td></tr>{% endfor %}</table>{% endif %}
-{% if o.body %}<table><tr><th>Feld im Inhalt (JSON)</th><th>Art</th><th></th></tr>
-{% for f in o.body %}<tr><td><code>{{ f.name }}</code>{% if f.required %} *{% endif %}</td><td>{{ f.type }}</td><td>{{ f.description }}</td></tr>{% endfor %}</table>{% endif %}
-<p class="muted">Antworten: {{ o.responses|join(', ') }}</p>
-</div>{% endfor %}
-{% endif %}
+""" + OPENAPI_OPS + """{% endif %}
 """
+
+# RFC-0147 §2: a gate described as OpenAPI, generated from its field list --
+# the same list the gate checks a delivery against (gate_openapi.py)
+GATE_OPENAPI_BODY = """
+<a class="back" href="/interfaces">← Zurück zu den Schnittstellen</a>
+<div class="pagehead"><h1>Beschreibung des Tors {{ name }}</h1></div>
+<p class="muted">Das Tor <code>{{ url or "/gate/" ~ name }}</code> als OpenAPI 3.1, aus seiner
+Feldliste erzeugt: dieselbe Liste, gegen die das Tor jede Lieferung prüft. Wer einen Schlüssel des
+Tors hat, holt sie unter <code>{{ url or "/gate/" ~ name }}/template?form=openapi</code>. Ändert
+sich die Feldliste, ändert sich die Version.</p>
+<div class="card"><p><strong>{{ doc.info.title }}</strong> {{ doc.info.version }}
+ · <a href="/interfaces/gate/{{ name }}/openapi.json" download="gate-{{ name }}-openapi.json">als JSON herunterladen</a>
+ · <a href="/tore">Tor verwalten</a></p>
+<p class="muted">{{ doc.info.description }}</p></div>
+""" + OPENAPI_OPS
+
+
+def _interfaces_gate(tid, label, name):
+    """(gate record, address) of the tenant's gate `name`, or (None, '')."""
+    if not _GATE_NAME.match(name or ""):
+        return None, ""
+    gate = (_gates_doc().get("gates") or {}).get(f"{tid}/{name}")
+    if not isinstance(gate, dict) or gate.get("tenant") != tid or not gate.get("fields"):
+        return None, ""
+    return gate, _gate_address(label, name)
 
 
 def _interfaces_openapi(tid, client):
@@ -7639,6 +7670,38 @@ def interfaces_openapi_json():
     resp = app.response_class(json.dumps(doc, indent=2, ensure_ascii=False),
                               mimetype="application/json")
     resp.headers["Content-Disposition"] = f'attachment; filename="twin-{client}-openapi.json"'
+    return resp
+
+
+@app.get("/interfaces/gate/<name>/openapi")
+def interfaces_gate_openapi(name):
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    tid, label, _role = sc
+    gate, url = _interfaces_gate(tid, label, name)
+    if gate is None:
+        return page("<p>Dieses Tor gibt es in diesem Mandanten nicht.</p>"
+                    "<p><a href=\"/interfaces\">Zurück zu den Schnittstellen</a></p>",
+                    "Tor", "keys", status=404)
+    doc = gate_openapi.openapi(gate, gate_openapi.origin_of(url))
+    return page(GATE_OPENAPI_BODY, f"Tor {name}", "keys", label=label, name=gate["name"],
+                url=url, doc=doc, ops=interfaces_view.openapi_ops(doc))
+
+
+@app.get("/interfaces/gate/<name>/openapi.json")
+def interfaces_gate_openapi_json(name):
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    tid, label, _role = sc
+    gate, url = _interfaces_gate(tid, label, name)
+    if gate is None:
+        return "Unbekanntes Tor.", 404
+    doc = gate_openapi.openapi(gate, gate_openapi.origin_of(url))
+    resp = app.response_class(json.dumps(doc, indent=2, ensure_ascii=False),
+                              mimetype="application/json")
+    resp.headers["Content-Disposition"] = f'attachment; filename="gate-{gate["name"]}-openapi.json"'
     return resp
 
 
@@ -22171,9 +22234,15 @@ def _gates_view(tid, label):
         stats = None
     return gates_view.tenant_view(
         _gates_doc(), tid, load_instances(), identity_keys(), resolve_tenant,
-        lambda n: _place_url(label, f"/gate/{n}") if label else
-        (f"https://{external_host()}/gate/{n}" if external_host() else ""), stats=stats,
+        lambda n: _gate_address(label, n), stats=stats,
         couplings=identity_couplings())
+
+
+def _gate_address(label, name):
+    """The address of a gate as a caller dials it, '' without an external name."""
+    if label:
+        return _place_url(label, f"/gate/{name}")
+    return f"https://{external_host()}/gate/{name}" if external_host() else ""
 
 
 GATES_BODY = """
@@ -22202,7 +22271,8 @@ In SAP ist das eine Destination in SM59; der Verbindungstest ist der Ping.</p>
         {% elif g.target %} → Vorgänge-Instanz <code>{{ g.target }}</code>
         {% else %} <span class="badge off">keine Vorgänge-Instanz</span>{% endif %}</td></tr>
       <tr><th>Felder</th><td class="muted">{{ g.fields|join(", ") }} (* Pflicht) ·
-        Vorlage: <code>{{ (g.url or "/gate/" ~ g.name) }}/template?form=placeholders</code></td></tr>
+        Vorlage: <code>{{ (g.url or "/gate/" ~ g.name) }}/template?form=placeholders</code>
+        · <a href="/interfaces/gate/{{ g.name }}/openapi">Beschreibung (OpenAPI)</a></td></tr>
       <tr><th>Zuletzt benutzt</th><td>{{ g.last_use or "nie" }}</td></tr>
       <tr><th>Heute</th><td>{{ g.counts.today }}</td></tr>
       <tr><th>14 Tage</th><td>{{ g.counts.window }}</td></tr>

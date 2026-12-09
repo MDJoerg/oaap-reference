@@ -9,6 +9,7 @@ COPY idp.py .
 COPY assertion.py .
 COPY act.py .
 COPY gates.py .
+COPY gate_openapi.py .
 COPY coupling.py .
 # RFC-0142 stage 2: a phone paired to a person
 COPY devices.py .

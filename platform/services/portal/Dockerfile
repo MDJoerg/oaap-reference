@@ -12,6 +12,9 @@ COPY user_filter.py .
 COPY metrics.py .
 COPY traffic.py .
 COPY gate_stats.py .
+# RFC-0147: a gate's OpenAPI from its field list, shared with identity
+COPY gates.py .
+COPY gate_openapi.py .
 COPY coupling.py .
 COPY qr.py .
 COPY instance_metrics.py .

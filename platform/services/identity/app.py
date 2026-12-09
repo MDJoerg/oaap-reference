@@ -62,6 +62,8 @@ import act  # noqa: E402
 # RFC-0135: gates -- the field list, the templates and the ping, shared
 # with appctl (and copied into the `vorgaenge` app, which checks deliveries).
 import gates  # noqa: E402
+# RFC-0147: a gate's OpenAPI from its field list (shared with the portal)
+import gate_openapi  # noqa: E402
 # RFC-0136: coupling tickets -- the ticket form and the states, shared with
 # appctl and the portal.
 import coupling  # noqa: E402
@@ -2737,8 +2739,18 @@ def gate_door(name, rest=""):
             "max_kb": gates.BODY_MAX_KB, "now": now})
     if request.method in ("GET", "HEAD") and rest == "template":
         form = request.args.get("form", "sample")
-        if form not in ("sample", "placeholders", "fields"):
-            return _gate_answer(400, "form: sample, placeholders oder fields")
+        if form not in gate_openapi.FORMS:
+            return _gate_answer(400, "form: sample, placeholders, fields oder openapi")
+        if form == "openapi":
+            # RFC-0147 §2: the gate's OpenAPI from the same field list; the
+            # origin is the place the caller came to (the gateway keeps Host)
+            proto = request.headers.get("X-Forwarded-Proto", "https").split(",")[0].strip()
+            origin = gate_openapi.origin_of(f"{proto}://{request.host}/gate/")
+            resp = make_response(json.dumps(gate_openapi.openapi(gate, origin), indent=2,
+                                            ensure_ascii=False) + "\n", 200)
+            resp.headers["Content-Type"] = "application/json; charset=utf-8"
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
         resp = make_response(gates.template(gate["fields"], form), 200)
         resp.headers["Content-Type"] = ("application/json; charset=utf-8" if form == "sample"
                                         else "text/plain; charset=utf-8")

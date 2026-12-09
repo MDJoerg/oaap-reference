@@ -16,6 +16,9 @@ B. Die Aufbereitung (interfaces_view): Zwilling mit Abos und Nutzung, Tore,
    einem anderen Mandanten. Die OpenAPI wird lesbar, ohne etwas zu laden.
 C. Die Vorlagen rendern, neue Pfade sind englisch (§9.1), Beschriftungen
    deutsch (D1).
+D. Die OpenAPI eines Tors (RFC-0147 §2) entsteht aus seiner Feldliste: jedes
+   Feld mit Art und Pflicht, nichts sonst; ihr Beispiel besteht die Prüfung
+   des Tors; die Version folgt der Liste; ein Ursprung nur, wenn er einer ist.
 
 Braucht jinja2, kein Docker. Aufruf: python3 test/test_interfaces_page.py
 """
@@ -276,11 +279,85 @@ ok("C3 die OpenAPI-Seite: Typen des Clients, Operationen, Download, kein fremdes
    and "openapi.json?client=viewer" in html2 and "<script" not in html2 and "cdn" not in html2.lower(),
    html2[:1500])
 routes = [ln.strip() for ln in SRC.splitlines() if ln.startswith('@app.') and '"/interfaces' in ln]
-ok("C4 vier neue Routen, alle unter /interfaces",
+ok("C4 sechs Routen, alle unter /interfaces",
    routes == ['@app.get("/interfaces")', '@app.post("/interfaces/gateways")',
-              '@app.get("/interfaces/twin/openapi")', '@app.get("/interfaces/twin/openapi.json")'], routes)
+              '@app.get("/interfaces/twin/openapi")', '@app.get("/interfaces/twin/openapi.json")',
+              '@app.get("/interfaces/gate/<name>/openapi")',
+              '@app.get("/interfaces/gate/<name>/openapi.json")'], routes)
 dockerfile = open(os.path.join(PORTAL, "Dockerfile"), encoding="utf-8").read()
-ok("C5 das Modul kommt ins Abbild des Portals", "portal/interfaces_view.py" in dockerfile)
+ok("C5 die Module kommen ins Abbild des Portals", "portal/interfaces_view.py" in dockerfile
+   and "COPY gates.py ." in dockerfile and "COPY gate_openapi.py ." in dockerfile)
+ident_df = open(os.path.join(SERVICES, "identity", "Dockerfile"), encoding="utf-8").read()
+ok("C6 ... und ins Abbild von identity", "COPY gate_openapi.py ." in ident_df)
+
+# ------------------------------------------------------------------ D. OpenAPI eines Tors
+import gates                                                  # noqa: E402
+import gate_openapi as go                                     # noqa: E402
+
+FIELDS = gates.check_fields([
+    {"name": "ref", "type": "text", "max": 60, "required": True, "to": "ref"},
+    {"name": "title", "type": "text", "required": True, "to": "title", "description": "Kurztext"},
+    {"name": "menge", "type": "number", "required": False, "to": "tech"},
+    {"name": "termin", "type": "date", "required": False, "to": "tech"},
+    {"name": "eilig", "type": "yesno", "required": False, "to": "tech"},
+    {"name": "art", "type": "choice", "choices": ["A", "B"], "required": True, "to": "tech"},
+])
+GATE = {"name": "bestellung", "tenant": KUNDE, "user": "bestellung", "fields": FIELDS}
+D = go.openapi(GATE, "https://kunde.example.org")
+post = D["paths"]["/gate/bestellung"]["post"]
+sch = post["requestBody"]["content"]["application/json"]["schema"]
+props = sch["properties"]
+ok("D1 Pfade: Ping, Lieferung, Stand je ref, Vorlage; Server = Ort",
+   set(D["paths"]) == {"/gate/bestellung", "/gate/bestellung/{ref}", "/gate/bestellung/template"}
+   and set(D["paths"]["/gate/bestellung"]) == {"get", "post"}
+   and D["servers"] == [{"url": "https://kunde.example.org"}] and D["openapi"] == "3.1.0", D["paths"].keys())
+ok("D2 jedes Feld mit seiner Art, Pflicht genau wie in der Liste, nichts sonst",
+   list(props) == ["ref", "title", "menge", "termin", "eilig", "art"]
+   and sch["required"] == ["ref", "title", "art"] and sch["additionalProperties"] is False
+   and props["ref"]["maxLength"] == 60 and props["ref"]["pattern"] == gates.REF_RE.pattern
+   and props["art"]["enum"] == ["A", "B"] and props["termin"]["format"] == "date"
+   and props["menge"]["type"] == ["number", "string"] and props["eilig"]["type"] == ["boolean", "string"],
+   json.dumps(props)[:800])
+sample = post["requestBody"]["content"]["application/json"]["example"]
+ok("D3 das Beispiel der Beschreibung besteht die Prüfung des Tors (eine Liste, zwei Leser)",
+   gates.validate(FIELDS, sample)[1] == [], (sample, gates.validate(FIELDS, sample)))
+ok("D4 die Antworten der Lieferung, wie vorgaenge sie gibt",
+   set(post["responses"]) == {"200", "201", "400", "401", "415", "422", "429", "503"}
+   and post["parameters"][0]["name"] == "answer", post["responses"].keys())
+ok("D5 Anmeldung: Basic mit dem Benutzer des Tors oder Bearer; kein Schlüssel im Dokument",
+   D["security"] == [{"basic": []}, {"bearer": []}]
+   and "bestellung" in D["components"]["securitySchemes"]["basic"]["description"]
+   and "oaap_" not in json.dumps(D).lower(), D["security"])
+D2 = go.openapi(dict(GATE, fields=FIELDS[:-1]), "")
+ok("D6 eine andere Feldliste gibt eine andere Version; ohne Ort keine servers",
+   D2["info"]["version"] != D["info"]["version"] and D2["servers"] == []
+   and go.openapi(GATE, "")["info"]["version"] == D["info"]["version"], (D["info"], D2["info"]))
+ok("D7 origin_of nimmt nur einen Ursprung",
+   go.origin_of("https://kunde.example.org/gate/bestellung") == "https://kunde.example.org"
+   and go.origin_of("https://k.example.org:8443/gate/x") == "https://k.example.org:8443"
+   and go.origin_of("") == "" and go.origin_of("javascript:alert(1)/gate/x") == ""
+   and go.origin_of("https://a b/gate/x") == "", "")
+ok("D8 die Formen der Vorlage: die drei alten und openapi",
+   go.FORMS == ("sample", "placeholders", "fields", "openapi"))
+gops = iv.openapi_ops(D)
+html3 = ENV.from_string(template("GATE_OPENAPI_BODY")).render(
+    label="kunde", name="bestellung", url="https://kunde.example.org/gate/bestellung", doc=D, ops=gops)
+ok("D9 die Seite des Tors: Operationen, Felder, Download, Abruf mit Schlüssel, kein fremdes Skript",
+   "POST /gate/bestellung" in html3 and "GET /gate/bestellung/{ref}" in html3
+   and "A | B" in html3 and "gate-bestellung-openapi.json" in html3
+   and "/gate/bestellung/template?form=openapi" in html3 and "<script" not in html3
+   and "built-in method" not in html3, html3[:1500])
+ok("D10 Schnittstellen und Tore verweisen auf die Beschreibung des Tors",
+   'href="/interfaces/gate/{{ g.name }}/openapi"' in template("INTERFACES_BODY")
+   and 'href="/interfaces/gate/{{ g.name }}/openapi"' in template("GATES_BODY"))
+ok("D11 die Seite des Tors fragt den Bereich wie alle Seiten hier (_integration_scope) und nimmt "
+   "nur ein Tor dieses Mandanten",
+   all(SRC.split(f"def {fn}(")[1].split("\n@app.")[0].count("_integration_scope()") == 1
+       for fn in ("interfaces_gate_openapi", "interfaces_gate_openapi_json"))
+   and 'gate.get("tenant") != tid' in SRC.split("def _interfaces_gate(")[1][:600])
+_gp = SRC.split("def interfaces_gate_openapi(")[1].split("@app.")[0]
+ok("D12 ein unbekanntes Tor: page(..., status=404), kein Tupel um page() (gemessen 500, 09.12.)",
+   "status=404" in _gp and "), 404" not in _gp, _gp[:400])
 
 print(f"\n{'OK' if not fails else f'{fails} FEHLER'}")
 sys.exit(1 if fails else 0)

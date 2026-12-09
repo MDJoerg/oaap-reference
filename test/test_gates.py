@@ -224,6 +224,25 @@ else:
         "application/json") and r.get_json()["system"] == "A4H/001")
     r = door(path="/gate-door/sap-support/template?form=fields", auth="Bearer " + k_good)
     ok("Vorlage Feldtabelle", r.status_code == 200 and r.get_data(as_text=True).startswith("Feld\tTyp"))
+    # RFC-0147 §2: die OpenAPI des Tors als vierte Form, aus derselben Feldliste
+    r = door(path="/gate-door/sap-support/template?form=openapi", auth="Bearer " + k_good,
+             Host="bec.example.org", **{"X-Forwarded-Proto": "https"})
+    oa = r.get_json(silent=True) or {}
+    sch = (((oa.get("paths") or {}).get("/gate/sap-support") or {}).get("post") or {}).get(
+        "requestBody", {}).get("content", {}).get("application/json", {}).get("schema", {})
+    ok("Vorlage OpenAPI: 3.1, Server = Ort des Aufrufers, Felder und Pflicht aus der Feldliste",
+       r.status_code == 200 and r.headers["Content-Type"].startswith("application/json")
+       and oa.get("openapi") == "3.1.0" and oa.get("servers") == [{"url": "https://bec.example.org"}]
+       and set(sch.get("properties") or {}) == {"ref", "title", "text", "system", "occurred"}
+       and sch.get("required") == ["ref", "title", "text"] and sch.get("additionalProperties") is False
+       and "/gate/sap-support/{ref}" in oa["paths"], (r.status_code, str(oa)[:600]))
+    r = door(path="/gate-door/sap-support/template?form=openapi", auth="Bearer " + k_good,
+             Host="evil host/x")
+    ok("... ein Host, der kein Ursprung ist, kommt nicht in servers",
+       r.status_code in (200, 400) and (r.status_code == 400 or r.get_json()["servers"] == []),
+       (r.status_code, r.get_data(as_text=True)[:200]))
+    r = door(path="/gate-door/sap-support/template?form=openapi", auth="Bearer " + k_wide)
+    ok("... ohne gueltigen Zugang: 401 wie jede Vorlage", r.status_code == 401)
     r = door(path="/gate-door/sap-support/template?form=xml", auth="Bearer " + k_good)
     ok("unbekannte Form: 400", r.status_code == 400)
     r = door(path="/gate-door/gibtsnicht/template", auth="Bearer " + k_good)
