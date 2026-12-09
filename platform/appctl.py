@@ -14018,6 +14018,21 @@ def tenant_recipe_job(req, act_tenant, role, actor):
             name = str(a.get("label") or "").strip().lower()
             ok, msg = twin_client_rate(name, tid, a.get("rate"), who=actor)
             return ok, msg, ({"client": name} if ok else {})
+        elif op == "interfaces-gateways":
+            # RFC-0147 §7: the page Schnittstellen reads the views of the
+            # tenant's MCP gateways and the keys that open them
+            tid, _t = tenant_by_label(label.strip().lower(), include_former=False)
+            if not tid:
+                return False, f"there is no tenant '{label}'", {}
+            if role == "tenant_admin" and tid != act_tenant:
+                return False, "a tenant_admin reads their own tenant's gateways only", {}
+            if role not in ("tenant_admin", "server_admin", "root"):
+                return False, "the gateways' views are the tenant admin's page", {}
+            n, failed = interfaces_gateways_read(tid, who=actor)
+            if not n:
+                return True, "Dieser Mandant hat kein MCP-Gateway mit Einrichtungstür.", {}
+            return True, (f"{n} Gateway(s) gelesen" + (f", {failed} ohne Antwort" if failed
+                                                         else "") + "."), {"gateways": n}
         elif op in ("twin-client-add", "twin-client-remove"):
             # RFC-0120 stage 0 (D2): the tenant admin makes and removes the
             # integration clients of their own tenant; the key comes from the
@@ -25073,6 +25088,70 @@ def twin_client_rate(label, tid, rate, who="root"):
     audit_tenant("twin.client.rate", tid, subject=TWIN_CLIENT_PREFIX + label, who=who,
                  detail=f"{before} -> {n} calls per minute")
     return True, f"Client „{label}“: höchstens {n} Aufrufe pro Minute (REST und MCP zusammen)."
+
+
+# RFC-0147 §7: the page Schnittstellen shows the views of the tenant's MCP
+# gateways and the keys that open them. The portal cannot call a setup door
+# (the setup key stays on the host), so a job reads them and leaves a
+# snapshot beside the registry -- ids, titles, key labels, owners and call
+# counts, never a key, a digest or a server's address.
+INTERFACES_FILE = os.path.join(APPS_DIR, "interfaces.json")
+
+
+def interface_gateways(insts, tid):
+    """The MCP gateways of tenant `tid`: instances that read the tenant's
+    MCP sources and have a setup door, no rehearsal."""
+    return sorted(k for k, i in (insts or {}).items()
+                  if i.get("mcp_sources") and setup_door(i) and not is_rehearsal(i)
+                  and resolve_tenant(i.get("tenant")) == tid)
+
+
+def interface_views(doc):
+    """The views of a gateway's `GET ?kind=view` answer, cut to what the
+    page shows. `keys` is None for a gateway before 0.55.0 (it names none)."""
+    out = []
+    for it in (doc or {}).get("items") or []:
+        if not isinstance(it, dict) or not isinstance(it.get("id"), str):
+            continue
+        keys = None
+        if isinstance(it.get("keys"), list):
+            keys = [{"label": str(k.get("label") or "")[:64],
+                     "owner": str(k.get("owner") or "")[:64],
+                     "calls": k["calls"] if isinstance(k.get("calls"), int)
+                     and not isinstance(k.get("calls"), bool) else 0}
+                    for k in it["keys"] if isinstance(k, dict) and k.get("label")]
+        out.append({"id": it["id"][:64], "title": str(it.get("title") or "")[:200],
+                    "keys": keys})
+    return out
+
+
+def interfaces_gateways_read(tid, who="root", call=None, now=None):
+    """Read every gateway's views of tenant `tid` and keep the snapshot.
+    -> (gateways, how many did not answer)."""
+    call = call or setup_call
+    insts = load_registry().get("instances") or {}
+    rows = []
+    for k in interface_gateways(insts, tid):
+        doc, why = call(k, insts[k], "GET", query="kind=view", actor=who)
+        rows.append({"instance": k, "views": [] if why else interface_views(doc),
+                     "error": str(why)[:300] if why else ""})
+    try:
+        with open(INTERFACES_FILE, encoding="utf-8") as f:
+            snap = json.load(f)
+        if not isinstance(snap, dict):
+            snap = {}
+    except (OSError, ValueError):
+        snap = {}
+    snap.setdefault("tenants", {})[tid] = {
+        "read_at": now or _now_iso_z(),
+        "by": str(who or "")[:120], "gateways": rows}
+    os.makedirs(APPS_DIR, exist_ok=True)
+    tmp = INTERFACES_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(snap, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, INTERFACES_FILE)
+    os.chmod(INTERFACES_FILE, 0o644)       # labels and counts -- no secret
+    return len(rows), sum(1 for r in rows if r["error"])
 
 
 def app_shares_end_all(instance, tid, who="root"):

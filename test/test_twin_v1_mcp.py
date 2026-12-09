@@ -485,5 +485,29 @@ ok("57 ein modellierender Client schreibt die Typen, die er anlegte, ohne `write
    len(b["result"]["tools"]) == 14 and "It writes: t.t1.Werk" in b2["result"]["instructions"],
    (len(b["result"]["tools"]), b2["result"]["instructions"]))
 
+
+# ------------------------------------------------ RFC-0147 §7: the page Schnittstellen
+def door_doc(roles="tenant_admin", client_label=None, tenant="t1"):
+    rv = client.get("/internal/twin/openapi",
+                    query_string={"client": client_label} if client_label else None,
+                    headers={twin.INTERNAL_HEADER: "k-test", "X-OAAP-Person-User": "jo",
+                             "X-OAAP-Person-Tenant": tenant, "X-OAAP-Person-Roles": roles})
+    return rv.status_code, rv.get_json(silent=True)
+
+
+st, b = door_doc()
+ok("58 ohne Client: die Pfade der Tür, keine Typen",
+   st == 200 and "/mcp" in b["paths"] and b["x-oaap-types"] == [],
+   (st, (b or {}).get("x-oaap-types")))
+st, b = door_doc(client_label="viewer")
+st2, b2 = rest("/twin/v1/openapi.json")
+ok("59 mit Client: genau das Dokument, das der Client selbst bekommt",
+   st == 200 and b == b2 and {t["key"] for t in b["x-oaap-types"]} == {"Site", "Machine"},
+   (st, b and b["x-oaap-types"]))
+st, b = door_doc(client_label="fremd")
+ok("60 KÖDER der Client eines anderen Mandanten: 404", st == 404, (st, b))
+st, b = door_doc(roles="user", client_label="viewer")
+ok("61 ein einfacher Benutzer liest die Beschreibung je Client nicht", st == 403, st)
+
 print(f"\n{'OK' if not fails else f'{fails} FEHLER'}")
 sys.exit(1 if fails else 0)

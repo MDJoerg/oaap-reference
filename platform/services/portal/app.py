@@ -48,6 +48,7 @@ import twin_view
 import metrics_view
 import nav_view
 import gates_view
+import interfaces_view
 import coupling  # noqa: E402  (RFC-0136, beside app.py in the image)
 import qr  # noqa: E402  (RFC-0136 F6: the browser link as a QR code)
 import base64
@@ -896,6 +897,7 @@ KEYS_LIST_BODY = """
 <div class="pagehead">
   <h1>Zugänge</h1>
   <span><a class="btn" href="/keys/new">Schlüssel ausstellen</a>
+  <a class="btn" href="/interfaces">Schnittstellen</a>
   <a class="btn" href="/zugaenge/integration">Integration (Zwilling)</a>
   <a class="btn" href="/kopplungen">Kopplungen</a>
         <a class="btn" href="/terminal/new">Dieses Gerät zum Terminal machen</a></span>
@@ -6907,7 +6909,7 @@ TWIN_RATE_DEFAULT = 120      # RFC-0147 D7 -- the twin's client_usage.RATE_DEFAU
 CLIENT_LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,38}[a-z0-9]$")
 
 INTEGRATION_BODY = """
-<div class="pagehead"><h1>Integration</h1></div>
+<div class="pagehead"><h1>Integration</h1><span><a class="btn" href="/interfaces">Alle Schnittstellen</a></span></div>
 <p class="muted">Programme außerhalb der Plattform -- ein Graph-Viewer, ein Modellierungswerkzeug,
 ein Dashboard -- lesen und pflegen den Zwilling von <strong>{{ label }}</strong> über die Tür
 <code>/twin/v1</code>. Jeder Client liest genau die Typen, die du ihm gibst. Schreiben darf er nur
@@ -7430,6 +7432,214 @@ def integration_page():
                 receivers=[r for r in _integration_twin(tid, "receivers")
                            if r.get("client") in known],
                 job=_integration_job(request.args.get("job", "")))
+
+
+# RFC-0147 §7: the page „Schnittstellen“ -- every offering of the tenant in
+# one list (twin, gates, MCP gateways, routes without login), each linking to
+# the page that manages it. English path (§9.1), German words (D1).
+INTERFACES_FILE = "/apps-registry/interfaces.json"
+
+INTERFACES_BODY = """
+<div class="pagehead"><h1>Schnittstellen</h1></div>
+<p class="muted">Was <strong>{{ label }}</strong> nach außen anbietet: jedes <strong>Angebot</strong>
+mit seinen Eingängen, seinen <strong>Abos</strong> (wer es mit einem eigenen Schlüssel nutzen darf)
+und seiner <strong>Nutzung</strong>. Ohne Abo erreicht ein Angebot niemanden; nur die Routen ganz
+unten sind ohne Anmeldung offen. Verwaltet wird jedes Angebot auf seiner eigenen Seite (RFC-0147).</p>
+{% if job %}<div class="card {{ 'warn' if job.state == 'failed' else '' }}"><p>
+{% if job.state == 'done' %}{{ job.message }}{% elif job.state == 'failed' %}Nicht ausgeführt: {{ job.message }}
+{% else %}Der Auftrag läuft … <a href="?job={{ job.id }}">neu laden</a>{% endif %}</p></div>{% endif %}
+
+<div class="card">
+<h2><span class="dot {{ 'ok' if twin.state == 'ok' else '' }}"></span>Zwilling</h2>
+<table>
+<tr><th>Eingänge</th><td><strong>REST</strong> {% if twin.connect %}<code>{{ twin.connect.base }}</code>{% else %}<code>/twin/v1</code>{% endif %}
+ · <a href="/interfaces/twin/openapi">Beschreibung lesen</a><br>
+<strong>MCP</strong> {% if twin.connect %}<code>{{ twin.connect.mcp }}</code>{% else %}<code>/twin/v1/mcp</code>{% endif %} -- dieselben Rechte, derselbe Schlüssel<br>
+<strong>Ereignisse</strong> {{ twin.hooks }} Webhook(s){% if twin.hooks_stopped %}, <strong>{{ twin.hooks_stopped }} angehalten</strong>{% endif %}{% if twin.receivers %} · {{ twin.receivers }} eingehende{% endif %}</td></tr>
+<tr><th>Abos</th><td>{{ twin.clients }} Client(s){% if twin.writing %}, {{ twin.writing }} davon schreiben{% endif %}{% if twin.events_only %}, {{ twin.events_only }} nur Ereignisse{% endif %}
+ · {{ twin.valid_keys }} gültige(r) Schlüssel · {{ twin.shares }} Freigabe(n) für Partner</td></tr>
+<tr><th>Nutzung (30 Tage)</th><td>{% if twin.calls %}{{ twin.calls }} Aufrufe, davon MCP {{ twin.mcp_calls }}{% if twin.refused %} · abgewiesen {{ twin.refused }}{% endif %}{% if twin.limited %} · {{ twin.limited }} × an der Grenze{% endif %}{% else %}<span class="muted">keine</span>{% endif %}</td></tr>
+</table>
+<p><a class="btn" href="/zugaenge/integration">Clients und Freigaben verwalten</a></p>
+</div>
+
+<div class="card">
+<h2>Tore</h2>
+{% if gates %}
+<table><tr><th>Tor</th><th>Adresse</th><th>Abos (Zugänge)</th><th>zuletzt genutzt</th><th>Zustand</th></tr>
+{% for g in gates %}<tr><td><span class="dot {{ {'green':'ok','yellow':'warn','red':'err'}[g.light] }}"></span><strong>{{ g.name }}</strong></td>
+<td><code>{{ g.url or "/gate/" ~ g.name }}</code></td>
+<td>{{ g.valid }} gültig{% if g.accesses != g.valid %} von {{ g.accesses }}{% endif %}{% if g.pending %} · {{ g.pending }} Kopplung wartet{% endif %}</td>
+<td>{{ g.last_use or '–' }}</td><td>{{ g.why }}{% if g.counts %}<br><span class="muted">heute {{ g.counts.today }}</span>{% endif %}</td></tr>
+{% endfor %}</table>
+{% else %}<p class="muted">Kein Tor. Ein Tor nimmt Vorgänge aus einem anderen System an, etwa aus SAP.</p>{% endif %}
+<p><a class="btn" href="/tore">Tore verwalten</a></p>
+</div>
+
+<div class="card">
+<h2>MCP-Gateway</h2>
+<p class="muted">Ein MCP-Gateway bündelt Werkzeuge mehrerer Server zu <strong>Sichten</strong>; ein
+Agent draußen öffnet eine Sicht mit einem Schlüssel des Gateways. Diese Liste liest die Plattform
+auf Knopfdruck aus jedem Gateway: Kennung und Besitzer der Schlüssel, nie ein Schlüssel selbst.</p>
+{% if gateways %}
+{% for gw in gateways %}<h3><a href="/instances/{{ gw.instance }}">{{ gw.instance }}</a></h3>
+{% if not gw.read %}<p class="muted">noch nicht gelesen</p>
+{% elif gw.error %}<p class="muted">Keine Antwort: {{ gw.error }}</p>
+{% elif not gw.views %}<p class="muted">Noch keine Sicht.</p>
+{% else %}<table><tr><th>Sicht</th><th>Abos (Schlüssel)</th><th>Aufrufe (30 Tage)</th></tr>
+{% for v in gw.views %}<tr><td><code>{{ v.id }}</code><br><span class="muted">{{ v.title }}</span></td>
+<td>{% if v.subs is none %}<span class="muted">nennt dieses Gateway erst ab 0.55.0</span>{% elif v.subs %}{% for k in v.subs %}<code>{{ k.label }}</code>{% if k.owner %} ({{ k.owner }}){% endif %} -- {{ k.calls }}<br>{% endfor %}{% else %}<span class="muted">kein Schlüssel</span>{% endif %}</td>
+<td>{{ v.calls if v.subs is not none else '–' }}</td></tr>{% endfor %}</table>{% endif %}
+{% endfor %}
+<form method="post" action="/interfaces/gateways"><button class="btn">Gateways jetzt lesen</button>
+<span class="muted">{% if gw_read_at %}Stand {{ gw_read_at[:16]|replace('T', ' ') }} UTC{% else %}noch nie gelesen{% endif %}</span></form>
+{% else %}<p class="muted">Dieser Mandant hat kein MCP-Gateway.</p>{% endif %}
+</div>
+
+<div class="card">
+<h2>Ohne Anmeldung</h2>
+<p class="muted">Diese Routen lässt die Plattform ohne ihre Anmeldung durch. „Vom Paket“: die App
+ist so gebaut -- sie prüft dort selbst, wer kommt (ein MCP-Gateway seine Schlüssel, Forgejo seine
+Anmeldung), oder sie antwortet jedem (etwa Kurzlinks). „Geöffnet“: jemand hat eine Route, die das
+Paket dafür vorsieht, für diese Instanz geöffnet; sie antwortet jedem, der die Adresse kennt
+(RFC-0146).</p>
+{% if public %}
+<table><tr><th>Instanz</th><th>Route</th><th>warum</th></tr>
+{% for r in public %}<tr><td><a href="/instances/{{ r.instance }}">{{ r.instance }}</a>{% if r.app %} <span class="muted">({{ r.app }})</span>{% endif %}</td>
+<td><code>{{ r.path }}</code></td>
+<td>{% if r.why == 'opened' %}<span class="dot warn"></span>geöffnet{% if r.by %} von {{ r.by }}{% endif %}{% if r.since %} am {{ r.since }}{% endif %}{% else %}vom Paket{% endif %}</td></tr>
+{% endfor %}</table>
+{% else %}<p class="muted">Keine Route ist ohne Anmeldung offen.</p>{% endif %}
+</div>
+"""
+
+OPENAPI_BODY = """
+<a class="back" href="/interfaces">← Zurück zu den Schnittstellen</a>
+<div class="pagehead"><h1>Beschreibung der Tür des Zwillings</h1></div>
+<p class="muted">Die Tür <code>{{ base or '/twin/v1' }}</code> als OpenAPI 3.1, lesbar gemacht. Jeder
+Client bekommt sie unter <code>/openapi.json</code> so, wie er die Tür sieht: nur die Typen, die er
+lesen oder schreiben darf.{% if not client %} Hier stehen die Pfade; wähle einen Client, um seine
+Typen dazu zu sehen.{% endif %}</p>
+{% if error %}<div class="card warn"><p>{{ error }}</p></div>{% endif %}
+<form method="get" action="/interfaces/twin/openapi" class="card">
+<label>So sieht sie <select name="client"><option value="">(kein Client: nur die Pfade)</option>
+{% for c in clients %}<option value="{{ c }}"{% if c == client %} selected{% endif %}>client:{{ c }}</option>{% endfor %}</select></label>
+<button class="btn">Zeigen</button>
+{% if client %} · <a href="/interfaces/twin/openapi.json?client={{ client }}" download="twin-{{ client }}-openapi.json">als JSON herunterladen</a>{% endif %}
+</form>
+{% if doc %}
+<div class="card"><p><strong>{{ doc.info.title }}</strong> {{ doc.info.version }}</p>
+<p class="muted">{{ doc.info.description }}</p>
+{% if client %}<h3>Typen von client:{{ client }}</h3>
+{% if types %}<table><tr><th>Typ</th><th>darf</th></tr>{% for t in types %}<tr><td><code>{{ t.key }}</code></td>
+<td>{{ t.access|join(', ')|replace('read', 'lesen')|replace('write', 'schreiben') }}</td></tr>{% endfor %}</table>
+{% else %}<p class="muted">Dieser Client ist an keinen Typ gebunden.</p>{% endif %}{% endif %}
+</div>
+{% for o in ops %}<div class="card" style="margin:.5rem 0">
+<h3 style="margin:.2rem 0"><code>{{ o.method }} {{ o.path }}</code> <span class="muted" style="font-weight:normal">{{ o.summary }}</span></h3>
+{% if o.description %}<p class="muted">{{ o.description }}</p>{% endif %}
+{% if o.params %}<table><tr><th>Parameter</th><th>wo</th><th>Art</th><th></th></tr>
+{% for p in o.params %}<tr><td><code>{{ p.name }}</code>{% if p.required %} *{% endif %}</td><td>{{ p.in }}</td><td>{{ p.type }}</td><td>{{ p.description }}</td></tr>{% endfor %}</table>{% endif %}
+{% if o.body %}<table><tr><th>Feld im Inhalt (JSON)</th><th>Art</th><th></th></tr>
+{% for f in o.body %}<tr><td><code>{{ f.name }}</code>{% if f.required %} *{% endif %}</td><td>{{ f.type }}</td><td>{{ f.description }}</td></tr>{% endfor %}</table>{% endif %}
+<p class="muted">Antworten: {{ o.responses|join(', ') }}</p>
+</div>{% endfor %}
+{% endif %}
+"""
+
+
+def _interfaces_openapi(tid, client):
+    """(doc, error) -- the door's OpenAPI from the twin, as `client` sees it."""
+    try:
+        r = TWIN_INTERNAL.get(f"{TWIN}/internal/twin/openapi", timeout=6,
+                              params={"client": client} if client else None, headers={
+                                  "X-OAAP-Person-User": caller_name(), "X-OAAP-Person-Tenant": tid,
+                                  "X-OAAP-Person-Roles": ",".join(caller_roles())})
+    except requests.RequestException:
+        return None, "Der Zwilling antwortet gerade nicht."
+    if r.status_code == 404:
+        return None, "Diesen Client gibt es in diesem Mandanten nicht."
+    if r.status_code != 200:
+        return None, "Der Zwilling gibt die Beschreibung nicht heraus."
+    try:
+        return r.json(), None
+    except ValueError:
+        return None, "Der Zwilling antwortet ohne JSON."
+
+
+@app.get("/interfaces")
+def interfaces_page():
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    tid, label, _role = sc
+    clients = _integration_clients(tid)
+    usage = {u.get("client"): u for u in _integration_twin(tid, "usage")}
+    known = {c["label"] for c in clients}
+    twin = interfaces_view.twin_offering(
+        clients, usage, _integration_twin(tid, "shares"), _integration_hooks(tid),
+        [r for r in _integration_twin(tid, "receivers") if r.get("client") in known],
+        _integration_connect(label))
+    insts = load_instances()
+    gws = sorted(k for k, i in insts.items() if i.get("mcp_sources") and i.get("setup")
+                 and not i.get("rehearsal") and resolve_tenant(i.get("tenant")) == tid)
+    gateways, read_at = interfaces_view.gateway_rows(_read_json(INTERFACES_FILE) or {}, tid, gws)
+    return page(INTERFACES_BODY, "Schnittstellen", "keys", label=label, twin=twin,
+                gates=interfaces_view.gate_rows(_gates_view(tid, label)),
+                gateways=gateways, gw_read_at=read_at,
+                public=interfaces_view.public_rows(insts, tid, resolve_tenant),
+                job=_integration_job(request.args.get("job", "")))
+
+
+@app.post("/interfaces/gateways")
+def interfaces_gateways():
+    """Read the views of the tenant's MCP gateways (a job: only the host
+    holds the setup keys)."""
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    tid, label, role = sc
+    jid = management_api.enqueue(tid, role, "interfaces-gateways", {"tenant": label},
+                                 action="tenant-recipe")
+    return redirect(f"/interfaces?job={jid}")
+
+
+@app.get("/interfaces/twin/openapi")
+def interfaces_openapi():
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    tid, label, _role = sc
+    labels = [c["label"] for c in _integration_clients(tid)]
+    client = (request.args.get("client") or "").strip()
+    if client and client not in labels:
+        client = ""
+    doc, error = _interfaces_openapi(tid, client)
+    base = _place_url(label, "/twin/v1")
+    return page(OPENAPI_BODY, "Beschreibung der Tür", "keys", label=label, clients=labels,
+                client=client, doc=doc, error=error, base=base,
+                types=(doc or {}).get("x-oaap-types") or [],
+                ops=interfaces_view.openapi_ops(doc))
+
+
+@app.get("/interfaces/twin/openapi.json")
+def interfaces_openapi_json():
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    tid, _label, _role = sc
+    client = (request.args.get("client") or "").strip()
+    if client not in [c["label"] for c in _integration_clients(tid)]:
+        return "Unbekannter Client.", 404
+    doc, error = _interfaces_openapi(tid, client)
+    if error:
+        return error, 502
+    resp = app.response_class(json.dumps(doc, indent=2, ensure_ascii=False),
+                              mimetype="application/json")
+    resp.headers["Content-Disposition"] = f'attachment; filename="twin-{client}-openapi.json"'
+    return resp
 
 
 @app.post("/zugaenge/integration/neu")

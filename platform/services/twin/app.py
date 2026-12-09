@@ -1472,6 +1472,34 @@ def twin_usage_person():
         conn.close()
 
 
+@app.get("/internal/twin/openapi")
+def twin_openapi_person():
+    """The door's OpenAPI for the portal's page *Schnittstellen* (RFC-0147
+    §7): without `client` the paths only, with `client=<label>` the document
+    exactly as that client of this tenant gets it from /twin/v1/openapi.json
+    -- the same function, never a wider one."""
+    person, err, code = require_person()
+    if err:
+        return err, code
+    _u, tenant_id, roles = person
+    if not (roles & {"admin", "tenant_admin", "server_admin"}):
+        return "the door's description per client is the tenant admin's page", 403
+    label = (request.args.get("client") or "").strip()
+    types = []
+    if label:
+        c = resolve_client(label)
+        if not c or c["tenant"] != tenant_id:
+            return jsonify({"error": "this tenant has no such client"}), 404
+        conn = get_conn(tenant_id)
+        if conn is not None:
+            try:
+                with conn:
+                    types = _v1_types(conn, tenant_id, CLIENT_PREFIX + label)
+            finally:
+                conn.close()
+    return jsonify(openapi_doc(types))
+
+
 # ------------------------------------------------ RFC-0120 stage 3: sync writes
 def v1_write(fn, apps=False):
     """The frame of every write of the door: an integration client -- and,
