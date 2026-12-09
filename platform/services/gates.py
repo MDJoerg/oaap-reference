@@ -135,10 +135,16 @@ def format_of(f):
 
 
 def _sample(f):
-    if f.get("sample"):
-        return f["sample"]
-    return {"text": "...", "number": "1", "timestamp": "2026-01-31T12:00:00Z",
-            "date": "2026-01-31", "yesno": "X"}.get(f["type"]) or (f.get("choices") or [""])[0]
+    """A value the gate's own check accepts: a `ref` whose sample (or the
+    "..." of a text without one) fails REF_RE gets "REF-0001" (F6, RFC-0147
+    §10.5)."""
+    v = f.get("sample") or ({"text": "...", "number": "1",
+                             "timestamp": "2026-01-31T12:00:00Z",
+                             "date": "2026-01-31", "yesno": "X"}.get(f["type"])
+                            or (f.get("choices") or [""])[0])
+    if f.get("to") == "ref" and not REF_RE.match(v):
+        return "REF-0001"
+    return v
 
 
 def template(fields, form):

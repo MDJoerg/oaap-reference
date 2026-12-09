@@ -27,14 +27,10 @@ def _pattern(rx):
 
 
 def sample_of(f):
-    """gates' sample of a field -- except where it would fail the gate's own
-    check: a `ref` without a sample of its own gets "..." there, which
-    REF_RE refuses (found by test D3, 2026-12-09). The description shows an
-    example the gate accepts."""
-    v = gates._sample(f)
-    if f.get("to") == "ref" and not gates.REF_RE.match(v):
-        return "REF-0001"
-    return v
+    """gates' sample of a field. Since 0.1.499 gates itself gives a `ref`
+    an example its check accepts (F6, found by test D3 on 2026-12-09), so
+    the description and form=sample show the same value."""
+    return gates._sample(f)
 
 
 def field_schema(f):

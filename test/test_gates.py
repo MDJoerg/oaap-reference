@@ -61,6 +61,16 @@ print("gates.py: Vorlagen und Pruefung aus einer Liste")
 sample = json.loads(gates.template(FIELDS, "sample"))
 ok("Muster: jedes Feld mit Beispielwert", list(sample) == [f["name"] for f in FIELDS]
    and sample["ref"] == "ZSUP-000815", sample)
+for ref_f in ({"name": "ticket", "type": "text", "max": 20, "required": True, "to": "ref"},
+              {"name": "ticket", "type": "text", "max": 20, "required": True, "to": "ref",
+               "sample": "mit Leerzeichen"}):
+    own = gates.check_fields([ref_f, {"name": "kurz", "type": "text", "required": True,
+                                      "to": "title"}])
+    s_own = json.loads(gates.template(own, "sample"))
+    vals, errs = gates.validate(own, s_own)
+    ok("F6 (0.1.499): Muster mit ref %s besteht die eigene Pruefung"
+       % ("ohne Beispiel" if "sample" not in ref_f else "mit ungueltigem Beispiel"),
+       s_own["ticket"] == "REF-0001" and not errs, (s_own, errs))
 ph = gates.template(FIELDS, "placeholders")
 ok("Platzhalter: \"{feld}\" je Feld, Hinweis zum Maskieren und zu Formularfeldern",
    '"ref": "{ref}"' in ph and '"occurred": "{occurred}"' in ph and "maskieren" in ph
