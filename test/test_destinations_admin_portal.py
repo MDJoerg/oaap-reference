@@ -364,10 +364,10 @@ ns = {"json": json, "DESTINATIONS_FILE": dfile, "default_tenant_id": lambda: DEF
       "load_instances": lambda: {"kunde-chat": {"tenant": KUNDE, "destinations": {"ki": "ki"}},
                                  "andere-x": {"tenant": ANDERE, "destinations": {"ki": "fremd"}}}}
 for node in tree.body:
-    if isinstance(node, ast.Assign) and any(getattr(t, "id", "") in ("DEST_AUTH_WORDS", "CHECK_SAP_PATH")
+    if isinstance(node, ast.Assign) and any(getattr(t, "id", "") in ("DEST_AUTH_WORDS", "CHECK_SAP_PATH", "COUPLE_KIND_WORDS")
                                             for t in node.targets):
         exec(compile(ast.Module([node], []), APP_PY, "exec"), ns)
-    if isinstance(node, ast.FunctionDef) and node.name == "_destinations_facts":
+    if isinstance(node, ast.FunctionDef) and node.name in ("_destinations_facts", "_dest_coupled_view"):
         exec(compile(ast.Module([node], []), APP_PY, "exec"), ns)
 facts = ns["_destinations_facts"](KUNDE)
 names = [r_["name"] for r_ in facts["rows"]]

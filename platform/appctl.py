@@ -2004,6 +2004,15 @@ def write_destinations_caddy(reg=None):
                     lines.append(f"\t\t\trewrite * {base}{{uri}}")
                 lines.append(f"\t\t\treverse_proxy {scheme}://{host}:{port or default} {{")
                 lines.append(f"\t\t\t\theader_up Host {hostport}")
+                trust = d.get("trust") or {}
+                if scheme == "https" and re.fullmatch(r"[A-Za-z0-9._-]+\.pem", trust.get("file") or ""):
+                    # RFC-0136 D13: the certificate the coupling ticket carried
+                    # is the only one this call trusts -- a pin. Renewed by
+                    # the target: the call fails loudly, and a new ticket
+                    # (recouple) brings the new certificate.
+                    lines += ["\t\t\t\ttransport http {",
+                              f"\t\t\t\t\ttls_trust_pool file {DEST_TRUST_IN_GATEWAY}/{trust['file']}",
+                              "\t\t\t\t}"]
             for h in ("X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host"):
                 lines.append(f"\t\t\t\theader_up -{h}")
             if auth["type"] == "basic":
@@ -2643,6 +2652,25 @@ def destination_admin_job(req, actor):
         return False, ("adding, changing and removing destinations is the server_admin's "
                        "(spec 2.7), unless the server_admin handed it to this tenant (2.7.1)"), None
     name = str(a.get("name") or "")
+    if op in ("couple", "recouple"):
+        # RFC-0136 §15 (D9, D12): the ticket arrives in the request file and
+        # is redeemed here; the key never travels back to the portal.
+        try:
+            if op == "couple":
+                target, ans = destination_couple(tid, name, str(a.get("ticket") or ""),
+                                                 path=str(a.get("path") or ""), who=actor,
+                                                 role=role, by_tenant=by_tenant)
+                return True, (f"Destination „{name}“ gekoppelt: {target}, Schlüssel von "
+                              f"{ans.get('principal') or '?'} bis {(ans.get('expires') or '?')[:10]}. "
+                              "Erreichbar wird sie erst, wenn eine Instanz sie zugeordnet bekommt "
+                              "(Instanz → Destinationen)."), None
+            ans = destination_recouple(tid, name, str(a.get("ticket") or ""), who=actor,
+                                       role=role, by_tenant=by_tenant)
+            return True, (f"Destination „{name}“ neu gekoppelt: Schlüssel bis "
+                          f"{(ans.get('expires') or '?')[:10]}, die Zuordnungen bleiben. Der alte "
+                          "Schlüssel gilt beim Aussteller bis zu seinem Ende."), None
+        except DestinationRefused as exc:
+            return False, str(exc), None
     if by_tenant and op in ("secret", "remove"):
         d = (load_destinations().get(tid) or {}).get(name)
         if d is not None and d.get("author") != "tenant_admin":
@@ -4674,7 +4702,10 @@ def report_write(scope, week_day):
     md = report.build([e for e in hist if e["day"] in days], days, title,
                       scope_is_node=is_node, history=hist if is_node else None,
                       tenant_names=names, links=shortlinks_week_part(scope, days),
-                      stacks=_safe_stacks_report(scope))
+                      stacks=_safe_stacks_report(scope),
+                      couplings=[dict(c, tenant=names.get(c["tenant"], "") if is_node else "")
+                                 for c in couplings_due()
+                                 if is_node or c["tenant"] == scope])
     path = report.report_path(REPORTS_DIR, scope, week)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     os.chmod(REPORTS_DIR, 0o755)
@@ -5426,6 +5457,8 @@ def destination_remove(tid, name, who="root", role="root"):
     if name in (s.get(tid) or {}):
         del s[tid][name]
         save_dest_secrets(s)
+    with contextlib.suppress(OSError):
+        os.remove(_couple_trust_file(tid, name))     # RFC-0136 D13
     audit_tenant("destination.remove", tid, subject=name, who=who, role=role)
 
 
@@ -5449,6 +5482,271 @@ def destination_set_secret(tid, name, secret, who="root", role="root"):
     for k, _need in destination_bindings(reg, tid, name):
         sync_destination_env(reg, only=k)
     return read
+
+
+# --- a destination from a coupling (RFC-0136 §15, D9-D13) -------------------
+#
+# The other side (another tenant, another node) issues an OAAP-COUPLE1 ticket;
+# this node redeems its code itself (D9) and keeps the key as the bearer
+# secret of a destination. The key passes through this process only: never a
+# page, never a log line, never the portal's request (the portal hands over
+# the TICKET, whose code is worth nothing after this call).
+COUPLE_DEST_KINDS = ("platform-key", "app-client", "twin-client")   # D10: a Bearer key each
+COUPLE_WARN_DAYS = 14                                               # D11
+DEST_TRUST_DIR = os.path.join(CADDY_APPS_DIR, "dest-trust")         # D13
+DEST_TRUST_IN_GATEWAY = "/etc/caddy/apps/dest-trust"
+COUPLE_PATH_RE = r"(/[A-Za-z0-9._~-]+)*/?"
+
+
+def _couple_origin(url):
+    """`https://host[:port]` of a URL, or "" -- a ticket names origins."""
+    u = urllib.parse.urlsplit(str(url or "").strip())
+    if u.scheme != "https" or not u.hostname or u.username or u.password or "@" in u.netloc:
+        return ""
+    return "https://" + u.netloc.lower()
+
+
+def couple_ticket_facts(text, path=""):
+    """A ticket -> (ticket, target) for a coupled destination, or raise
+    DestinationRefused. Nothing is redeemed here: every check that can
+    fail is asked BEFORE the code is spent."""
+    try:
+        tk = coupling.decode(text)
+    except ValueError as e:
+        raise DestinationRefused(f"the ticket is not readable: {e}")
+    kind = tk.get("kind")
+    if kind not in COUPLE_DEST_KINDS:
+        raise DestinationRefused(
+            f"a ticket of kind '{kind}' does not make a destination -- "
+            + ", ".join(COUPLE_DEST_KINDS) + " do (RFC-0136 D10)"
+            + ("; a partner's share is taken on the page Integration"
+               if kind == "twin-share" else ""))
+    origin = _couple_origin(tk.get("address"))
+    if not origin:
+        raise DestinationRefused("the ticket names no https address")
+    if str(tk.get("redeem") or "") != origin + "/platform/couple/redeem":
+        raise DestinationRefused("the ticket's redemption address is not its issuer's door")
+    if not coupling.CODE_RE.match(str(tk.get("code") or "")):
+        raise DestinationRefused("the ticket carries no redemption code")
+    until = _epoch_of_iso(str(tk.get("until") or ""))
+    if until and until < time.time():
+        raise DestinationRefused("the ticket's window has passed -- ask the issuer for a new one")
+    base = origin
+    if kind == "app-client":
+        base = _couple_origin(tk.get("app")) or ""
+        if not base:
+            raise DestinationRefused("the ticket names no https address of the app")
+        app_path = urllib.parse.urlsplit(str(tk.get("app"))).path.rstrip("/")
+        base += app_path
+    path = (path or "").strip()
+    if path and (not re.fullmatch(COUPLE_PATH_RE, path) or ".." in path.split("/")):
+        raise DestinationRefused("the path is /segment[/segment...] -- letters, digits, . _ ~ -")
+    return tk, base + path.rstrip("/")
+
+
+def _epoch_of_iso(s):
+    try:
+        return datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        return 0
+
+
+def couple_redeem_call(tk, timeout=15):
+    """POST the ticket's code to its door -> (status, answer). D13: a ticket
+    for a non-public address carries the certificate (`ca`) and its key pin;
+    then that certificate is the only one trusted and the key it presents
+    must be the pinned one. Not behind an edge, a name this node cannot
+    reach is asked at the node itself (the same rule as couple_trust)."""
+    import http.client
+    import ssl
+    u = urllib.parse.urlsplit(tk["redeem"])
+    host, port = u.hostname, u.port or 443
+    if tk.get("ca"):
+        ctx = ssl.create_default_context(cadata=tk["ca"])
+        ctx.verify_flags |= getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)
+    else:
+        ctx = ssl.create_default_context()
+    body = json.dumps({"code": tk.get("code") or ""}).encode("utf-8")
+    addrs = [host] + ([] if load_external_conf()[1] else ["127.0.0.1"])
+    last = None
+    for addr in addrs:
+        try:
+            raw = socket.create_connection((addr, port), timeout=timeout)
+        except OSError as e:
+            last = e
+            continue
+        try:
+            tls = ctx.wrap_socket(raw, server_hostname=host)
+        except (ssl.SSLError, OSError) as e:
+            raw.close()
+            return 502, {"error": "the issuer's certificate is not one this ticket trusts "
+                                  f"({e.__class__.__name__})"}
+        try:
+            if tk.get("pin") and coupling.pin_of(tls.getpeercert(binary_form=True)) != tk["pin"]:
+                return 502, {"error": "the issuer presents another key than the ticket pins"}
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+            conn.sock = tls
+            conn.request("POST", u.path, body=body,
+                         headers={"Content-Type": "application/json",
+                                  "User-Agent": "oaap-node (RFC-0136 coupling)"})
+            r = conn.getresponse()
+            raw_body = r.read(65536)
+            try:
+                return r.status, json.loads(raw_body.decode("utf-8") or "{}") or {}
+            except ValueError:
+                return r.status, {}
+        except (OSError, http.client.HTTPException) as e:
+            return 502, {"error": f"the issuer did not answer ({e.__class__.__name__})"}
+        finally:
+            tls.close()
+    return 502, {"error": f"the issuer is not reachable ({last.__class__.__name__ if last else '?'})"}
+
+
+def _couple_redeem_checked(tk):
+    """Redeem -> the answer with its key, or raise. Past the POST the code is
+    spent: every refusal says so."""
+    status, ans = couple_redeem_call(tk)
+    if status != 200 or not isinstance(ans, dict) or not ans.get("key"):
+        raise DestinationRefused((ans or {}).get("error") if isinstance(ans, dict) and ans.get("error")
+                                 else f"the redemption did not succeed (HTTP {status})")
+    spent = " -- the ticket is spent; ask the issuer for a new one"
+    if ans.get("kind") != tk.get("kind"):
+        raise DestinationRefused("the issuer answered another kind than the ticket's" + spent)
+    if ans.get("address") and _couple_origin(ans["address"]) != _couple_origin(tk["address"]):
+        raise DestinationRefused("the issuer answered for another address" + spent)
+    try:
+        check_dest_secret("bearer", str(ans["key"]))
+    except DestinationRefused:
+        raise DestinationRefused("the key the issuer answered cannot be carried in a header" + spent)
+    return ans
+
+
+def _couple_trust_file(tid, name):
+    return os.path.join(DEST_TRUST_DIR, f"{tid}-{name}.pem")
+
+
+def _couple_keep(tid, name, tk, ans, who):
+    """What the destination says about its coupling, and D13's trust file."""
+    dests = load_destinations()
+    d = dests[tid][name]
+    links = {}
+    if tk.get("kind") == "twin-client":
+        links = {k: str(ans.get(k) or tk.get(k) or "")[:300] for k in ("twin", "openapi", "mcp")}
+    elif tk.get("kind") == "app-client":
+        links = {str(a.get("name") or "")[:40]: str(a.get("url") or "")[:300]
+                 for a in (tk.get("apis") or [])[:20] if isinstance(a, dict)}
+    d["coupled"] = {"kind": tk["kind"], "address": _couple_origin(tk["address"]),
+                    "issuer": str(tk.get("issuer") or "")[:120],
+                    "principal": str(ans.get("principal") or tk.get("user") or "")[:120],
+                    "roles": [str(r)[:40] for r in (ans.get("roles") or [])][:10],
+                    "scope": str(ans.get("instance") or "")[:120],
+                    "label": str(ans.get("label") or tk.get("label") or "")[:120],
+                    "expires": str(ans.get("expires") or "")[:40],
+                    "redeemed": _iso_now(), "by": who,
+                    **({"links": links} if links else {})}
+    f = _couple_trust_file(tid, name)
+    if tk.get("ca"):
+        os.makedirs(DEST_TRUST_DIR, exist_ok=True)
+        os.chmod(DEST_TRUST_DIR, 0o755)
+        tmp = f + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(str(tk["ca"]))
+        os.chmod(tmp, 0o644)              # a public certificate; the gateway reads it
+        os.replace(tmp, f)
+        d["trust"] = {"pin": str(tk.get("pin") or "")[:80], "file": os.path.basename(f)}
+    else:
+        d.pop("trust", None)
+        with contextlib.suppress(OSError):
+            os.remove(f)
+    save_destinations(dests)
+
+
+def destination_couple(tid, name, text, path="", who="root", role="root", by_tenant=False):
+    """A new http destination whose bearer key the node redeems from a
+    coupling ticket (RFC-0136 §15, D9). The checks of `destination add`
+    are asked before the code is spent."""
+    if not re.fullmatch(DEST_NAME_RE, name or ""):
+        raise DestinationRefused("a destination name is [a-z0-9-], 2-40 characters, starting "
+                                 "and ending with a letter or digit")
+    if name == MAIL_DEST:
+        raise DestinationRefused("'mail' is the tenant's mailbox -- that is the page Nachrichten")
+    if name in (load_destinations().get(tid) or {}):
+        raise DestinationRefused(f"this tenant already has a destination '{name}' -- a new "
+                                 "ticket for it is 'recouple'")
+    tk, target = couple_ticket_facts(text, path)
+    _s, host, _p, _b = parse_dest_target("http", target)
+    why = dest_target_refusal(host)
+    if why:
+        raise DestinationRefused(why)
+    if by_tenant:
+        why = dest_tenant_refusal(name, "http", target, "bearer")
+        if why:
+            raise DestinationRefused(why)
+    ans = _couple_redeem_checked(tk)
+    try:
+        destination_add(tid, name, "http", target, "bearer", secret=str(ans["key"]),
+                        who=who, role=role, author="tenant_admin" if by_tenant else "")
+    except DestinationRefused as e:
+        raise DestinationRefused(f"{e} -- the ticket is spent; ask the issuer for a new one")
+    _couple_keep(tid, name, tk, ans, who)
+    audit_tenant("destination.couple", tid, subject=name, who=who, role=role,
+                 detail=f"{tk['kind']} of {_couple_origin(tk['address'])} as "
+                        f"{ans.get('principal') or tk.get('user') or '?'}, key until "
+                        f"{ans.get('expires') or '?'}"
+                        + (" · certificate pinned" if tk.get("ca") else ""))
+    refresh_destinations()
+    return target, ans
+
+
+def destination_recouple(tid, name, text, who="root", role="root", by_tenant=False):
+    """A new ticket for a coupled destination (D11): only the key and the
+    trust change; target and bindings stay. The ticket must come from the
+    same issuer place and be of the same kind."""
+    d = (load_destinations().get(tid) or {}).get(name)
+    if not d:
+        raise DestinationRefused(f"no destination '{name}' in this tenant")
+    c = d.get("coupled") or {}
+    if not c:
+        raise DestinationRefused(f"'{name}' was not made from a coupling -- its secret is "
+                                 "set with set-secret")
+    if by_tenant and d.get("author") != "tenant_admin":
+        raise DestinationRefused("the operator made this destination -- changing it stays "
+                                 "the server_admin's (2.7.1)")
+    tk, _target = couple_ticket_facts(text)
+    if _couple_origin(tk["address"]) != c.get("address"):
+        raise DestinationRefused(f"this ticket was issued at {_couple_origin(tk['address'])}, "
+                                 f"'{name}' is coupled with {c.get('address')} -- nothing redeemed")
+    if tk.get("kind") != c.get("kind"):
+        raise DestinationRefused(f"'{name}' holds a {c.get('kind')} key, the ticket is "
+                                 f"{tk.get('kind')} -- nothing redeemed")
+    ans = _couple_redeem_checked(tk)
+    destination_set_secret(tid, name, str(ans["key"]), who=who, role=role)
+    _couple_keep(tid, name, tk, ans, who)
+    audit_tenant("destination.recouple", tid, subject=name, who=who, role=role,
+                 detail=f"{tk['kind']} of {c.get('address')}, key until {ans.get('expires') or '?'}"
+                        + (" · certificate pinned" if tk.get("ca") else ""))
+    refresh_destinations()
+    return ans
+
+
+def couplings_due(dests=None, now=None, days=COUPLE_WARN_DAYS):
+    """[{tenant, name, address, expires, days}] of coupled destinations whose
+    key ends within `days` (or has ended) -- for the situation picture and
+    the weekly report (D11)."""
+    dests = load_destinations() if dests is None else dests
+    now = now or time.time()
+    out = []
+    for tid, own in sorted(dests.items()):
+        for name, d in sorted((own or {}).items()):
+            c = d.get("coupled") or {}
+            end = _epoch_of_iso(c.get("expires") or "")
+            if not end:
+                continue
+            left = int((end - now) // 86400)
+            if left <= days:
+                out.append({"tenant": tid, "name": name, "address": c.get("address") or "",
+                            "expires": c.get("expires") or "", "days": left})
+    return out
 
 
 def destination_bind(reg, key, name, need="", rehearsal_exception=False,
@@ -5537,6 +5835,13 @@ def _dest_line(tid, name, d, dest_secrets, reg):
     if d.get("secret"):
         a += (", secret set" if (dest_secrets.get(tid) or {}).get(name)
               else ", SECRET MISSING -- calls are refused until it is set")
+    c = d.get("coupled") or {}
+    if c:
+        # RFC-0136 §15: whose key, until when
+        a += (f"\n  {'':<20} coupled: {c.get('kind')} of {c.get('address')} as "
+              f"{c.get('principal') or '?'}, key until {(c.get('expires') or '?')[:10]}"
+              + (", certificate pinned" if d.get("trust") else "")
+              + " (renew: oaap destination recouple)")
     mode = ("proxy" if d["kind"] == "http" else
             "realms" if d["kind"] == "smtp" else "handover")
     if d["kind"] == "smtp":
@@ -5712,6 +6017,22 @@ def cmd_destination(args):
                       f"{tenant_label(tid)}")
             print(f"Destination '{name}' added. Nothing reaches it until an "
                   f"instance is bound: oaap destination bind <instance> {name}")
+        elif args.action in ("couple", "recouple"):
+            # RFC-0136 §15: the ticket from standard input (a pipe) or a
+            # prompt -- never an argument, it carries a redemption code
+            text = (sys.stdin.read() if not sys.stdin.isatty()
+                    else input("Coupling ticket (OAAP-COUPLE1...): "))
+            if args.action == "couple":
+                target, ans = destination_couple(tid, name, text, path=args.path or "", who=who)
+                print(f"Destination '{name}' coupled: {target}, bearer key of "
+                      f"{ans.get('principal') or '?'} until {(ans.get('expires') or '?')[:10]}. "
+                      f"Nothing reaches it until an instance is bound: "
+                      f"oaap destination bind <instance> {name}")
+            else:
+                ans = destination_recouple(tid, name, text, who=who)
+                print(f"Destination '{name}' coupled again: new key until "
+                      f"{(ans.get('expires') or '?')[:10]}; the bindings stay. The old key "
+                      "stays valid at the issuer until it ends -- withdraw it there if it leaked.")
         elif args.action == "remove":
             destination_remove(tid, name, who=who)
             print(f"Destination '{name}' removed, with its secret.")
@@ -10475,6 +10796,8 @@ def situation_inputs(now=None):
             "checks": checks, "stats": stats, "cpu": cpu, "plan": plan,
             "plan_text": host_care.plan_text(plan, de=True) if plan else "",
             "log": log, "words": report.EVENT_WORDS,
+            # RFC-0136 D11: coupled destinations whose key ends soon
+            "couplings": couplings_due(now=now),
             # D7: who has seen which open matter (root's file, joined here)
             "seen": _read_json_file(NOTIFY_SEEN_FILE) or {}}
 
@@ -53282,7 +53605,8 @@ def build_parser():
                                "(oaap.net.destinations 0.1, RFC-0033)")
     pdst.add_argument("action", choices=["list", "show", "add", "remove",
                                          "set-secret", "bind", "unbind",
-                                         "bindings", "ca", "check"])
+                                         "bindings", "ca", "check",
+                                         "couple", "recouple"])
     pdst.add_argument("name", nargs="?",
                       help="the destination (list/show/add/remove/set-secret) "
                            "or the instance (bind/unbind/bindings)")
@@ -53322,6 +53646,9 @@ def build_parser():
     pdst.add_argument("--propagate", action="store_true",
                       help="bind: grant that the app's calls carry the "
                            "signed-in person (RFC-0066)")
+    pdst.add_argument("--path", default="",
+                      help="couple: a path below the ticket's address the destination "
+                           "points at (RFC-0136 §15), e.g. /twin/v1")
     pdst.add_argument("--user", default="", help="basic: the user name")
     pdst.add_argument("--header", default="", help="header: the header name")
     pdst.add_argument("--secret-stdin", action="store_true",

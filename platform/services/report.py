@@ -201,7 +201,7 @@ def _iso(t):
 
 
 def build(lines, week_days, title, scope_is_node=True, history=None, tenant_names=None,
-          links=None, stacks=None):
+          links=None, stacks=None, couplings=None):
     """The Markdown of one report. `lines` the ledger lines of the week
     (any subset of `week_days`), `history` all ledger lines for the growth
     section. Summary first, details below; an empty section says so."""
@@ -411,6 +411,8 @@ def build(lines, week_days, title, scope_is_node=True, history=None, tenant_name
 
     if stacks:
         out += stacks_section(stacks)
+    if couplings:
+        out += couplings_section(couplings)
 
     # --- measurements
     if scope_is_node:
@@ -491,6 +493,22 @@ def stacks_section(p):
     out += ["", "OAAP aktualisiert keinen Gast-Stack; das tut sein Betreiber "
                 "(Portainer oder docker)." if p.get("node") else
             "Den Stack pflegt der Betreiber des Knotens.", ""]
+    return out
+
+
+def couplings_section(rows):
+    """RFC-0136 D11: coupled destinations whose key ends within 14 days
+    (appctl.couplings_due). Said only when there is one."""
+    out = ["## Gekoppelte Destinationen", ""]
+    for r in rows:
+        left = int(r.get("days") or 0)
+        when = ("ist abgelaufen" if left < 0 else "endet heute" if left == 0 else
+                f"endet in {left} Tag{'' if left == 1 else 'en'}")
+        who = f" ({_cell(r['tenant'])})" if r.get("tenant") else ""
+        out.append(f"- {_cell(r.get('name', ''))}{who}: Schlüssel von "
+                   f"{_cell(r.get('address', ''))} {when} ({_cell((r.get('expires') or '')[:10])}).")
+    out += ["", "Neu koppeln: beim Aussteller eine neue Kopplung anfordern und das Ticket auf "
+                "der Seite „Destinationen“ bei „Neu koppeln“ einfügen; die Zuordnungen bleiben.", ""]
     return out
 
 

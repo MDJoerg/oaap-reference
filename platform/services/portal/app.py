@@ -20872,7 +20872,10 @@ def messages_routes():
 # sits on this page, for the server_admin; the host judges both again.
 
 DEST_WAIT_SECONDS = 90
-DEST_OPS = ("add", "secret", "remove", "allow", "fingerprint", "ca", "sample", "check")
+DEST_OPS = ("add", "secret", "remove", "allow", "fingerprint", "ca", "sample", "check",
+            "couple", "recouple")       # RFC-0136 §15
+COUPLE_KIND_WORDS = {"platform-key": "Plattformschlüssel", "app-client": "Abo einer App",
+                     "twin-client": "Client des Zwillings"}
 # RFC-0096 §3.3: what the host takes when a destination stores no check path
 CHECK_SAP_PATH = "/sap/bc/ui2/start_up"
 DEST_AUTH_WORDS = {"none": "keine", "basic": "Benutzer + Passwort", "bearer": "Bearer-Token",
@@ -20911,9 +20914,29 @@ def _destinations_facts(tid):
                      "bound": bound.get(name, []),
                      "allowed": bool(d.get("closed_allow")) if "closed_allow" in d else None,
                      "created": (d.get("created") or "")[:16], "by": d.get("created_by", ""),
-                     "own": d.get("author") == "tenant_admin"})
+                     "own": d.get("author") == "tenant_admin",
+                     # RFC-0136 §15: whose key, until when -- never the key
+                     "coupled": _dest_coupled_view(d)})
     may = "destinations" in ((load_tenants().get(tid) or {}).get("tenant_admin_may") or [])
     return {"rows": rows, "may": may}
+
+
+def _dest_coupled_view(d):
+    c = d.get("coupled") or {}
+    if not c:
+        return None
+    exp = str(c.get("expires") or "")
+    left = None
+    try:
+        left = int((datetime.fromisoformat(exp.replace("Z", "+00:00")).timestamp()
+                    - _time.time()) // 86400)
+    except (ValueError, TypeError):
+        pass
+    return {"kind": COUPLE_KIND_WORDS.get(c.get("kind"), c.get("kind", "")),
+            "address": c.get("address", ""), "principal": c.get("principal", ""),
+            "expires": exp[:10], "left": left, "soon": left is not None and left <= 14,
+            "pinned": bool(d.get("trust")),
+            "links": [(k, v) for k, v in sorted((c.get("links") or {}).items()) if v][:20]}
 
 
 DESTINATIONS_BODY = """
@@ -20932,10 +20955,20 @@ DESTINATIONS_BODY = """
   {% for r in f.rows %}<tr>
     <td><code>{{ r.name }}</code><br><span class="muted">{{ r.kind }}{% if r.created %} · {{ r.created }}{% endif %}{% if r.own %} · vom Mandanten{% endif %}</span></td>
     <td>{{ r.target or "—" }}</td>
-    <td>{{ r.auth }}{% if r.pin %}<br><span class="muted">gepinnt {{ r.pin }}…{% if r.claims %} · {{ r.claims }}{% endif %}</span>{% endif %}</td>
+    <td>{{ r.auth }}{% if r.pin %}<br><span class="muted">gepinnt {{ r.pin }}…{% if r.claims %} · {{ r.claims }}{% endif %}</span>{% endif %}
+      {% if r.coupled %}<br><span class="muted">gekoppelt: {{ r.coupled.kind }} von <code>{{ r.coupled.address }}</code>
+      als <code>{{ r.coupled.principal }}</code>{% if r.coupled.pinned %} · Zertifikat gepinnt{% endif %}</span>
+      <br><span class="{{ 'err' if r.coupled.soon else 'muted' }}">Schlüssel bis {{ r.coupled.expires or "?" }}{% if r.coupled.left is not none and r.coupled.left < 0 %} — abgelaufen{% elif r.coupled.soon %} — noch {{ r.coupled.left }} Tag{{ "" if r.coupled.left == 1 else "e" }}{% endif %}</span>
+      {% if r.coupled.links %}<br><span class="muted">{% for k, v in r.coupled.links %}{{ k }}: <code>{{ v }}</code>{% if not loop.last %} · {% endif %}{% endfor %}</span>{% endif %}{% endif %}</td>
     <td>{% if r.bound %}{{ r.bound | join(", ") }}{% else %}<span class="muted">nichts</span>{% endif %}</td>
     {% if admin or self_admin %}<td>{% if r.mail %}<a class="rowaction" href="/nachrichten{{ q }}">auf „Nachrichten“</a>{% elif self_admin and not r.own %}<span class="muted">vom Betreiber angelegt</span>{% else %}
-      {% if r.has_secret %}<details><summary class="rowaction">Geheimnis setzen</summary>
+      {% if r.coupled %}<details><summary class="rowaction">Neu koppeln</summary>
+        <form method="post" action="/destinationen/recouple{{ q }}">
+          <input type="hidden" name="name" value="{{ r.name }}">
+          <p><label>Neues Ticket von <code>{{ r.coupled.address }}</code><textarea name="ticket" rows="3" required placeholder="OAAP-COUPLE1.…"></textarea></label></p>
+          <button class="btn">Einlösen</button></form>
+        <p class="muted">Nur der Schlüssel wechselt; Ziel und Zuordnungen bleiben.</p></details>
+      {% elif r.has_secret %}<details><summary class="rowaction">Geheimnis setzen</summary>
         <form method="post" action="/destinationen/secret{{ q }}">
           <input type="hidden" name="name" value="{{ r.name }}">
           <p><label>Neuer Wert<input type="password" name="secret" autocomplete="new-password" required></label></p>
@@ -21055,6 +21088,25 @@ DESTINATIONS_BODY = """
 </div>
 {% endif %}
 {% if admin or self_admin %}
+<div class="card" id="kopplung">
+  <h2>Destination aus Kopplung</h2>
+  <p class="muted">Ein anderer Mandant, auf diesem oder einem anderen Knoten, hat für diesen Mandanten
+  eine Kopplung erzeugt (Plattformschlüssel, Client des Zwillings oder Abo einer App) und das Ticket
+  geschickt. Der Knoten löst es hier selbst ein: Der Schlüssel entsteht in diesem Moment beim
+  Aussteller und landet direkt bei der Plattform — niemand sieht ihn. Daraus wird eine Destination mit
+  Bearer-Token, die man einer Instanz zuordnet, etwa einem KI-Gateway als Quelle
+  (<code>destination:&lt;name&gt;/…</code>).</p>
+  <form method="post" action="/destinationen/couple{{ q }}">
+    <p><label>Name (klein, Ziffern, Bindestrich)<input name="name" required pattern="[a-z0-9][a-z0-9-]{0,38}[a-z0-9]"></label></p>
+    <p><label>Ticket<textarea name="ticket" rows="4" required placeholder="OAAP-COUPLE1.…"></textarea></label></p>
+    <p><label>Pfad unter der Adresse des Tickets (leer = die Adresse selbst)<input name="path" maxlength="200" placeholder="/twin/v1"></label></p>
+    <button class="btn">Einlösen und anlegen</button>
+  </form>
+  <p class="muted">Das Ticket gilt einmal und nur in seinem Fenster. Zeigt die Gegenseite kein öffentlich
+  vertrautes Zertifikat, trägt das Ticket ihres; dann redet die Plattform nur mit genau diesem.
+  Vor dem Ende des Schlüssels warnen Lagebild und Wochenbericht; „Neu koppeln“ nimmt dann ein neues
+  Ticket desselben Ausstellers.</p>
+</div>
 <div class="card" id="person">
   <h2>Destination mit Person durchreichen (Zertifikat)</h2>
   <p class="muted">Die App ruft das Ziel als die angemeldete Person auf: Die Plattform stellt bei jedem
@@ -21182,6 +21234,10 @@ def destinations_post(op):
         args["secret"] = (request.form.get("secret") or "")[:4096]
     elif op == "secret":
         args["secret"] = (request.form.get("secret") or "")[:4096]
+    elif op in ("couple", "recouple"):
+        args["ticket"] = (request.form.get("ticket") or "")[:16000]
+        if op == "couple":
+            args["path"] = (request.form.get("path") or "").strip()[:200]
     elif op == "remove" and not request.form.get("confirm"):
         return redirect(f"{back}{joiner}err=" + quote("Bitte „wirklich“ ankreuzen."), code=303)
     res = _queue_with_id(_uuid.uuid4().hex, "",

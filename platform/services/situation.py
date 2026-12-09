@@ -336,7 +336,8 @@ def build(inp):
     cpu_hour, cpu_week}}, plan (reboot plan) + plan_text, log (audit lines),
     words (action -> German), seen ({tid: {key: {opened, seen}}}, D7),
     campaigns ({tid: shortlinks_stats.summarize of the tenant's store},
-    RFC-0144 §4)."""
+    RFC-0144 §4), couplings ([{tenant, name, address, days}] of coupled
+    destinations whose key ends soon, RFC-0136 D11)."""
     now = int(inp.get("now") or time.time())
     tenants = inp.get("tenants") or {}
     cat = inp.get("catalogue") or {}
@@ -434,6 +435,19 @@ def build(inp):
         coming.append(entry("red" if plan.get("urgency") == "critical" else "yellow",
                             inp.get("plan_text") or f"Geplanter Neustart: {plan.get('at_local')}",
                             "", "", "/health", "reboot"))
+
+    # RFC-0136 D11: a coupled destination whose key ends -- coming, with
+    # the page where a new ticket goes in
+    for c in inp.get("couplings") or []:
+        if not isinstance(c, dict) or c.get("tenant") not in tenants:
+            continue
+        left = _int(c.get("days"))
+        text = (f"Destination {c.get('name')}: Schlüssel von {c.get('address')} "
+                + ("ist abgelaufen — neu koppeln" if left < 0 else
+                   f"endet {'heute' if left == 0 else f'in {left} Tag' + ('' if left == 1 else 'en')}"))
+        lab = tenants.get(c["tenant"], "")
+        coming.append(entry("red" if left <= 3 else "yellow", text, "", c["tenant"],
+                            "/destinationen" + (f"?tenant={lab}" if lab else ""), "coupling"))
 
     happened = happened_of(inp.get("log"), now, words)
 
