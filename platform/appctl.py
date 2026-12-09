@@ -8823,9 +8823,10 @@ def cmd_migrate_tenant_places(_args):
     missing = [f for f in want if f"://{f} {{" not in have]
     # oaap.events.bus 0.9: the sites written before carry no inbound route
     # -- the same rewrite, said once (quiet afterwards); 0.10 (RFC-0127
-    # D15): nor the clients' door /twin/v1/*
+    # D15): nor the clients' door /twin/v1/*; oaap.data.twin 0.32 §2.45:
+    # nor the browser's question before a client's call
     if have and ("handle /twin/v1/inbound/* {" not in have
-                 or "@twin_nokey not header_regexp Authorization" not in have):
+                 or "@twin_preflight method OPTIONS" not in have):
         refresh_generated_sites()
         reload_gateway()
         print("")
@@ -14342,6 +14343,19 @@ def tenant_recipe_job(req, act_tenant, role, actor):
             name = str(a.get("label") or "").strip().lower()
             ok, msg = twin_client_rate(name, tid, a.get("rate"), who=actor)
             return ok, msg, ({"client": name} if ok else {})
+        elif op == "twin-client-origins":
+            # oaap.data.twin 0.32 §2.45: the tenant admin names a client's
+            # browser origins
+            tid, _t = tenant_by_label(label.strip().lower(), include_former=False)
+            if not tid:
+                return False, f"there is no tenant '{label}'", {}
+            if role == "tenant_admin" and tid != act_tenant:
+                return False, "a tenant_admin manages their own tenant's clients only", {}
+            if role not in ("tenant_admin", "server_admin", "root"):
+                return False, "integration clients need tenant_admin or server_admin", {}
+            name = str(a.get("label") or "").strip().lower()
+            ok, msg = twin_client_origins(name, tid, a.get("origins"), who=actor)
+            return ok, msg, ({"client": name} if ok else {})
         elif op == "interfaces-gateways":
             # RFC-0147 §7: the page Schnittstellen reads the views of the
             # tenant's MCP gateways and the keys that open them
@@ -19428,19 +19442,26 @@ def _model_ensure_schema():
                 ON a.type_key = d.key AND a.tenant_id = p_tenant
              WHERE d.key = p_key AND d.origin = 'tenant:' || p_tenant
                FOR UPDATE OF d;
-            IF NOT FOUND OR r.kind NOT IN ('object_types', 'group_types') THEN
+            IF NOT FOUND OR r.kind NOT IN ('object_types', 'group_types',
+                                           'relation_types') THEN
                 RAISE EXCEPTION 'type % is not a type of tenant %', p_key, p_tenant
                     USING ERRCODE = '42501';
             END IF;
             old := r.definition::jsonb;
             new := p_definition::jsonb;
+            -- 0.1.505 (oaap.data.twin 0.32 §2.43): a relation type of the
+            -- tenant grows its annotations; from and to stay
             IF new->>'key' IS DISTINCT FROM old->>'key'
                OR new->>'on' IS DISTINCT FROM old->>'on'
+               OR new->>'from' IS DISTINCT FROM old->>'from'
+               OR new->>'to' IS DISTINCT FROM old->>'to'
                OR new->>'created_by' IS DISTINCT FROM old->>'created_by'
                OR NOT (COALESCE(old->'attributes', '[]'::jsonb)
                        <@ COALESCE(new->'attributes', '[]'::jsonb))
                OR NOT (COALESCE(old->'relations', '[]'::jsonb)
-                       <@ COALESCE(new->'relations', '[]'::jsonb)) THEN
+                       <@ COALESCE(new->'relations', '[]'::jsonb))
+               OR NOT (COALESCE(old->'annotations', '[]'::jsonb)
+                       <@ COALESCE(new->'annotations', '[]'::jsonb)) THEN
                 RAISE EXCEPTION 'the change of % is not additive', p_key
                     USING ERRCODE = '42501';
             END IF;
@@ -25473,6 +25494,46 @@ def twin_client_rate(label, tid, rate, who="root"):
     return True, f"Client „{label}“: höchstens {n} Aufrufe pro Minute (REST und MCP zusammen)."
 
 
+# oaap.data.twin 0.32 §2.45 -- the twin's ORIGIN_RE, the same words
+TWIN_ORIGIN_RE = re.compile(r"^(https://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?"
+                            r"|http://(localhost|127\.0\.0\.1))(:[0-9]{1,5})?$")
+TWIN_ORIGINS_MAX = 10
+
+
+def twin_client_origins(label, tid, raw, who="root"):
+    """oaap.data.twin 0.32 §2.45: the browser origins `client:<label>` may
+    call /twin/v1 from (CORS) -- a list, or one text with commas, spaces or
+    lines; empty takes them away. -> (ok, sentence). The twin reads the
+    file on every call."""
+    clients = load_twin_clients()
+    c = clients.get(label)
+    if not c or c.get("tenant") != tid:
+        return False, f"this tenant has no integration client '{label}'"
+    items = raw if isinstance(raw, list) else re.split(r"[\s,]+", str(raw or ""))
+    want = []
+    for o in items:
+        o = str(o).strip().rstrip("/").lower()
+        if not o:
+            continue
+        if not TWIN_ORIGIN_RE.match(o):
+            return False, (f"„{o}“ ist keine Herkunft: https://<name>[:<port>], für die "
+                           "Entwicklung auch http://localhost[:<port>] -- ohne Pfad, ohne *")
+        if o not in want:
+            want.append(o)
+    if len(want) > TWIN_ORIGINS_MAX:
+        return False, f"höchstens {TWIN_ORIGINS_MAX} Herkünfte je Client"
+    before = c.get("origins") or []
+    if want:
+        c["origins"] = want
+    else:
+        c.pop("origins", None)
+    save_twin_clients(clients)
+    audit_tenant("twin.client.origins", tid, subject=TWIN_CLIENT_PREFIX + label, who=who,
+                 detail=f"{','.join(before) or '-'} -> {','.join(want) or '-'}")
+    return True, (f"Client „{label}“: Aufrufe aus dem Browser von {', '.join(want)}."
+                  if want else f"Client „{label}“: keine Aufrufe aus dem Browser.")
+
+
 # RFC-0147 §7: the page Schnittstellen shows the views of the tenant's MCP
 # gateways and the keys that open them. The portal cannot call a setup door
 # (the setup key stays on the host), so a job reads them and leaves a
@@ -25804,7 +25865,10 @@ def twin_erase_cli(args, who):
     doc = _twin_erase_call(req)
     if doc.get("error"):
         die(doc["error"])
-    if not doc.get("object"):
+    # the preview answers 'object', the erasure 'objects' (twin_erase.erase)
+    # -- 0.1.504 asked every answer for 'object' and called a done erasure
+    # "no answer" (found measuring 0.1.505 on oaap-test)
+    if not doc.get("object") and not isinstance(doc.get("objects"), int):
         die("the twin gave no answer to the erasure -- see 'docker logs oaap-twin-1'")
     if args.confirm is None:
         rows = doc.get("rows") or {}
@@ -27634,8 +27698,19 @@ def _portal_site_body():
     # the session's way and send the program to the login form (303) --
     # measured from outside 2026-11-24. A program reads a status code.
     lines.append("\thandle /twin/v1/* {")
+    # oaap.data.twin 0.32 §2.45: a browser asks first (OPTIONS, no key) --
+    # the twin answers CORS for an origin some client of this node names;
+    # identity is not asked. Disjoint from @twin_nokey (not OPTIONS there).
+    lines.append("\t\t@twin_preflight method OPTIONS")
+    lines.append("\t\thandle @twin_preflight {")
+    lines += strip_identity("\t\t\t")
+    lines.append("\t\t\treverse_proxy twin:8000")
+    lines.append("\t\t}")
     # no bearer at all (none, or Basic): a session counts nothing here
-    lines.append("\t\t@twin_nokey not header_regexp Authorization (?i)^bearer\\s")
+    lines.append("\t\t@twin_nokey {")
+    lines.append("\t\t\tnot header_regexp Authorization (?i)^bearer\\s")
+    lines.append("\t\t\tnot method OPTIONS")
+    lines.append("\t\t}")
     lines.append("\t\thandle @twin_nokey {")
     lines.append('\t\t\theader Content-Type "application/json"')
     lines.append('\t\t\theader WWW-Authenticate "Bearer"')

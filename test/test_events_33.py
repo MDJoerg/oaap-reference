@@ -193,7 +193,8 @@ if ac is not None:
        f"\t\t\trequest_header {ac.TWIN_DOOR_HEADER} external" in blk, blk)
     i_nk = blk.index("\t\thandle @twin_nokey {")
     ok("... ohne Schluessel 401 vor identity, nicht die Anmeldeseite (gemessen: 303)",
-       "\t\t@twin_nokey not header_regexp Authorization (?i)^bearer\\s" in blk
+       "\t\t\tnot header_regexp Authorization (?i)^bearer\\s" in blk
+       and "\t\t\tnot method OPTIONS" in blk
        and any(x.strip().startswith("respond ") and x.rstrip().endswith(" 401") for x in blk)
        and i_nk < blk.index("\t\t\tforward_auth identity:8000 {"), blk)
     ok("... die Apps-Wege /twin/objects bleiben aussen zu", not any("handle /twin/* {" in x for x in body))
@@ -203,7 +204,14 @@ if ac is not None:
     import inspect as _ins
     mig = _ins.getsource(ac.cmd_migrate_tenant_places)
     ok("Update: schon geschriebene externe Seiten ohne /twin/v1/* werden einmal neu geschrieben",
-       '"@twin_nokey not header_regexp Authorization" not in have' in mig and "refresh_generated_sites()" in mig)
+       '"@twin_preflight method OPTIONS" not in have' in mig and "refresh_generated_sites()" in mig)
+    i_pf = blk.index("\t\thandle @twin_preflight {")
+    ok("0.32 §2.45: die Vorabfrage des Browsers geht ohne identity zum Zwilling, vor dem 401",
+       "\t\t@twin_preflight method OPTIONS" in blk and i_pf < i_nk
+       and blk.index("\t\t\trequest_header -X-OAAP-User", i_pf) < i_nk
+       and blk.index("\t\t\treverse_proxy twin:8000", i_pf) < i_nk, blk)
+    ok("0.32 §2.45: an der Knotenadresse dieselbe Vorabfrage",
+       "@twin_v1_preflight {" in caddy and "method OPTIONS" in caddy)
 
 print()
 print("all stage-3.3 checks passed" if not fails else f"{fails} check(s) FAILED")

@@ -897,7 +897,8 @@ _V1_WRITE_PATHS = {
         "Register types of the tenant (needs 'models')",
         "{object_type?: {key, title, semantic_id?, status?}, on?: <type>, groups: [{key, "
         "title, semantic_id?, attributes: [{key, title, value_type, values?, unit?, periodic?, "
-        "personal?, semantic_id?}], relations: [{key, title, to, semantic_id?}]}]} -- the "
+        "personal?, semantic_id?}], relations: [{key, title, to, title_inverse?, semantic_id?, "
+        "annotations?: [<attribute key> | {key, value_type, ...}]}]}]} -- the "
         "object type becomes t.<tenant>.<key>; a semantic_id is an IRI, an IRDI or "
         "oaap-aas:<Submodel>/<major>/<minor>[/<Element>]; "
         "attribute, relation and group keys are reused when registered with the same "
@@ -931,8 +932,19 @@ _V1_WRITE_PATHS = {
                               "404": {"description": "none, or its type declares no status"}}}},
     "/batch": {"post": _w(
         "Several writes in one transaction, all or nothing",
-        "{id, operations: [{op: upsert|group|period|retire|status, ...}]} -- the same id again "
-        "answers the first run and writes nothing ('replayed': true)")},
+        "{id, dry_run?, operations: [{op: upsert|group|period|retire|status, if_match?, "
+        "if_none_match? (upsert, '*'), ...}]} -- the same id again answers the first run and "
+        "writes nothing ('replayed': true); if_match is the version its object must be at "
+        "(412 for the whole batch, naming the operation); dry_run: true tries every "
+        "operation, answers {dry_run, ok, results, refused: [{operation, error, code}]} and "
+        "keeps nothing, not even the id",
+        codes={"200": {"description": "{id, results, replayed} -- or, with dry_run, "
+                                      "{id, dry_run, ok, results, refused}"},
+               "400": {"description": "a request to fix, with a sentence naming the operation"},
+               "403": {"description": "not this client's to write"},
+               "409": {"description": "in the way: retired, overlapping, registered otherwise"},
+               "412": {"description": "an operation's if_match/if_none_match did not hold: "
+                                      "{error, operation, version}"}})},
     "/webhooks": {
         "post": _w("Register a webhook", "{url (https), types?, kinds?, own?} -- the answer "
                    "carries the secret once; every POST is signed X-OAAP-Signature: "
@@ -1331,26 +1343,40 @@ def model_doc(reg, readable, share=None):
         td = reg["object"].get(t) or {}
         d = {"key": t, "title": td.get("title") or t}
         types.append(_semantic(d, td))
-    groups = {}
+    def attr(ak):
+        a = reg["attribute"].get(ak)
+        if a is None or ak in personal:
+            return None
+        return _semantic({k: a[k] for k in ("title", "value_type", "values", "unit",
+                                            "periodic", "personal") if k in a}
+                         | {"key": ak}, a)
+
+    groups, carried = {}, {}
     for gk, g in sorted(reg["group"].items()):
         if (only is not None and gk not in only) or (g.get("on") and g["on"] not in readable):
             continue
-        attrs = []
-        for ak in g.get("attributes") or []:
-            a = reg["attribute"].get(ak)
-            if a is None or ak in personal:
-                continue
-            attrs.append(_semantic({k: a[k] for k in ("title", "value_type", "values", "unit",
-                                                      "periodic", "personal") if k in a}
-                                   | {"key": ak}, a))
         groups[gk] = _semantic({"title": g.get("title") or gk, "on": g.get("on"),
-                                "attributes": attrs}, g)
+                                "attributes": [x for x in map(attr, g.get("attributes") or [])
+                                               if x is not None]}, g)
+        for rk in g.get("relations") or []:
+            carried.setdefault(rk, []).append(gk)
     rels = {}
     for rk, r in sorted(reg["relation"].items()):
         if any(r.get(e) and r[e] not in readable for e in ("from", "to")):
             continue
-        rels[rk] = _semantic({"title": r.get("title") or rk, "from": r.get("from"),
-                              "to": r.get("to")}, r)
+        d = {"title": r.get("title") or rk, "from": r.get("from"), "to": r.get("to")}
+        # 0.32 §2.43: what a modelling tool needs to draw an edge -- its
+        # inverse title, the values it carries, the groups that list it
+        # (on the relation, never on the group: a share's replica reads
+        # groups[*] as it is, twin_share_in)
+        if r.get("title_inverse"):
+            d["title_inverse"] = r["title_inverse"]
+        ann = [x for x in map(attr, [k for k in r.get("annotations") or []
+                                     if isinstance(k, str)]) if x is not None]
+        if ann:
+            d["annotations"] = ann
+        d["groups"] = carried.get(rk, [])
+        rels[rk] = _semantic(d, r)
     out = {"types": types, "groups": groups, "relations": rels}
     if share is not None:
         # RFC-0145 §6 (stage 3): the personal attributes that leave, each
@@ -1412,6 +1438,69 @@ def _count(user, face, operation, status, sentence=None):
     tenant = _client_tenant(user)
     if tenant:
         cu.count(tenant, user, face, operation, status, sentence, connect=get_conn)
+
+
+# ------------------------------------------------------------ browsers (0.32 §2.45)
+# The same shape appctl.TWIN_ORIGIN_RE writes: https with a host, or plain
+# http only for a developer's own machine; no path, no wildcard.
+ORIGIN_RE = re.compile(r"^(https://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?"
+                       r"|http://(localhost|127\.0\.0\.1))(:[0-9]{1,5})?$")
+CORS_METHODS = "GET, POST, PUT, OPTIONS"
+CORS_HEADERS = "Authorization, Content-Type, If-Match, If-None-Match"
+CORS_EXPOSE = "ETag, Retry-After"
+
+
+def client_origins(record):
+    """The browser origins a client's record names, as the host wrote them
+    (anything else is ignored -- never a wildcard)."""
+    raw = (record or {}).get("origins")
+    return [o for o in raw if isinstance(o, str) and ORIGIN_RE.match(o)] \
+        if isinstance(raw, list) else []
+
+
+def _cors_door(path):
+    return path.startswith("/twin/v1/") and not path.startswith("/twin/v1/inbound/")
+
+
+@app.before_request
+def _cors_question():
+    """A browser's question before a client's call (OPTIONS, no key; the
+    gateway strips every identity header): yes for an origin some client of
+    this node names, else 403 without a CORS header. It decides nothing
+    else -- the call takes the key (oaap.data.twin 0.32 §2.45)."""
+    if request.method != "OPTIONS" or not _cors_door(request.path):
+        return None
+    origin = request.headers.get("Origin", "")
+    clients = (_load_json(CLIENTS_FILE, {}).get("clients") or {}).values()
+    if not origin or not any(isinstance(c, dict) and origin in client_origins(c)
+                             for c in clients):
+        return jsonify({"error": "no integration client of this node names this origin -- the "
+                                 "tenant admin gives a client its origins on the page "
+                                 "Integration (oaap.data.twin 0.32 §2.45)"}), 403
+    resp = app.response_class(status=204)
+    resp.headers["Access-Control-Allow-Origin"] = origin
+    resp.headers["Access-Control-Allow-Methods"] = CORS_METHODS
+    resp.headers["Access-Control-Allow-Headers"] = CORS_HEADERS
+    resp.headers["Access-Control-Max-Age"] = "600"
+    resp.headers["Vary"] = "Origin"
+    return resp
+
+
+@app.after_request
+def _cors_answer(resp):
+    """A client's call from a page: the answer is shown to the page only
+    when the calling client names its origin (§2.45). Never credentials:
+    the key travels in Authorization."""
+    origin = request.headers.get("Origin")
+    if (not origin or request.method == "OPTIONS" or request.environ.get(INNER)
+            or not _cors_door(request.path)):
+        return resp
+    resp.headers.add("Vary", "Origin")
+    user = request.headers.get("X-OAAP-User", "")
+    if is_client(user) and origin in client_origins(_client_record(user[len(CLIENT_PREFIX):])):
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        resp.headers["Access-Control-Expose-Headers"] = CORS_EXPOSE
+    return resp
 
 
 @app.after_request
@@ -1624,7 +1713,8 @@ def v1_write(fn, apps=False):
                 door = tsy.Door(conn, tenant_id, name, origin, _bindings(conn, name))
                 return fn(door, *a, **k)
         except Precondition as e:
-            resp = jsonify({"error": str(e), "version": e.version})
+            resp = jsonify({"error": str(e), "version": e.version}
+                           | ({"operation": e.operation} if e.operation else {}))
             if e.version is not None:
                 resp.headers["ETag"] = f'"{e.version}"'
             return resp, 412
@@ -1642,12 +1732,8 @@ def v1_write_app(fn):
     return v1_write(fn, apps=True)
 
 
-class Precondition(tw.Refused):
-    """412 -- the object is not at the version the caller wrote against
-    (oaap.data.twin 0.31 §2.41)."""
-    def __init__(self, msg, version):
-        super().__init__(msg, 412)
-        self.version = version
+# 412 -- one class for the headers and a batch's operations (0.32 §2.44)
+Precondition = tsy.Precondition
 
 
 def _etags(raw):
@@ -1671,14 +1757,7 @@ def _if_match(door, oid):
     raw = request.headers.get("If-Match")
     if raw is None:
         return
-    want = _etags(raw)
-    with door.conn.cursor() as cur:
-        cur.execute("SELECT 1 FROM objects WHERE id = %s FOR UPDATE", (oid,))
-    now_v = tw.object_version(door.conn, oid)
-    if want != "*" and now_v not in want:
-        raise Precondition(f"the object changed -- it is at version {now_v}, not "
-                           + ", ".join(str(v) for v in sorted(want))
-                           + "; read it again and decide", now_v)
+    door.hold(oid, _etags(raw))
 
 
 def _written(door, oid, out, code=200):
@@ -1715,20 +1794,12 @@ def v1_create_types(door):
 @app.put("/twin/v1/objects/by-key/<path:key>")
 @v1_write_app
 def v1_upsert(door, key):
-    have = tw.find_by_source_key(door.conn, door.origin, tsy.source_key(key))
     none_match = request.headers.get("If-None-Match")
-    if none_match is not None:
-        if _etags(none_match) != "*":
-            raise tw.Refused("If-None-Match takes only * here (create only)", 400)
-        if have is not None:
-            raise Precondition(f"the key '{key}' already names an object -- If-None-Match: * "
-                               "creates only", tw.object_version(door.conn, have))
-    if request.headers.get("If-Match") is not None:
-        if have is None:
-            raise Precondition(f"no object has the key '{key}' yet -- If-Match needs one",
-                               None)
-        _if_match(door, have)
-    res = door.upsert(key, _body())
+    match = request.headers.get("If-Match")
+    res = door.upsert_guarded(key, _body(),
+                              if_match=_etags(match) if match is not None else None,
+                              if_none_match=(_etags(none_match) if none_match is not None
+                                             else None))
     return _written(door, tr.obj_id(res["id"]), res, 201 if res["created"] else 200)
 
 
@@ -1788,7 +1859,7 @@ def v1_set_status(door, oid):
 @v1_write_app
 def v1_batch(door):
     b = _body()
-    return jsonify(door.batch(b.get("id"), b.get("operations")))
+    return jsonify(door.batch(b.get("id"), b.get("operations"), b.get("dry_run") or False))
 
 
 @app.post("/twin/v1/webhooks")

@@ -6935,7 +6935,11 @@ Mandanten anlegen (RFC-0120). Die Beschreibung der Tür liefert <code>/twin/v1/o
 {% if c.usage and c.usage.last_refusal %}<br><span class="muted" title="{{ c.usage.last_refusal.operation }}">zuletzt abgewiesen {{ c.usage.last_refusal.at[:16]|replace('T', ' ') }}: {{ c.usage.last_refusal.sentence }}</span>{% endif %}</td>
 <td><form method="post" action="/zugaenge/integration/{{ c.label }}/grenze" style="display:inline;white-space:nowrap">
 <input name="rate" value="{{ c.rate }}" size="4" aria-label="Aufrufe pro Minute"> / Min.
-<button class="rowaction">Setzen</button></form>{% if c.usage and c.usage.limited %}<br><span class="muted">{{ c.usage.limited }} × an der Grenze</span>{% endif %}</td>
+<button class="rowaction">Setzen</button></form>{% if c.usage and c.usage.limited %}<br><span class="muted">{{ c.usage.limited }} × an der Grenze</span>{% endif %}
+<form method="post" action="/zugaenge/integration/{{ c.label }}/herkunft" style="margin-top:.4em;white-space:nowrap"
+title="Webseiten, von denen ein Browser diesen Client aufrufen darf (CORS). Leer: keine.">
+<input name="origins" value="{{ c.origins|join(' ') }}" size="22" placeholder="Browser: https://…" aria-label="Herkünfte für Aufrufe aus dem Browser">
+<button class="rowaction">Setzen</button></form></td>
 <td><form method="post" action="/zugaenge/integration/{{ c.label }}/schluessel" style="display:inline">
 <input name="days" value="90" size="3"> Tage, einlösbar
 <select name="window">{% for m, t in windows %}<option value="{{ m }}"{% if m == 1440 %} selected{% endif %}>{{ t }}</option>{% endfor %}</select>
@@ -7109,6 +7113,7 @@ def _integration_clients(tid):
                     "writes": c.get("writes") or [], "models": c.get("models") is True,
                     "events": c.get("events") is True,
                     "rate": c.get("rate") or TWIN_RATE_DEFAULT,
+                    "origins": [o for o in c.get("origins") or [] if isinstance(o, str)],
                     "client_keys": [k for k in keys if k["principal"] == "client:" + label
                              and str(k.get("expires") or "") > now]})
     return out
@@ -8161,6 +8166,25 @@ def integration_rate(name):
     jid = management_api.enqueue(tid, role, "twin-client-rate",
                                  {"tenant": label, "label": name,
                                   "rate": (request.form.get("rate") or "").strip()[:5]},
+                                 action="tenant-recipe")
+    return redirect(f"/zugaenge/integration?job={jid}")
+
+
+@app.post("/zugaenge/integration/<name>/herkunft")
+def integration_origins(name):
+    """oaap.data.twin 0.32 §2.45: the browser origins a client may call the
+    door from (a job -- the host keeps the record the twin reads)."""
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    tid, label, role = sc
+    if not CLIENT_LABEL_RE.match(name or ""):
+        return "Unbekannter Client.", 404
+    jid = management_api.enqueue(tid, role, "twin-client-origins",
+                                 {"tenant": label, "label": name,
+                                  "origins": (request.form.get("origins") or "").strip()[:1200]},
                                  action="tenant-recipe")
     return redirect(f"/zugaenge/integration?job={jid}")
 

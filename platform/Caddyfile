@@ -216,13 +216,33 @@
 	}
 
 	handle /twin/* {
-		forward_auth identity:8000 {
-			uri /verify?roles=user&instance=oaap.twin
-			copy_headers X-OAAP-User X-OAAP-Roles X-OAAP-User-Id X-OAAP-Display-Name X-OAAP-Email X-OAAP-User-Assertion X-OAAP-User-Idp
-			header_up -Connection
-			header_up -Upgrade
+		# oaap.data.twin 0.32 §2.45: a browser asks first (OPTIONS, no
+		# key) before a client's call -- the twin answers CORS for an
+		# origin some client of this node names; identity is not asked,
+		# every identity header stripped. The call itself takes the key.
+		@twin_v1_preflight {
+			path /twin/v1/*
+			method OPTIONS
 		}
-		reverse_proxy twin:8000
+		handle @twin_v1_preflight {
+			request_header -X-OAAP-User
+			request_header -X-OAAP-Roles
+			request_header -X-OAAP-User-Id
+			request_header -X-OAAP-Display-Name
+			request_header -X-OAAP-Email
+			request_header -X-OAAP-User-Assertion
+			request_header -X-OAAP-User-Idp
+			reverse_proxy twin:8000
+		}
+		handle {
+			forward_auth identity:8000 {
+				uri /verify?roles=user&instance=oaap.twin
+				copy_headers X-OAAP-User X-OAAP-Roles X-OAAP-User-Id X-OAAP-Display-Name X-OAAP-Email X-OAAP-User-Assertion X-OAAP-User-Idp
+				header_up -Connection
+				header_up -Upgrade
+			}
+			reverse_proxy twin:8000
+		}
 	}
 
 	# Business authorization (oaap.core.authorization 0.1, RFC-0045): an

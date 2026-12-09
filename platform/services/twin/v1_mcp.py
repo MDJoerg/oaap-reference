@@ -181,9 +181,13 @@ WRITE_TOOLS = [
     _tool("twin_batch", "Write a batch",
           "Several writes, all or nothing, under an 'id': the same id again answers the first "
           "result and writes nothing. Each operation is {op: upsert|group|period|status, ...} "
-          "with the fields of the single tool and 'object' (id) or 'key'; at most 500.",
+          "with the fields of the single tool and 'object' (id) or 'key'; at most 500. "
+          "An operation may carry 'if_match' (the version its object must be at) and an upsert "
+          "'if_none_match': '*'. With dry_run: true every operation is tried, every refusal "
+          "named, and nothing is kept.",
           {"id": {"type": "string", "description": "the batch's id, 1..100 of [A-Za-z0-9._:-]"},
-           "operations": {"type": "array", "items": {"type": "object"}}},
+           "operations": {"type": "array", "items": {"type": "object"}},
+           "dry_run": {"type": "boolean", "description": "try only: nothing is written"}},
           required=("id", "operations"), writes=True),
 ]
 WRITE_NAMES = {t["name"] for t in WRITE_TOOLS}
@@ -367,7 +371,10 @@ def write_for(name, args, oid):
         ops = args.get("operations")
         if not isinstance(ops, list) or not ops:
             raise Wrong("'operations' is a list of at least one operation")
-        return "POST", "/twin/v1/batch", {"id": bid, "operations": ops}
+        body = {"id": bid, "operations": ops}
+        if args.get("dry_run") is True:
+            body["dry_run"] = True          # oaap.data.twin 0.32 §2.44
+        return "POST", "/twin/v1/batch", body
     path = "/twin/v1/objects/" + quote(str(oid), safe=":")
     if name == "twin_set_group":
         attrs = args.get("attributes")

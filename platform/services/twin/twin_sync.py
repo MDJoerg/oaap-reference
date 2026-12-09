@@ -217,6 +217,62 @@ def _same_meaning(old, new, fields):
     return all(old.get(f) == new.get(f) for f in fields)
 
 
+ANNOTATIONS_MAX = 20
+
+
+def _ensure_attribute(conn, tenant_id, d, created, reused):
+    """Register the attribute type `d` or reuse the one registered under its
+    key with the same meaning (§2.23) -- 409 when it means something else.
+    Returns its key."""
+    row, old = _type_row(conn, d["key"])
+    if row is None:
+        _register(conn, tenant_id, "attribute_types", d["key"], d)
+        created.append(d["key"])
+    elif row["kind"] != "attribute_types" or not _same_meaning(old, d, _ATTR_MEANING):
+        _refuse(f"attribute '{d['key']}' is already registered as "
+                f"{old.get('value_type') or row['kind']} -- pick another key, or the "
+                "same meaning", 409)
+    else:
+        _keeps_semantic(old, d.get("semantic_id"), f"attribute '{d['key']}'")
+        _activate(conn, tenant_id, d["key"])
+        reused.append(d["key"])
+    return d["key"]
+
+
+def _annotation_keys(conn, tenant_id, principal, r, created, reused):
+    """The annotation keys of a relation entry (oaap.data.twin 0.32 §2.43):
+    each an attribute key already registered or an attribute entry,
+    registered or reused like a group's attribute but attached to no group;
+    never a periodic one (a relation carries one value per key)."""
+    raw = r.get("annotations")
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > ANNOTATIONS_MAX:
+        _refuse(f"relation '{r['key']}': 'annotations' is a list of at most {ANNOTATIONS_MAX} "
+                "attribute keys or attribute entries {key, value_type, ...}")
+    keys = []
+    for a in raw:
+        if isinstance(a, dict):
+            d = _attr_definition(a, principal)
+            if d.get("periodic"):
+                _refuse(f"relation '{r['key']}': annotation '{d['key']}' is periodic -- a "
+                        "relation carries one value per key")
+            k = _ensure_attribute(conn, tenant_id, d, created, reused)
+        else:
+            k = str(a or "")
+            row, old = _type_row(conn, k)
+            if row is None or row["kind"] != "attribute_types":
+                _refuse(f"relation '{r['key']}': annotation '{k}' is no registered attribute -- "
+                        "name one, or give its entry {key, value_type, ...}", 404)
+            if old.get("periodic"):
+                _refuse(f"relation '{r['key']}': annotation '{k}' is periodic -- a relation "
+                        "carries one value per key")
+            _activate(conn, tenant_id, k)
+        if k not in keys:
+            keys.append(k)
+    return keys
+
+
 def create_types(conn, tenant_id, label, principal, body, may_write):
     """Register (or find) an object type of this tenant with its groups, or
     groups on an object type the caller may write (`may_write(type_key)`).
@@ -294,20 +350,8 @@ def create_types(conn, tenant_id, label, principal, body, may_write):
                     "looks like 'namespace.name' (lowercase)")
         attr_keys, rel_keys = [], []
         for a in g.get("attributes") or []:
-            d = _attr_definition(a, principal)
-            row, old = _type_row(conn, d["key"])
-            if row is None:
-                _register(conn, tenant_id, "attribute_types", d["key"], d)
-                created.append(d["key"])
-            elif row["kind"] != "attribute_types" or not _same_meaning(old, d, _ATTR_MEANING):
-                _refuse(f"attribute '{d['key']}' is already registered as "
-                        f"{old.get('value_type') or row['kind']} -- pick another key, or the "
-                        "same meaning", 409)
-            else:
-                _keeps_semantic(old, d.get("semantic_id"), f"attribute '{d['key']}'")
-                _activate(conn, tenant_id, d["key"])
-                reused.append(d["key"])
-            attr_keys.append(d["key"])
+            attr_keys.append(_ensure_attribute(conn, tenant_id, _attr_definition(a, principal),
+                                               created, reused))
         for r in g.get("relations") or []:
             if not isinstance(r, dict) or not MODEL_KEY_RE.match(str(r.get("key") or "")):
                 _refuse("every relation is an object {key, to, title?} with a key "
@@ -325,6 +369,9 @@ def create_types(conn, tenant_id, label, principal, body, may_write):
             sid = _semantic_id(r, f"relation '{r['key']}'")
             if sid:
                 d["semantic_id"] = sid
+            ann = _annotation_keys(conn, tenant_id, principal, r, created, reused)
+            if ann:
+                d["annotations"] = ann
             row, old = _type_row(conn, d["key"])
             if row is None:
                 _register(conn, tenant_id, "relation_types", d["key"], d)
@@ -334,8 +381,21 @@ def create_types(conn, tenant_id, label, principal, body, may_write):
                         f"'{old.get('from')}' to '{old.get('to')}' -- pick another key", 409)
             else:
                 _keeps_semantic(old, d.get("semantic_id"), f"relation '{d['key']}'")
+                more = [k for k in ann if k not in (old.get("annotations") or [])]
+                if more:
+                    # 0.32 §2.43: annotations grow on an own relation type only
+                    if row["origin"] != f"tenant:{tenant_id}" \
+                            or old.get("created_by") != principal:
+                        _refuse(f"relation '{d['key']}' was made by "
+                                f"{old.get('created_by') or row['origin']} and declares no "
+                                "annotation " + ", ".join(f"'{k}'" for k in more)
+                                + f" -- '{principal}' may not add one", 403)
+                    _replace(conn, tenant_id, d["key"],
+                             dict(old, annotations=(old.get("annotations") or []) + more))
+                    created.append(f"{d['key']} (+{', '.join(more)})")
+                else:
+                    reused.append(d["key"])
                 _activate(conn, tenant_id, d["key"])
-                reused.append(d["key"])
             rel_keys.append(d["key"])
         gkey = g["key"]
         row, old = _type_row(conn, gkey)
@@ -394,6 +454,36 @@ def _object(conn, oid):
     with conn.cursor() as cur:
         cur.execute("SELECT id, type_key, title, owner_origin FROM objects WHERE id = %s", (oid,))
         return cur.fetchone()
+
+
+class Precondition(tw.Refused):
+    """412 -- the object is not at the version the caller wrote against
+    (oaap.data.twin 0.31 §2.41); in a batch it names its operation."""
+    def __init__(self, msg, version, operation=None):
+        super().__init__(msg, 412)
+        self.version = version
+        self.operation = operation
+
+
+def wanted(raw):
+    """A batch operation's `if_match` (0.32 §2.44): None, '*', or the set
+    of versions -- a number as ETag gives it (quotes or not), or a list."""
+    if raw is None:
+        return None
+    if raw == "*":
+        return "*"
+    out = set()
+    for v in (raw if isinstance(raw, list) else [raw]):
+        if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+            out.add(v)
+        elif isinstance(v, str) and v.strip().strip('"').isdigit():
+            out.add(int(v.strip().strip('"')))
+        else:
+            _refuse(f"'if_match' is a version as ETag gives it (e.g. 1234), a list of them, or "
+                    f"\"*\" -- not {json.dumps(v)}")
+    if not out:
+        _refuse("'if_match' names at least one version, or \"*\"")
+    return out
 
 
 # the mark appctl puts on a binding the tenant granted per instance
@@ -596,10 +686,44 @@ class Door:
         tw.record_event(self.conn, "object.retired", oid, "", self.origin)
         return {"id": tr.urn(oid), "retired": tv.iso(when), "written": True}
 
+    # -- versions (oaap.data.twin 0.31 §2.41, 0.32 §2.44: one rule for the
+    #    headers and for a batch's operations)
+    def hold(self, oid, want):
+        """Lock the object's row and hold the write to the versions `want`
+        names ('*' or a set of ints) -- Precondition (412) when it moved."""
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM objects WHERE id = %s FOR UPDATE", (oid,))
+        now_v = tw.object_version(self.conn, oid)
+        if want != "*" and now_v not in want:
+            raise Precondition(f"the object changed -- it is at version {now_v}, not "
+                               + ", ".join(str(v) for v in sorted(want))
+                               + "; read it again and decide", now_v)
+
+    def upsert_guarded(self, key, body, if_match=None, if_none_match=None):
+        """The upsert with If-Match / If-None-Match: * (already parsed)."""
+        have = tw.find_by_source_key(self.conn, self.origin, source_key(key))
+        if if_none_match is not None:
+            if if_none_match != "*":
+                _refuse("If-None-Match takes only * here (create only)")
+            if have is not None:
+                raise Precondition(f"the key '{key}' already names an object -- "
+                                   "If-None-Match: * creates only",
+                                   tw.object_version(self.conn, have))
+        if if_match is not None:
+            if have is None:
+                raise Precondition(f"no object has the key '{key}' yet -- If-Match needs one",
+                                   None)
+            self.hold(have, if_match)
+        return self.upsert(key, body)
+
     # -- batch
-    def batch(self, batch_id, ops):
+    def batch(self, batch_id, ops, dry_run=False):
         """All or nothing, under an id: the same id again answers the first
-        run's result and writes nothing ('replayed': true)."""
+        run's result and writes nothing ('replayed': true). A dry run
+        (0.32 §2.44) tries every operation, names every refusal and keeps
+        nothing -- not even its id."""
+        if dry_run not in (True, False, None):
+            _refuse("'dry_run' is true or false")
         if not isinstance(batch_id, str) or not BATCH_ID_RE.match(batch_id):
             _refuse("'id' names the batch: 1..100 of [A-Za-z0-9._:-] -- the same id again "
                     "writes nothing")
@@ -615,10 +739,15 @@ class Door:
             done = cur.fetchone()
         if done:
             return dict(tv.defn(done["result"]), replayed=True)
+        if dry_run:
+            return self._dry_run(batch_id, ops)
         results = []
         for i, op in enumerate(ops, 1):
             try:
                 results.append(self._op(op))
+            except Precondition as e:
+                raise Precondition(f"operation {i}: {e} -- nothing of this batch was written",
+                                   e.version, operation=i)
             except tw.Refused as e:
                 raise tw.Refused(f"operation {i}: {e} -- nothing of this batch was written",
                                  e.code)
@@ -628,17 +757,53 @@ class Door:
                         (self.principal, batch_id, json.dumps(result)))
         return dict(result, replayed=False)
 
+    def _dry_run(self, batch_id, ops):
+        """Every operation in a savepoint of its own, a refused one rolled
+        back to it and named, the next one run on; at the end the whole
+        batch rolled back (§2.44). The caller's transaction commits nothing
+        of it."""
+        results, refused = [], []
+        with self.conn.cursor() as cur:
+            cur.execute("SAVEPOINT oaap_dry_run")
+            try:
+                for i, op in enumerate(ops, 1):
+                    cur.execute("SAVEPOINT oaap_dry_op")
+                    try:
+                        results.append(self._op(op))
+                        cur.execute("RELEASE SAVEPOINT oaap_dry_op")
+                    except (tw.Refused, tr.Bad, tv.Wrong) as e:
+                        cur.execute("ROLLBACK TO SAVEPOINT oaap_dry_op")
+                        cur.execute("RELEASE SAVEPOINT oaap_dry_op")
+                        results.append({"op": op.get("op") if isinstance(op, dict) else None,
+                                        "refused": True})
+                        line = {"operation": i, "error": str(e),
+                                "code": getattr(e, "code", 400)}
+                        if isinstance(e, Precondition) and e.version is not None:
+                            line["version"] = e.version
+                        refused.append(line)
+            finally:
+                cur.execute("ROLLBACK TO SAVEPOINT oaap_dry_run")
+                cur.execute("RELEASE SAVEPOINT oaap_dry_run")
+        return {"id": batch_id, "dry_run": True, "ok": not refused, "results": results,
+                "refused": refused}
+
     def _op(self, op):
         if not isinstance(op, dict):
             _refuse("every operation is an object {op, ...}")
         kind = op.get("op")
         if kind == "upsert":
-            return dict(self.upsert(op.get("key"), op), op="upsert")
+            if op.get("if_none_match") is not None and op["if_none_match"] != "*":
+                _refuse("op 'upsert': 'if_none_match' takes only \"*\" (create only)")
+            return dict(self.upsert_guarded(op.get("key"), op, wanted(op.get("if_match")),
+                                            op.get("if_none_match")), op="upsert")
         if kind not in ("group", "period", "retire", "status"):
             _refuse(f"op is one of upsert, group, period, retire, status -- not '{kind}'")
         if not op.get("object") and op.get("key") is None:
             _refuse(f"op '{kind}' names its object: 'object' (id) or 'key' (this client's key)")
         oid, o = self.resolve(op.get("object"), key=op.get("key"))
+        want = wanted(op.get("if_match"))
+        if want is not None:
+            self.hold(oid, want)
         if kind == "retire":
             return dict(self.retire(oid, o, op.get("reason") or ""), op="retire")
         if kind == "status":
