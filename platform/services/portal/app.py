@@ -50,6 +50,7 @@ import nav_view
 import gates_view
 # RFC-0147 §2: a gate's OpenAPI from its field list (shared with identity)
 import gate_openapi
+import app_apis  # RFC-0147 §11
 import interfaces_view
 import coupling  # noqa: E402  (RFC-0136, beside app.py in the image)
 import qr  # noqa: E402  (RFC-0136 F6: the browser link as a QR code)
@@ -7479,6 +7480,20 @@ unten sind ohne Anmeldung offen. Verwaltet wird jedes Angebot auf seiner eigenen
 </div>
 
 <div class="card">
+<h2>Apps</h2>
+<p class="muted">Apps, die ihre eigene Schnittstelle anbieten. Ein Abo erreicht nur deren Pfade, nie
+die Seiten der App (RFC-0147 §11).</p>
+{% if apps %}
+<table><tr><th>Instanz</th><th>Eingänge</th><th>Abos</th><th>Nutzung (30 Tage)</th></tr>
+{% for a in apps %}<tr><td><a href="/interfaces/app/{{ a.instance }}"><strong>{{ a.instance }}</strong></a>{% if a.app %} <span class="muted">({{ a.app }})</span>{% endif %}</td>
+<td>{% for x in a.apis %}<code>{{ x.path }}</code> {{ x.title }}<br>{% endfor %}{% if a.mcp %}<code>{{ a.mcp }}</code> MCP{% endif %}</td>
+<td>{{ a.clients }} Abo(s) · {{ a["keys"] }} Schlüssel</td>
+<td>{% if a.passed or a.refused or a.limited %}{{ a.passed }} durchgelassen{% if a.refused %} · abgewiesen {{ a.refused }}{% endif %}{% if a.limited %} · gebremst {{ a.limited }}{% endif %}{% else %}<span class="muted">keine</span>{% endif %}</td></tr>
+{% endfor %}</table>
+{% else %}<p class="muted">Keine App dieses Mandanten bietet eine eigene Schnittstelle an.</p>{% endif %}
+</div>
+
+<div class="card">
 <h2>MCP-Gateway</h2>
 <p class="muted">Ein MCP-Gateway bündelt Werkzeuge mehrerer Server zu <strong>Sichten</strong>; ein
 Agent draußen öffnet eine Sicht mit einem Schlüssel des Gateways. Diese Liste liest die Plattform
@@ -7619,6 +7634,7 @@ def interfaces_page():
                 gates=interfaces_view.gate_rows(_gates_view(tid, label)),
                 gateways=gateways, gw_read_at=read_at,
                 public=interfaces_view.public_rows(insts, tid, resolve_tenant),
+                apps=interfaces_view.app_rows(insts, tid, resolve_tenant, _app_clients(tid)),
                 job=_integration_job(request.args.get("job", "")))
 
 
@@ -7702,6 +7718,299 @@ def interfaces_gate_openapi_json(name):
     resp = app.response_class(json.dumps(doc, indent=2, ensure_ascii=False),
                               mimetype="application/json")
     resp.headers["Content-Disposition"] = f'attachment; filename="gate-{gate["name"]}-openapi.json"'
+    return resp
+
+
+# ---- RFC-0147 §11: an app's own API as an offering ---------------------------
+
+APP_APIS_DIR = "/apps-registry/app-apis"      # appctl copies the OpenAPI files here
+APP_CLIENT_LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,30}$")
+
+APP_OFFER_BODY = """
+<a class="back" href="/interfaces">← Zurück zu den Schnittstellen</a>
+<div class="pagehead"><h1>Schnittstelle von {{ name }}</h1></div>
+<p class="muted">Die App <strong>{{ app }}</strong> bietet ihre eigene Schnittstelle an. Ein
+<strong>Abo</strong> ist ein Schlüssel für einen Partner. Er gilt nur an dieser Instanz und nur für
+die Pfade, die das Abo nennt, nie für die Seiten der App. Gezählt wird an der Anmeldung der
+Plattform: durchgelassen, abgewiesen, gebremst. Was die App selbst antwortet, zählt sie nicht
+(RFC-0147 §11).</p>
+{% if msg %}<div class="card {{ 'warn' if bad else '' }}"><p>{{ msg }}</p></div>{% endif %}
+<div class="card"><h2>Eingänge</h2>
+<table><tr><th>API</th><th>Adresse</th><th></th></tr>
+{% for a in apis %}<tr><td><strong>{{ a.title }}</strong><br><code>{{ a.name }}</code>{% if a.writes %} · schreibt{% endif %}</td>
+<td><code>{{ base }}{{ a.path }}</code></td>
+<td>{% if a.has_doc %}<a href="/interfaces/app/{{ name }}/{{ a.name }}/openapi">Beschreibung lesen</a>{% else %}<span class="muted">keine Beschreibung im Paket</span>{% endif %}</td></tr>{% endfor %}
+{% if mcp %}<tr><td><strong>MCP</strong><br><code>mcp</code></td><td><code>{{ base }}{{ mcp }}</code></td><td class="muted">nur für Abos, die MCP wählen</td></tr>{% endif %}
+</table></div>
+<div class="card"><h2>Abos</h2>
+{% if clients %}<table><tr><th>Abo</th><th>erreicht</th><th>Schlüssel</th><th>Nutzung (30 Tage)</th><th>Grenze</th><th></th></tr>
+{% for c in clients %}<tr><td><strong>{{ c.label }}</strong><br><span class="muted">{{ c.principal }}</span></td>
+<td>{% for p in c.paths %}<code>{{ p.path }}</code><br>{% endfor %}</td>
+<td>{% for k in c["keys"] %}<a href="/keys/{{ k.id }}"><code>{{ k.id }}</code></a> bis {{ k.expires[:10] }}<br>{% else %}<span class="muted">keiner</span>{% endfor %}
+<form method="post" action="/interfaces/app/{{ name }}/clients/{{ c.label }}/key" style="margin-top:.3rem">
+<select name="days"><option value="90">90 Tage</option><option value="30">30 Tage</option><option value="365">365 Tage</option></select>
+<button class="btn" name="how" value="couple">Koppeln</button> <button class="btn secondary" name="how" value="show">Schlüssel sofort zeigen</button></form></td>
+<td>{% if c.usage %}{% for api, u in c.usage.items() %}<code>{{ api }}</code> {{ u.passed }}{% if u.refused %} · abgewiesen {{ u.refused }}{% endif %}{% if u.limited %} · gebremst {{ u.limited }}{% endif %}<br>{% endfor %}{% else %}<span class="muted">keine</span>{% endif %}
+{% if c.last_refusal %}<br><span class="muted">zuletzt abgewiesen {{ c.last_refusal.at[:16]|replace('T',' ') }}: {{ c.last_refusal.text }}</span>{% endif %}</td>
+<td><form method="post" action="/interfaces/app/{{ name }}/clients/{{ c.label }}/rate"><input name="rate" value="{{ c.rate }}" size="5"> / Min. <button class="btn secondary">Setzen</button></form></td>
+<td><form method="post" action="/interfaces/app/{{ name }}/clients/{{ c.label }}/remove" onsubmit="return confirm('Abo {{ c.label }} entfernen? Seine Schlüssel gelten sofort nicht mehr.')"><button class="btn secondary">Entfernen</button></form></td></tr>
+{% endfor %}</table>{% else %}<p class="muted">Noch kein Abo. Ohne Abo erreicht diese Schnittstelle niemanden von außen.</p>{% endif %}
+</div>
+<div class="card"><h2>Neues Abo</h2>
+<form method="post" action="/interfaces/app/{{ name }}/clients">
+<p><label>Name des Abos (für wen?) <input name="label" placeholder="partner-a" required pattern="[a-z0-9][a-z0-9-]{1,30}"></label></p>
+<p>Erreicht:{% for a in apis %} <label><input type="checkbox" name="api" value="{{ a.name }}" checked> {{ a.title }}</label>{% endfor %}
+{% if mcp %} <label><input type="checkbox" name="api" value="mcp"> MCP</label>{% endif %}</p>
+<button class="btn">Abo anlegen</button></form></div>
+<div class="card"><h2>Einrichten beim Partner</h2>
+<p>Der Schlüssel gehört in die Kopfzeile <code>Authorization: Bearer $OAAP_APP_KEY</code>, nie in die Adresse.</p>
+{% if apis %}<pre style="white-space:pre-wrap;word-break:break-all">curl -H "Authorization: Bearer $OAAP_APP_KEY" {{ base }}{{ apis[0].path }}</pre>{% endif %}
+{% if mcp %}<p>MCP (Claude Code):</p><pre style="white-space:pre-wrap;word-break:break-all">claude mcp add --transport http {{ name }} {{ base }}{{ mcp }} --header "Authorization: Bearer ${OAAP_APP_KEY}"</pre>
+<p>Claude Desktop, VS Code: <code>{"type": "http", "url": "{{ base }}{{ mcp }}", "headers": {"Authorization": "Bearer ${OAAP_APP_KEY}"}}</code></p>{% endif %}
+</div>
+"""
+
+APP_OPENAPI_BODY = """
+<a class="back" href="/interfaces/app/{{ name }}">← Zurück zur Schnittstelle von {{ name }}</a>
+<div class="pagehead"><h1>{{ api.title }}</h1></div>
+<p class="muted">Die Beschreibung, die das Paket von <strong>{{ app }}</strong> mitbringt, mit der
+Adresse dieser Instanz. Ein Abo erreicht <code>{{ base }}{{ api.path }}</code>.</p>
+<div class="card"><p><strong>{{ (doc.info or {}).title }}</strong> {{ (doc.info or {}).version }}
+ · <a href="/interfaces/app/{{ name }}/{{ api.name }}/openapi.json" download="{{ name }}-{{ api.name }}-openapi.json">als JSON herunterladen</a></p>
+<p class="muted">{{ (doc.info or {}).description }}</p></div>
+""" + OPENAPI_OPS
+
+COUPLE_APP_BODY = """
+<a class="back" href="/interfaces/app/{{ name }}">← Zurück zur Schnittstelle von {{ name }}</a>
+<h1>Kopplung des Abos {{ d.principal }}</h1>
+<div class="card">
+  <p><strong>Einlösbar bis {{ d.until.replace("T", " ")[:16] }} UTC, genau einmal.</strong>
+  Der Schlüssel entsteht erst beim Einlösen und gilt dann {{ d.key_days }} Tage, nur an
+  <code>{{ name }}</code> und nur für die Pfade des Abos. Diese Seite zeigt das Ticket nur jetzt.</p>
+  <textarea readonly rows="5" style="width:100%;font-family:monospace;font-size:.85rem"
+    onfocus="this.select()">{{ line }}</textarea>
+  <p><a class="btn" download="abo-{{ d.principal|replace(':', '-') }}-{{ d.id }}.json"
+        href="data:application/json;charset=utf-8;base64,{{ file }}">Als Datei herunterladen</a></p>
+</div>
+<div class="card"><h2>Für einen Menschen</h2>
+  <p><code style="word-break:break-all">{{ t.links.browser }}</code></p></div>
+<div class="card"><h2>Für ein Programm</h2>
+  <pre style="white-space:pre-wrap;word-break:break-all">curl {% if t.pin %}--pinnedpubkey '{{ t.pin }}' -k {% endif %}-H 'Content-Type: application/json' \\
+  -d '{"code":"{{ t.code }}"}' {{ t.redeem }}</pre>
+  <p>Danach: {% for a in t.apis %}<code>{{ a.url }}</code> {% endfor %}</p></div>
+<a class="btn" href="/interfaces/app/{{ name }}">Fertig</a>
+"""
+
+
+def _app_offer(tid, name):
+    """(instance record, base address) of an instance of the tenant that
+    declares `apis`, else (None, '')."""
+    inst = load_instances().get(name or "")
+    if not inst or resolve_tenant(inst.get("tenant")) != tid or inst.get("rehearsal") \
+            or not inst.get("apis"):
+        return None, ""
+    return inst, _site_url(name, inst).rstrip("/")
+
+
+def _app_clients(tid, name=""):
+    try:
+        r = INTERNAL.get(f"{IDENTITY}/internal/app-clients", timeout=5, params={
+            "actor": caller_name(), "tenant": tid, **({"instance": name} if name else {})})
+        return (r.json() or {}).get("clients", []) if r.status_code == 200 else []
+    except Exception:  # noqa: BLE001 -- identity away: no clients shown, no 500
+        return []
+
+
+def _app_doc(inst, api_name):
+    """The OpenAPI file appctl copied for this API, or None."""
+    if not app_apis.NAME_RE.match(api_name or "") or not inst.get("id"):
+        return None
+    try:
+        with open(os.path.join(APP_APIS_DIR, inst["id"], api_name + ".json"), "rb") as f:
+            raw = f.read(app_apis.MAX_OPENAPI + 1)
+    except OSError:
+        return None
+    if app_apis.openapi_error(raw):
+        return None
+    return json.loads(raw.decode("utf-8"))
+
+
+def _app_back(name, msg, bad=False):
+    return redirect(f"/interfaces/app/{name}?{'err' if bad else 'msg'}=" + quote(msg))
+
+
+@app.get("/interfaces/app/<name>")
+def interfaces_app(name):
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    tid, label, _role = sc
+    inst, base = _app_offer(tid, name)
+    if inst is None:
+        return page("<p>Diese Instanz bietet in diesem Mandanten keine Schnittstelle an.</p>"
+                    "<p><a href=\"/interfaces\">Zurück zu den Schnittstellen</a></p>",
+                    "Schnittstelle", "keys", status=404)
+    apis = [dict(a, has_doc=_app_doc(inst, a["name"]) is not None) for a in inst["apis"]]
+    err = request.args.get("err", "")
+    return page(APP_OFFER_BODY, f"Schnittstelle {name}", "keys", label=label, name=name,
+                app=inst.get("app_id") or inst.get("app") or name, base=base, apis=apis,
+                mcp=(inst.get("mcp") or {}).get("path") or "",
+                clients=_app_clients(tid, name), msg=err or request.args.get("msg", ""),
+                bad=bool(err))
+
+
+@app.post("/interfaces/app/<name>/clients")
+def interfaces_app_client_new(name):
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    tid, _label, _role = sc
+    inst, _base = _app_offer(tid, name)
+    if inst is None:
+        return "Unbekannte Instanz.", 404
+    paths = app_apis.key_paths(inst["apis"], request.form.getlist("api"),
+                               (inst.get("mcp") or {}).get("path") or "")
+    if not paths:
+        return _app_back(name, "Ein Abo braucht mindestens eine API.", True)
+    try:
+        r = INTERNAL.post(f"{IDENTITY}/internal/app-clients", timeout=5, json={
+            "actor": caller_name(), "tenant": tid, "instance": name,
+            "label": (request.form.get("label") or "").strip().lower()[:31], "paths": paths})
+        body = r.json() or {}
+    except Exception:  # noqa: BLE001
+        return _app_back(name, "Die Anmeldung antwortet gerade nicht.", True)
+    if r.status_code != 201:
+        return _app_back(name, body.get("error") or "Das Abo wurde nicht angelegt.", True)
+    return _app_back(name, f"Abo angelegt: {body.get('principal')}. Jetzt einen Schlüssel koppeln.")
+
+
+def _app_client_post(name, label, path, extra):
+    sc = _integration_scope()
+    if sc is None:
+        return None, _recipe_denied()
+    if not _same_origin():
+        return None, ("Zugriff verweigert: fremde Herkunft.", 403)
+    tid, _l, _r = sc
+    inst, base = _app_offer(tid, name)
+    if inst is None or not APP_CLIENT_LABEL_RE.match(label or ""):
+        return None, ("Unbekanntes Abo.", 404)
+    try:
+        r = INTERNAL.post(f"{IDENTITY}/internal/app-clients{path}", timeout=5, json={
+            "actor": caller_name(), "tenant": tid, "principal": f"api:{name}.{label}", **extra})
+        return (r, r.json() or {}, inst, base), None
+    except Exception:  # noqa: BLE001
+        return None, _app_back(name, "Die Anmeldung antwortet gerade nicht.", True)
+
+
+@app.post("/interfaces/app/<name>/clients/<label>/remove")
+def interfaces_app_client_remove(name, label):
+    res, denied = _app_client_post(name, label, "/remove", {})
+    if denied:
+        return denied
+    r, body, _i, _b = res
+    if r.status_code != 200:
+        return _app_back(name, body.get("error") or "Nicht entfernt.", True)
+    return _app_back(name, f"Abo {label} entfernt; {len(body.get('revoked') or [])} Schlüssel gelten nicht mehr.")
+
+
+@app.post("/interfaces/app/<name>/clients/<label>/rate")
+def interfaces_app_client_rate(name, label):
+    res, denied = _app_client_post(name, label, "/rate",
+                                   {"rate": (request.form.get("rate") or "").strip()[:5]})
+    if denied:
+        return denied
+    r, body, _i, _b = res
+    if r.status_code != 200:
+        return _app_back(name, body.get("error") or "Nicht gesetzt.", True)
+    return _app_back(name, f"Grenze für {label}: {body.get('rate')} Aufrufe pro Minute.")
+
+
+@app.post("/interfaces/app/<name>/clients/<label>/key")
+def interfaces_app_client_key(name, label):
+    """D14: the key by coupling (kind app-client) -- the default; „Schlüssel
+    sofort zeigen“ stays."""
+    try:
+        days = int((request.form.get("days") or "90").strip()[:3])
+    except ValueError:
+        days = 90
+    if request.form.get("how") == "show":
+        res, denied = _app_client_post(name, label, "/key", {"days": days})
+        if denied:
+            return denied
+        r, body, _i, _b = res
+        if r.status_code != 201:
+            return _app_back(name, body.get("error") or "Ausstellen fehlgeschlagen.", True)
+        return page(KEY_SHOWN_BODY, "Schlüssel ausgestellt", "keys",
+                    k=body["key"], secret=body["secret"])
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    if not _same_origin():
+        return "Zugriff verweigert: fremde Herkunft.", 403
+    tid, _l, _r = sc
+    inst, base = _app_offer(tid, name)
+    if inst is None or not APP_CLIENT_LABEL_RE.match(label or ""):
+        return "Unbekanntes Abo.", 404
+    principal = f"api:{name}.{label}"
+    client = next((c for c in _app_clients(tid, name) if c["principal"] == principal), None)
+    if client is None:
+        return "Unbekanntes Abo.", 404
+    code, link = coupling.new_code(), coupling.new_link()
+    try:
+        resp = INTERNAL.post(f"{IDENTITY}/internal/couplings", json={
+            "actor": caller_name(), "principal": principal, "roles": ["user"],
+            "instance": name, "label": f"Abo {label} an {name} (RFC-0147)", "days": days,
+            "window": request.form.get("window") or 1440, "kind": "app-client",
+            "code_hash": coupling.digest(code), "link_hash": coupling.digest(link)}, timeout=5)
+        body = resp.json() or {}
+    except Exception:  # noqa: BLE001
+        resp, body = None, {"error": "Die Anmeldung antwortet gerade nicht."}
+    if resp is None or resp.status_code != 201 or not isinstance(body.get("coupling"), dict):
+        return _app_back(name, body.get("error") or "Die Kopplung wurde nicht erzeugt.", True)
+    d = dict(body["coupling"])
+    d.update(coupling.probe_trust(d.get("address", "")[len("https://"):]))
+    tk = coupling.app_ticket(d, code, link, base, client["paths"])
+    return page(COUPLE_APP_BODY, "Kopplung des Abos", "keys", t=tk, d=d, name=name,
+                line=coupling.encode(tk), file=base64.b64encode(json.dumps(
+                    tk, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii"))
+
+
+@app.get("/interfaces/app/<name>/<api>/openapi")
+def interfaces_app_openapi(name, api):
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    tid, label, _role = sc
+    inst, base = _app_offer(tid, name)
+    a = next((x for x in (inst or {}).get("apis") or [] if x["name"] == api), None)
+    doc = _app_doc(inst, api) if a else None
+    if doc is None:
+        return page("<p>Diese Beschreibung gibt es hier nicht.</p>"
+                    f"<p><a href=\"/interfaces\">Zurück zu den Schnittstellen</a></p>",
+                    "Beschreibung", "keys", status=404)
+    doc = app_apis.with_servers(doc, base + a["path"])
+    return page(APP_OPENAPI_BODY, a["title"], "keys", label=label, name=name, api=a,
+                app=inst.get("app_id") or name, base=base, doc=doc,
+                ops=interfaces_view.openapi_ops(doc))
+
+
+@app.get("/interfaces/app/<name>/<api>/openapi.json")
+def interfaces_app_openapi_json(name, api):
+    sc = _integration_scope()
+    if sc is None:
+        return _recipe_denied()
+    tid, _label, _role = sc
+    inst, base = _app_offer(tid, name)
+    a = next((x for x in (inst or {}).get("apis") or [] if x["name"] == api), None)
+    doc = _app_doc(inst, api) if a else None
+    if doc is None:
+        return "Unbekannte Beschreibung.", 404
+    resp = app.response_class(json.dumps(app_apis.with_servers(doc, base + a["path"]),
+                                         indent=2, ensure_ascii=False),
+                              mimetype="application/json")
+    resp.headers["Content-Disposition"] = f'attachment; filename="{name}-{api}-openapi.json"'
     return resp
 
 
@@ -22544,7 +22853,7 @@ Einlösen erzeugt den Schlüssel. Erzeugt werden sie auf den Seiten <a href="/to
     {% for c in v.open %}
     <tr><td>{{ c.kind_title }}</td><td><code>{{ c.target }}</code></td><td>{{ c.label }}</td>
       <td><code>{{ c.id }}</code></td><td>{{ c.until }}</td><td class="muted">{{ c.issuer }}</td>
-      <td>{% if c.kind in ("platform-key", "twin-share", "twin-client") %}<form method="post" action="/kopplungen/withdraw{{ q }}" style="display:inline">
+      <td>{% if c.kind in ("platform-key", "twin-share", "twin-client", "app-client") %}<form method="post" action="/kopplungen/withdraw{{ q }}" style="display:inline">
         <input type="hidden" name="coupling" value="{{ c.id }}">
         <button class="rowaction">Zurückziehen</button></form>
       {% else %}<form method="post" action="/tore/withdraw{{ q }}" style="display:inline">
@@ -22564,7 +22873,7 @@ Einlösen erzeugt den Schlüssel. Erzeugt werden sie auf den Seiten <a href="/to
     {% for c in v.redeemed %}
     <tr><td><code>{{ c.target }}</code></td><td>{{ c.label }}</td><td><code>{{ c.id }}</code></td>
       <td>{{ c.redeemed }}</td><td class="muted">{{ c.redeemed_from }}</td><td>{{ c.via_title }}</td>
-      <td><a href="{{ '/keys/' ~ c.key_id if c.kind in ("platform-key", "twin-share", "twin-client") else '/tore' ~ q }}"><code>{{ c.key_id }}</code></a></td></tr>
+      <td><a href="{{ '/keys/' ~ c.key_id if c.kind in ("platform-key", "twin-share", "twin-client", "app-client") else '/tore' ~ q }}"><code>{{ c.key_id }}</code></a></td></tr>
     {% endfor %}
   </table>
   {% else %}<p class="muted">Noch keine.</p>{% endif %}

@@ -279,11 +279,17 @@ ok("C3 die OpenAPI-Seite: Typen des Clients, Operationen, Download, kein fremdes
    and "openapi.json?client=viewer" in html2 and "<script" not in html2 and "cdn" not in html2.lower(),
    html2[:1500])
 routes = [ln.strip() for ln in SRC.splitlines() if ln.startswith('@app.') and '"/interfaces' in ln]
-ok("C4 sechs Routen, alle unter /interfaces",
+ok("C4 die Routen, alle unter /interfaces (RFC-0147 §11: sieben für Apps)",
    routes == ['@app.get("/interfaces")', '@app.post("/interfaces/gateways")',
               '@app.get("/interfaces/twin/openapi")', '@app.get("/interfaces/twin/openapi.json")',
               '@app.get("/interfaces/gate/<name>/openapi")',
-              '@app.get("/interfaces/gate/<name>/openapi.json")'], routes)
+              '@app.get("/interfaces/gate/<name>/openapi.json")',
+              '@app.get("/interfaces/app/<name>")', '@app.post("/interfaces/app/<name>/clients")',
+              '@app.post("/interfaces/app/<name>/clients/<label>/remove")',
+              '@app.post("/interfaces/app/<name>/clients/<label>/rate")',
+              '@app.post("/interfaces/app/<name>/clients/<label>/key")',
+              '@app.get("/interfaces/app/<name>/<api>/openapi")',
+              '@app.get("/interfaces/app/<name>/<api>/openapi.json")'], routes)
 dockerfile = open(os.path.join(PORTAL, "Dockerfile"), encoding="utf-8").read()
 ok("C5 die Module kommen ins Abbild des Portals", "portal/interfaces_view.py" in dockerfile
    and "COPY gates.py ." in dockerfile and "COPY gate_openapi.py ." in dockerfile)
@@ -358,6 +364,69 @@ ok("D11 die Seite des Tors fragt den Bereich wie alle Seiten hier (_integration_
 _gp = SRC.split("def interfaces_gate_openapi(")[1].split("@app.")[0]
 ok("D12 ein unbekanntes Tor: page(..., status=404), kein Tupel um page() (gemessen 500, 09.12.)",
    "status=404" in _gp and "), 404" not in _gp, _gp[:400])
+
+
+# ------------------------------------------------------------------ E. Apps (RFC-0147 §11)
+APIS = [{"name": "docs", "title": "Hilfe lesen", "path": "/api/v1", "openapi": "api/openapi.json",
+         "writes": False}]
+ainsts = {
+    "kunde-help": {"app_id": "help", "tenant": KUNDE, "apis": APIS, "mcp": {"path": "/mcp"}},
+    "kunde-help-probe": {"app_id": "help", "tenant": KUNDE, "apis": APIS, "rehearsal": {"of": "x"}},
+    "kunde-chat": {"app_id": "chat", "tenant": KUNDE, "mcp": {"path": "/mcp"}},
+    "andere-help": {"app_id": "help", "tenant": ANDERE, "apis": APIS},
+}
+CL = [{"principal": "api:kunde-help.partner-a", "label": "partner-a", "instance": "kunde-help",
+       "paths": [{"name": "docs", "path": "/api/v1"}], "rate": 120,
+       "keys": [{"id": "abcd0001", "expires": "2027-03-01T00:00:00Z"}],
+       "usage": {"docs": {"passed": 12, "refused": 0, "limited": 1},
+                 "-": {"passed": 0, "refused": 3, "limited": 0}},
+       "last_refusal": {"at": "2026-12-09T11:00:00Z", "text": "Pfad außerhalb des Abos (read)"}}]
+arows = iv.app_rows(ainsts, KUNDE, lambda ref: ref, CL)
+ok("E1 Apps: nur Instanzen mit apis, dieses Mandanten, keine Generalprobe",
+   [r["instance"] for r in arows] == ["kunde-help"], arows)
+ok("E2 Abos, Schlüssel und Nutzung je App zusammengezählt",
+   arows[0]["clients"] == 1 and arows[0]["keys"] == 1 and arows[0]["passed"] == 12
+   and arows[0]["refused"] == 3 and arows[0]["limited"] == 1 and arows[0]["mcp"] == "/mcp", arows)
+html5 = ENV.from_string(template("INTERFACES_BODY")).render(
+    label="kunde", twin=tw, gates=[], gateways=[], gw_read_at="", public=[], job=None, apps=arows)
+ok("E3 Schnittstellen zeigt die App mit Verweis, Eingängen und Nutzung",
+   'href="/interfaces/app/kunde-help"' in html5 and "/api/v1" in html5 and "12 durchgelassen" in html5
+   and "gebremst 1" in html5 and "built-in method" not in html5, html5[html5.find("Apps"):][:900])
+html6 = ENV.from_string(template("APP_OFFER_BODY")).render(
+    label="kunde", name="kunde-help", app="help", base="https://help.kunde.example",
+    apis=[dict(APIS[0], has_doc=True)], mcp="/mcp", clients=CL, msg="", bad=False)
+ok("E4 die Seite der App: Eingänge, Abo mit Schlüssel, Nutzung, letzte Abweisung, Grenze",
+   "https://help.kunde.example/api/v1" in html6 and "abcd0001" in html6 and "partner-a" in html6
+   and "zuletzt abgewiesen 2026-12-09 11:00" in html6 and 'value="120"' in html6
+   and 'href="/interfaces/app/kunde-help/docs/openapi"' in html6
+   and "built-in method" not in html6, html6[:2500])
+ok("E5 Einrichten: Schlüssel nur als Variable, MCP-Eintrag, kein fremdes Skript",
+   "$OAAP_APP_KEY" in html6 and "claude mcp add --transport http kunde-help https://help.kunde.example/mcp"
+   in html6 and "<script" not in html6)
+ok("E6 Formulare der App-Seite: englische Pfade (§9.1)",
+   'action="/interfaces/app/kunde-help/clients"' in html6
+   and 'action="/interfaces/app/kunde-help/clients/partner-a/key"' in html6)
+import app_apis  # noqa: E402
+ADOC = app_apis.with_servers({"openapi": "3.1.0", "info": {"title": "OAAP-Hilfe", "version": "0.10.0"},
+                              "paths": {"/search": {"get": {"summary": "Volltextsuche"}}}},
+                             "https://help.kunde.example/api/v1")
+html7 = ENV.from_string(template("APP_OPENAPI_BODY")).render(
+    label="kunde", name="kunde-help", api=APIS[0], app="help", base="https://help.kunde.example",
+    doc=ADOC, ops=iv.openapi_ops(ADOC))
+ok("E7 die Beschreibung der App: Operationen, Download, servers von der Instanz",
+   "GET /search" in html7 and "kunde-help-docs-openapi.json" in html7
+   and ADOC["servers"] == [{"url": "https://help.kunde.example/api/v1"}] and "<script" not in html7,
+   html7[:1500])
+_ao = SRC.split("def _app_offer(")[1][:500]
+ok("E8 nur eine Instanz dieses Mandanten mit apis, keine Generalprobe",
+   'resolve_tenant(inst.get("tenant")) != tid' in _ao and 'inst.get("rehearsal")' in _ao
+   and 'not inst.get("apis")' in _ao, _ao)
+ok("E9 jede App-Seite fragt den Bereich (_integration_scope); Schreibendes prüft die Herkunft",
+   all(SRC.split(f"def {fn}(")[1].split("\n@app.")[0].split("\ndef ")[0].count("_integration_scope()") == 1
+       for fn in ("interfaces_app", "interfaces_app_client_new", "interfaces_app_openapi",
+                  "interfaces_app_openapi_json"))
+   and SRC.split("def _app_client_post(")[1][:400].count("_same_origin()") == 1
+   and SRC.split("def interfaces_app_client_new(")[1][:400].count("_same_origin()") == 1)
 
 print(f"\n{'OK' if not fails else f'{fails} FEHLER'}")
 sys.exit(1 if fails else 0)

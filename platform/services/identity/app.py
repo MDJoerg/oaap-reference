@@ -67,6 +67,7 @@ import gate_openapi  # noqa: E402
 # RFC-0136: coupling tickets -- the ticket form and the states, shared with
 # appctl and the portal.
 import coupling  # noqa: E402
+import app_apis  # noqa: E402 -- RFC-0147 §11, an app's own API
 # RFC-0142 stage 2: a phone paired to a person -- codes, device sessions,
 # the device key and the passkey (pure; this file keeps the store).
 import devices  # noqa: E402
@@ -1355,11 +1356,13 @@ def public_key(k):
             # grants are what the operator needs to see to know what a
             # key may do.
             "kind": k.get("kind") or "tenant", "node": k.get("node", ""),
-            "grants": k.get("grants") or []}
+            "grants": k.get("grants") or [],
+            # RFC-0147 §11: the prefixes a subscription key reaches
+            "paths": k.get("paths") or []}
 
 
 def issue_key(users, principal, roles, instance, label, days, created_by,
-              terminal=False, secret_hash=None):
+              terminal=False, secret_hash=None, paths=None):
     """Mint one key. Returns (record, secret) -- the secret is the only
     time the caller ever sees it.
 
@@ -1422,6 +1425,12 @@ def issue_key(users, principal, roles, instance, label, days, created_by,
            # key in every way that matters, which is why enrolling one
            # needed no new store (RFC-0028 4.1: the device IS the key).
            "terminal": bool(terminal)}
+    if paths:
+        # RFC-0147 §11 (D10): a subscription key reaches only these
+        # prefixes of its instance, never the app's pages.
+        if not rec["instance"] or app_apis.key_paths_error(paths):
+            raise ValueError("Die Pfade eines Abos brauchen eine Instanz und die Form [{name, path}].")
+        rec["paths"] = [{"name": x["name"], "path": x["path"]} for x in paths]
     keys.append(rec)
     _save(KEYS_FILE, keys)
     return rec, (f"oaapk_{kid}_{secret}" if secret is not None else None)
@@ -1528,7 +1537,7 @@ def _key_refusal(code, detail, status=401):
                                  + '", error_description="' + detail + '"'})
 
 
-def _by_key(token, instance, mqtt=False):
+def _by_key(token, instance, mqtt=False, uri=None):
     """Method `key` (RFC-0027 3.2): which principal is this bearer?
 
     `mqtt=True` only from the broker's login check. A node key or an
@@ -1587,6 +1596,13 @@ def _by_key(token, instance, mqtt=False):
     if not user or not user["active"]:
         return None, "key", _key_refusal(
             "invalid_token", "the principal is gone or deactivated")
+    if rec.get("paths"):
+        # RFC-0147 §11: a subscription key -- its prefixes, its limit, its count
+        refusal = _api_key_gate(rec, user, uri)
+        if refusal is not None:
+            for b in brakes:
+                _login_succeeded(b)
+            return None, "key", refusal
     for b in brakes:
         _login_succeeded(b)
     _touch_key(kid)
@@ -1596,6 +1612,275 @@ def _by_key(token, instance, mqtt=False):
     effective = sorted((set(rec["roles"]) & set(user["roles"]))
                        - KEY_FORBIDDEN_ROLES)
     return dict(user, roles=effective), "key", None
+
+
+# ---- RFC-0147 §11: an app's own API as an offering ---------------------------
+
+API_PREFIX = "api:"                     # api:<instance>.<label>, a machine principal
+API_LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,30}$")
+API_INSTANCE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+API_RATE_DEFAULT = 120                  # D13, as D7 for twin clients
+API_RATE_MAX = 6000
+API_USAGE_DAYS = 400                    # as D6
+API_USAGE_DB = os.path.join(DATA_DIR, "api-usage.sqlite")
+
+
+def _api_db():
+    import sqlite3
+    db = sqlite3.connect(API_USAGE_DB, timeout=2, isolation_level=None)
+    db.execute("CREATE TABLE IF NOT EXISTS usage (day TEXT NOT NULL, key TEXT NOT NULL, "
+               "api TEXT NOT NULL, cls TEXT NOT NULL, result TEXT NOT NULL, n INTEGER NOT NULL, "
+               "PRIMARY KEY (day, key, api, cls, result))")
+    db.execute("CREATE TABLE IF NOT EXISTS refusal (key TEXT PRIMARY KEY, at TEXT NOT NULL, "
+               "text TEXT NOT NULL)")
+    return db
+
+
+def _api_count(kid, api, cls, result, why=""):
+    """One call of a subscription key (D12): day, key, API, read/write and
+    the result at the gate -- never a path below the prefix, a query, a
+    body or an address. A counter that cannot write never fails the call."""
+    day = _now_iso()[:10]
+    try:
+        db = _api_db()
+        try:
+            db.execute("INSERT INTO usage VALUES (?, ?, ?, ?, ?, 1) ON CONFLICT "
+                       "(day, key, api, cls, result) DO UPDATE SET n = n + 1",
+                       (day, kid, api or "-", cls, result))
+            if why:
+                db.execute("INSERT OR REPLACE INTO refusal VALUES (?, ?, ?)",
+                           (kid, _now_iso(), why[:200]))
+            if secrets.randbelow(500) == 0:
+                old = time.strftime("%Y-%m-%d", time.gmtime(time.time() - API_USAGE_DAYS * 86400))
+                db.execute("DELETE FROM usage WHERE day < ?", (old,))
+        finally:
+            db.close()
+    except Exception as e:  # noqa: BLE001
+        print(f"identity: API usage not counted: {e}", file=sys.stderr)
+
+
+def _api_key_gate(rec, user, uri):
+    """None when the subscription key `rec` may make this call, else the
+    refusal. Fail closed: no forwarded path, no call (as for `instance`)."""
+    kid = rec["id"]
+    method = request.headers.get("X-Forwarded-Method") or request.method
+    cls = app_apis.call_class(method)
+    path = app_apis.request_path(uri) if uri is not None else None
+    api = app_apis.match(path, rec["paths"]) if path else ""
+    if not api:
+        reach = ", ".join(p["path"] for p in rec["paths"])
+        why = "this key reaches only " + reach
+        _api_count(kid, "-", cls, "refused", f"Pfad außerhalb des Abos ({cls})")
+        return _key_refusal("insufficient_scope", why, 403)
+    try:
+        rate = int((user.get("app_client") or {}).get("rate") or API_RATE_DEFAULT)
+    except (TypeError, ValueError):
+        rate = API_RATE_DEFAULT
+    now = time.time()
+    allowed, oldest = _RATE.hit("apikey|" + kid, max(1, rate), 60, now)
+    if not allowed:
+        wait = max(1, int(60 - (now - (oldest or now))) + 1)
+        _api_count(kid, api, cls, "limited", f"Grenze {rate} pro Minute erreicht")
+        detail, status, headers = _key_refusal(
+            "rate_limited", f"more than {rate} calls per minute; retry in {wait} s", 429)
+        return detail, status, dict(headers, **{"Retry-After": str(wait)})
+    _api_count(kid, api, cls, "passed")
+    return None
+
+
+def _api_scope(body_or_args):
+    """(role, tid, error) of the actor for the app-client doors: a
+    tenant_admin in their own tenant, a server_admin in the tenant named."""
+    actor_name = _actor(body_or_args)
+    role, actor_tenant, err = authority(actor_name)
+    if not role:
+        return "", "", err or "Nicht berechtigt."
+    tid = actor_tenant
+    if role == "server_admin" and body_or_args.get("tenant"):
+        tid = resolve_tenant(str(body_or_args.get("tenant"))) or ""
+    if not tid:
+        return "", "", "Kein Mandant."
+    return role, tid, ""
+
+
+def _api_client_of(users, tid, principal):
+    u = find_user(users, str(principal or ""))
+    if not u or not str(u.get("username", "")).startswith(API_PREFIX) \
+            or not isinstance(u.get("app_client"), dict) \
+            or resolve_tenant(u.get("tenant")) != tid:
+        return None
+    return u
+
+
+def _api_usage_of(kids, days=30):
+    """{api: {passed, refused, limited}} over the last `days` for these keys,
+    and the newest refusal in words ({at, text} or None)."""
+    if not kids:
+        return {}, None
+    since = time.strftime("%Y-%m-%d", time.gmtime(time.time() - days * 86400))
+    out, last = {}, None
+    try:
+        db = _api_db()
+        try:
+            q = ",".join("?" * len(kids))
+            for api, result, n in db.execute(
+                    f"SELECT api, result, SUM(n) FROM usage WHERE day >= ? AND key IN ({q}) "
+                    "GROUP BY api, result", [since, *kids]):
+                out.setdefault(api, {"passed": 0, "refused": 0, "limited": 0})[result] = n
+            row = db.execute(f"SELECT at, text FROM refusal WHERE key IN ({q}) "
+                             "ORDER BY at DESC LIMIT 1", kids).fetchone()
+            if row:
+                last = {"at": row[0], "text": row[1]}
+        finally:
+            db.close()
+    except Exception as e:  # noqa: BLE001
+        print(f"identity: API usage not read: {e}", file=sys.stderr)
+    return out, last
+
+
+def _api_client_public(u, keys):
+    ac = u.get("app_client") or {}
+    mine = [public_key(k) for k in keys if k.get("principal") == u["username"]
+            and not k.get("revoked")]
+    usage, last = _api_usage_of([k["id"] for k in mine])
+    return {"principal": u["username"], "label": ac.get("label", ""),
+            "instance": ac.get("instance", ""), "paths": ac.get("paths") or [],
+            "rate": ac.get("rate") or API_RATE_DEFAULT, "created": ac.get("created", ""),
+            "created_by": ac.get("created_by", ""), "keys": mine, "usage": usage,
+            "last_refusal": last}
+
+
+@app.get("/internal/app-clients")
+def app_clients_list():
+    """The tenant's app clients (RFC-0147 §11), optionally of one instance,
+    with their keys (no secret), usage over 30 days and the last refusal."""
+    role, tid, err = _api_scope(request.args)
+    if not role:
+        return {"error": err}, 403
+    inst = request.args.get("instance", "")
+    keys = load_keys()
+    out = [_api_client_public(u, keys) for u in load_users()
+           if _api_client_of([u], tid, u.get("username")) is not None
+           and (not inst or (u.get("app_client") or {}).get("instance") == inst)]
+    return {"clients": sorted(out, key=lambda c: (c["instance"], c["label"]))}
+
+
+@app.post("/internal/app-clients")
+def app_clients_create():
+    """Make one app client: a machine principal `api:<instance>.<label>` of
+    the tenant with the role user and the prefixes it may reach (D11). The
+    portal names the instance and the prefixes from the instance's record;
+    a key is born later, by coupling or shown at once."""
+    body = request.get_json(force=True, silent=True) or {}
+    role, tid, err = _api_scope(body)
+    if not role:
+        return {"error": err}, 403
+    label = str(body.get("label") or "").strip().lower()
+    inst = str(body.get("instance") or "").strip()
+    paths = body.get("paths")
+    if not API_LABEL_RE.match(label):
+        return {"error": "Name des Abos: Kleinbuchstaben, Ziffern, Bindestrich, 2-31 Zeichen."}, 400
+    if not API_INSTANCE_RE.match(inst):
+        return {"error": "Unbekannte Instanz."}, 400
+    why = app_apis.key_paths_error(paths)
+    if why:
+        return {"error": why}, 400
+    principal = f"{API_PREFIX}{inst}.{label}"
+    actor_name = _actor(body)
+    with users_rw() as users:
+        if find_user(users, principal):
+            return {"error": f"Das Abo '{label}' gibt es an dieser Instanz schon."}, 409
+        users.append({"username": principal, "kind": "machine", "password_hash": "",
+                      "display_name": f"Abo {label} an {inst}"[:80], "roles": ["user"],
+                      "groups": [], "tenant": tid, "active": True,
+                      "app_client": {"instance": inst, "label": label,
+                                     "paths": [{"name": p["name"], "path": p["path"]}
+                                               for p in paths],
+                                     "rate": API_RATE_DEFAULT, "created": _now_iso(),
+                                     "created_by": actor_name}})
+        save_users(users)
+    audit("app_client.create", tid, subject=principal, who=actor_name, role=role,
+          detail="reaches " + ", ".join(f"{p['name']} {p['path']}" for p in paths))
+    return {"ok": True, "principal": principal}, 201
+
+
+@app.post("/internal/app-clients/remove")
+def app_clients_remove():
+    """Remove an app client: every key of it revoked, the principal gone."""
+    body = request.get_json(force=True, silent=True) or {}
+    role, tid, err = _api_scope(body)
+    if not role:
+        return {"error": err}, 403
+    principal = str(body.get("principal") or "")
+    with users_rw() as users:
+        u = _api_client_of(users, tid, principal)
+        if u is None:
+            return {"error": "Dieses Abo gibt es hier nicht."}, 404
+        users.remove(u)
+        save_users(users)
+    revoked = [k["id"] for k in load_keys() if k.get("principal") == principal
+               and not k.get("revoked")]
+    for kid in revoked:
+        revoke_key(kid)
+    audit("app_client.remove", tid, subject=principal, who=_actor(body), role=role,
+          detail="keys revoked: " + (", ".join(revoked) or "none"))
+    return {"ok": True, "revoked": revoked}
+
+
+@app.post("/internal/app-clients/rate")
+def app_clients_rate():
+    """D13: an app client's calls per minute (1 to API_RATE_MAX)."""
+    body = request.get_json(force=True, silent=True) or {}
+    role, tid, err = _api_scope(body)
+    if not role:
+        return {"error": err}, 403
+    try:
+        rate = int(str(body.get("rate") or "").strip())
+    except ValueError:
+        rate = 0
+    if not 1 <= rate <= API_RATE_MAX:
+        return {"error": f"Grenze: 1 bis {API_RATE_MAX} Aufrufe pro Minute."}, 400
+    principal = str(body.get("principal") or "")
+    with users_rw() as users:
+        u = _api_client_of(users, tid, principal)
+        if u is None:
+            return {"error": "Dieses Abo gibt es hier nicht."}, 404
+        u["app_client"]["rate"] = rate
+        save_users(users)
+    audit("app_client.rate", tid, subject=principal, who=_actor(body), role=role,
+          detail=f"{rate} per minute")
+    return {"ok": True, "rate": rate}
+
+
+@app.post("/internal/app-clients/key")
+def app_clients_key():
+    """„Schlüssel sofort zeigen“ (D14 keeps it): one key for the client,
+    limited to its instance and its prefixes. The secret is in this answer
+    and nowhere else."""
+    body = request.get_json(force=True, silent=True) or {}
+    role, tid, err = _api_scope(body)
+    if not role:
+        return {"error": err}, 403
+    principal = str(body.get("principal") or "")
+    actor_name = _actor(body)
+    with users_rw() as users:
+        u = _api_client_of(users, tid, principal)
+        if u is None:
+            return {"error": "Dieses Abo gibt es hier nicht."}, 404
+        why = key_coupling_refusal(users, actor_name, principal, ["user"],
+                                   u["app_client"]["instance"])
+        if why:
+            return {"error": why}, 403
+        try:
+            rec, secret = issue_key(users, principal, ["user"], u["app_client"]["instance"],
+                                    str(body.get("label") or f"Abo {u['app_client']['label']}")[:80],
+                                    body.get("days"), actor_name,
+                                    paths=u["app_client"]["paths"])
+        except ValueError as e:
+            return {"error": str(e)}, 400
+    audit("key.issue", tid, subject=principal, who=actor_name, role=role,
+          detail=f"key {rec['id']}, app client, instance {rec['instance']}, until {rec['expires']}")
+    return {"key": public_key(rec), "secret": secret}, 201
 
 
 def _terminal_key_ok(kid):
@@ -1695,7 +1980,10 @@ def resolve_principal(instance=""):
             return _by_device(token)
         if not token.startswith(KEY_PREFIX) and session_username():
             return _by_session()
-        return _by_key(token, instance)
+        # RFC-0147 §11: only the gateway's check carries the path a
+        # subscription key is judged against; anywhere else it is refused
+        return _by_key(token, instance,
+                       uri=_requested_uri() if request.path == "/verify" else None)
     return _by_session()
 
 
@@ -2873,7 +3161,14 @@ def key_coupling_refusal(users, actor_name, principal, roles, instance):
         return f"'{principal}' ist deaktiviert."
     if not may_see(role, actor_tenant, target):
         return "Dieser Prinzipal gehoert zu einem anderen Mandanten."
-    why = door_refusal(principal, instance)
+    if str(principal).startswith(API_PREFIX):
+        # RFC-0147 §11: an app client's key -- its own instance, the role user
+        ac = target.get("app_client") or {}
+        if not ac or instance != ac.get("instance") or sorted(roles or []) != ["user"]:
+            return "Ein Abo trägt genau die Rolle user und gilt nur an seiner Instanz."
+        why = ""
+    else:
+        why = door_refusal(principal, instance)
     if not why and str(principal).startswith("client:") and sorted(roles or []) != ["user"]:
         why = "Ein Integrations-Client trägt genau die Rolle user."
     if why:
@@ -3039,6 +3334,10 @@ def coupling_create_key(actor_name, principal, roles, instance, label, key_days,
     roles = sorted({r for r in (roles or []) if r in ASSIGNABLE_ROLES})
     if kind not in coupling.KEY_KINDS:
         return 400, {"error": "Diese Art der Kopplung gibt es nicht."}
+    if kind == "app-client" and not principal.startswith(API_PREFIX):
+        return 400, {"error": "Ein Abo koppelt den Schlüssel seines App-Clients (RFC-0147 §11)."}
+    if kind != "app-client" and principal.startswith(API_PREFIX):
+        return 400, {"error": "Der Schlüssel eines Abos wird als Abo gekoppelt."}
     if kind in coupling.TWIN_KINDS and (not principal.startswith("client:")
                                         or instance != TWIN_SCOPE or roles != ["user"]):
         return 400, {"error": ("Eine Freigabe" if kind == "twin-share" else "Ein Client")
@@ -3074,7 +3373,7 @@ def coupling_create_key(actor_name, principal, roles, instance, label, key_days,
         _save(COUPLINGS_FILE, coupling.prune(recs, now) + [rec])
     audit("coupling.issue", tid, subject=principal, who=actor_name, role=role,
           detail=f"ticket {rec['id']}, "
-                 f"{ {'twin-share': 'share', 'twin-client': 'twin client'}.get(kind, 'platform key')}, "
+                 f"{ {'twin-share': 'share', 'twin-client': 'twin client', 'app-client': 'app client'}.get(kind, 'platform key')}, "
                  f"roles {','.join(roles)}"
                  + (f", instance {instance}" if instance else "")
                  + f", label {label}, until {rec['until']}")
@@ -3095,8 +3394,14 @@ def _redeem_key_ticket(users, rec, ip, via):
               who=f"ticket:{rec['id']}", detail=f"{why}, from {ip}"[:200])
         return 410, {"error": coupling.GONE}
     try:
+        target = find_user(users, rec["principal"]) or {}
+        paths = ((target.get("app_client") or {}).get("paths")
+                 if rec.get("kind") == "app-client" else None)
+        if rec.get("kind") == "app-client" and not paths:
+            raise ValueError("the app client has no paths")
         krec, secret = issue_key(users, rec["principal"], rec["roles"], rec.get("instance") or "",
-                                 rec["label"], rec["key_days"], f"coupling:{rec['id']}")
+                                 rec["label"], rec["key_days"], f"coupling:{rec['id']}",
+                                 paths=paths)
     except ValueError as e:
         audit("coupling.refused", tid, subject=rec.get("principal"), result="refused",
               who=f"ticket:{rec['id']}", detail=f"key not issued: {e}"[:200])
@@ -3115,6 +3420,9 @@ def _redeem_key_ticket(users, rec, ip, via):
         ans["twin"] = (rec.get("address") or "") + "/twin/v1"
     if rec.get("kind") == "twin-share":
         ans["share"] = rec.get("share") or {}
+    if rec.get("kind") == "app-client":
+        # RFC-0147 §11: the prefixes the key reaches, at the instance
+        ans["paths"] = krec.get("paths") or []
     if rec.get("kind") == "twin-client":
         # RFC-0147 §6: both faces of the door, one key
         ans["openapi"] = ans["twin"] + "/openapi.json"
@@ -4964,7 +5272,7 @@ def keys_list():
 # Those keys are minted by the platform itself (appctl through issue_key),
 # never here. A scope with a dot is a capability (an app id has none), and
 # the platform's principal kinds are named by their prefix.
-PLATFORM_PRINCIPAL_PREFIXES = ("instance:", "remote:", "client:")
+PLATFORM_PRINCIPAL_PREFIXES = ("instance:", "remote:", "client:", "api:")
 
 
 TWIN_SCOPE = "oaap.twin"                 # must agree with appctl.TWIN_KEY_SCOPE

@@ -111,6 +111,7 @@ import bindings  # noqa: E402
 import docs_publish  # noqa: E402
 # RFC-0119: the assistant templates an app brings -- pure rules, tested on paper.
 import app_templates  # noqa: E402
+import app_apis  # noqa: E402 -- manifest 0.30 apis (RFC-0147 §11)
 # RFC-0122: guest stacks -- the rules over Docker's own report.
 import stacks  # noqa: E402
 
@@ -6786,7 +6787,7 @@ def _read_file(path):
 # node already in the field, or every extension to the format becomes a
 # flag day for the whole fleet.
 MANIFEST_MAJOR = 0
-MANIFEST_MINOR = 29     # 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
+MANIFEST_MINOR = 30     # 0.30 adds 'apis' (an app's own API as an offering, RFC-0147 §11, runtime 2.51); 0.29 adds routes[].may_be_public (RFC-0146 §14, runtime 2.50); 0.28 adds instance_rights (RFC-0146 §12, runtime 2.47); 0.27 adds shares (RFC-0145 §14.2); 0.26 adds services.<s>.docker_socket (RFC-0122 §8, runtime 2.46); 0.25 adds 'open' (where a person enters, portal 0.3.77); 0.24 adds 'shortlinks' and 'provides' (RFC-0144); 0.2 adds app.class (runtime spec 2.10);
                         # 0.3 adds data_model/contributes/consumes
                         # (RFC-0031 Schritt 2, oaap.data.model 0.1);
                         # 0.4 adds launchpad.group/embeddable
@@ -18515,6 +18516,8 @@ def validate_manifest(m):
             err, _ = bus_model.declaration(m, lambda _p: b'{"type": "object"}')
             if err:
                 errs.append(err)
+        # Manifest 0.30 (RFC-0147 §11): the app's own API as an offering.
+        errs.extend(app_apis.declaration_errors(m))
         # Manifest 0.20 (RFC-0119): the app's assistant templates.
         if "assistant_templates" in m:
             err = app_templates.declaration_error(m)
@@ -23656,6 +23659,49 @@ def app_templates_publish_instance(name, inst, pkg):
                      x["file"] for x in dropped)))
     tenant_recipe_view_write()
     return meta
+
+
+APP_APIS_DIR = os.path.join(APPS_DIR, "app-apis")   # the portal reads /apps-registry/app-apis
+
+
+def app_apis_publish_instance(name, inst, pkg):
+    """Copy the OpenAPI files the manifest names (manifest 0.30 `apis`,
+    RFC-0147 §11) to APP_APIS_DIR/<instance id>/<api>.json; drop what an
+    earlier version left. A rehearsal publishes nothing."""
+    iid = inst.get("id")
+    if not iid:
+        return None
+    base = os.path.join(APP_APIS_DIR, iid)
+    apis = inst.get("apis") or []
+    if not any(a.get("openapi") for a in apis) or is_rehearsal(inst):
+        shutil.rmtree(base, ignore_errors=True)
+        return None
+    os.makedirs(APP_APIS_DIR, mode=0o755, exist_ok=True)
+    tmp = os.path.join(APP_APIS_DIR, f".{iid}.new")
+    shutil.rmtree(tmp, ignore_errors=True)
+    published, dropped = app_apis.extract(pkg, apis, tmp)
+    if not published:
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(base, ignore_errors=True)
+    else:
+        os.chmod(tmp, 0o755)
+        old = base + ".old"
+        shutil.rmtree(old, ignore_errors=True)
+        if os.path.isdir(base):
+            os.replace(base, old)
+        os.replace(tmp, base)
+        shutil.rmtree(old, ignore_errors=True)
+    for n in published:
+        print(f"API '{n}': description handed to the portal (RFC-0147 §11).")
+    for x in dropped:
+        print(f"WARNING: API '{x['name']}': description not handed over: {x['reason']}")
+    return published
+
+
+def app_apis_retire_instance(inst):
+    iid = (inst or {}).get("id")
+    if iid:
+        shutil.rmtree(os.path.join(APP_APIS_DIR, iid), ignore_errors=True)
 
 
 def app_templates_retire_instance(name, inst):
@@ -36480,6 +36526,9 @@ def _install_from_dir(pkg, args, source):
         "docs_sources": docs_publish.docs_sources_wanted(m),
         # Manifest 0.20 (RFC-0119): the folder of its assistant templates.
         "assistant_templates": app_templates.folder_of(m),
+        # Manifest 0.30 (RFC-0147 §11): the app's own API -- prefixes a
+        # subscription key may reach, and the OpenAPI the portal shows.
+        "apis": app_apis.apis_of(m),
         # Manifest 0.12 (RFC-0074): this app acts at its tenant's MCP
         # gateways as the person speaking to it.
         "mcp_client": mcp_client_wanted(m),
@@ -36725,6 +36774,11 @@ def _install_from_dir(pkg, args, source):
         app_templates_publish_instance(name, reg["instances"][name], pkg)
     except Exception as e:                      # noqa: BLE001
         print(f"WARNING: the assistant templates of '{name}' were not handed over: {e}")
+    # RFC-0147 §11: and the descriptions of its APIs. Never fails the install.
+    try:
+        app_apis_publish_instance(name, reg["instances"][name], pkg)
+    except Exception as e:                      # noqa: BLE001
+        print(f"WARNING: the API descriptions of '{name}' were not handed over: {e}")
     # F2 (0.1.358): does it run at all? Never a reason to fail the install
     # by an exception -- a check that cannot be made says nothing.
     try:
@@ -36855,6 +36909,12 @@ def remove_instance(reg, name, purge):
         docs_retire_instance(name, inst, reg)
     except Exception as e:                      # noqa: BLE001
         print(f"WARNING: the documentation of '{name}' was not removed: {e}",
+              file=sys.stderr)
+    # RFC-0147 §11: the descriptions of its APIs leave with it
+    try:
+        app_apis_retire_instance(inst)
+    except Exception as e:                      # noqa: BLE001
+        print(f"WARNING: the API descriptions of '{name}' were not removed: {e}",
               file=sys.stderr)
     # RFC-0119: its assistant templates leave the tenant's wizard with it
     try:

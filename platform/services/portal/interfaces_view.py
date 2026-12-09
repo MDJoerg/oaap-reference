@@ -159,3 +159,32 @@ def openapi_ops(doc):
                         "body": body,
                         "responses": sorted(str(k) for k in (op.get("responses") or {}))})
     return out
+
+
+def app_rows(instances, tid, resolve, clients):
+    """One row per instance of the tenant that offers its own API (manifest
+    0.30 `apis`) or an MCP door (RFC-0147 §11): its faces, its app clients
+    and their calls over 30 days. A rehearsal offers nothing."""
+    by_inst = {}
+    for c in clients or []:
+        by_inst.setdefault(c.get("instance"), []).append(c)
+    rows = []
+    for name, inst in sorted((instances or {}).items()):
+        if resolve(inst.get("tenant")) != tid or inst.get("rehearsal"):
+            continue
+        apis = inst.get("apis") or []
+        mcp = (inst.get("mcp") or {}).get("path") or ""
+        if not apis:
+            continue
+        mine = by_inst.get(name, [])
+        passed = refused = limited = 0
+        for c in mine:
+            for u in (c.get("usage") or {}).values():
+                passed += u.get("passed", 0)
+                refused += u.get("refused", 0)
+                limited += u.get("limited", 0)
+        rows.append({"instance": name, "app": inst.get("app_id") or inst.get("app") or "",
+                     "apis": apis, "mcp": mcp, "clients": len(mine),
+                     "keys": sum(len(c.get("keys") or []) for c in mine),
+                     "passed": passed, "refused": refused, "limited": limited})
+    return rows
