@@ -335,14 +335,25 @@ r = c.post(f"/kohorten-handout/{rid}", headers={**H, "Origin": "https://boese.ex
            data={"password": "langes-passwort"})
 ok("Handout von einer fremden Seite: 403, Datei bleibt",
    r.status_code == 403 and os.path.isfile(os.path.join(jdir, "handout.csv")))
+# Das verschluesselte Handout braucht pyzipper (requirements.txt des Portals;
+# der Linux-Runner hat es). Fehlt es, sagt der Test das, statt abzustuerzen.
+try:
+    import pyzipper  # noqa: F401
+    HAVE_PYZIPPER = True
+except ImportError:
+    HAVE_PYZIPPER = False
+ok("pyzipper ist da (sonst: bash test/runner/run.sh test/test_cohort_page.py)", HAVE_PYZIPPER)
 nq = len(QUEUED)
 r = c.post(f"/kohorten-handout/{rid}", headers=H, data={"password": "langes-passwort"})
 ok("Handout mit Passwort: ZIP, Datei vernichtet, Vermerk im Spool",
    r.status_code == 200 and r.mimetype == "application/zip" and "X-OAAP-Handout" not in r.headers
    and not os.path.exists(os.path.join(jdir, "handout.csv"))
    and QUEUED[-1][1]["op"] == "handout-note" and len(QUEUED) == nq + 1)
-ok("das ZIP ist wirklich verschluesselt",
-   zipfile.ZipFile(io.BytesIO(r.data)).infolist()[0].flag_bits & 1 == 1)
+try:
+    enc = zipfile.ZipFile(io.BytesIO(r.data)).infolist()[0].flag_bits & 1 == 1
+except zipfile.BadZipFile:
+    enc = False
+ok("das ZIP ist wirklich verschluesselt", enc)
 r = c.post(f"/kohorten-handout/{rid}", headers=H, data={"password": "langes-passwort"})
 ok("zweiter Abruf: nichts mehr, mit Hinweis", r.status_code == 302 and "err=" in r.headers["Location"])
 ok("danach zeigt der Banner kein Handout mehr",

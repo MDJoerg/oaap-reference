@@ -26896,8 +26896,13 @@ def site_body(routes, container, svc_port, groups=None, scope="", throttle=None,
     lines += _platform_site_lines(routes, groups, scope, tenant, login_only)
     # longest prefix first; catch-all "/" last
     ordered = sorted(routes, key=lambda r: len(r["path"]), reverse=True)
+    names = set()
     for idx, r in enumerate(ordered):
-        matcher = "" if r["path"] == "/" else f" {r['path']}*"
+        matcher = ""
+        if r["path"] != "/":
+            name = route_matcher_name(r["path"], names, idx)
+            lines += route_matcher_lines(name, r["path"])
+            matcher = f" @{name}"
         roles = [x for x in r["roles"] if x != "public"]
         if roles and not login_only:
             # CORS preflight bypass, ahead of the role-gated handle below
@@ -26921,8 +26926,7 @@ def site_body(routes, container, svc_port, groups=None, scope="", throttle=None,
                 target_c, target_p = services[r["service"]]
             lines.append(f"\t@preflight{idx} {{")
             lines.append("\t\tmethod OPTIONS")
-            if r["path"] != "/":
-                lines.append(f"\t\tpath {r['path']}*")
+            lines += route_path_lines(r["path"])
             lines.append("\t}")
             lines.append(f"\thandle @preflight{idx} {{")
             lines += strip_identity()
@@ -26983,6 +26987,42 @@ def site_body(routes, container, svc_port, groups=None, scope="", throttle=None,
         lines.append("\t\trespond 404")
         lines.append("\t}")
     return lines
+
+
+def route_path_lines(path, indent="\t\t"):
+    """The matcher lines of a declared route path (RFC-0148 F1).
+
+    A route `/x` covers `/x` and everything below `/x/`, never `/xyz` --
+    by whole segments, as identity reads the same routes
+    (`app_apis.under`) and as every other reader in this file does. The
+    bare Caddy prefix `/x*` alone also caught `/xyz`: a public route
+    `/public` let `/public-anything` through without a login, and a
+    forge's setup door `/oaap` caught every owner whose name begins with
+    `oaap`. `path /x*` stays (Caddy sorts handle blocks by the length of
+    a single path, so the routes keep the order they had); the `not`
+    takes away what is not below the segment. A path that already ends
+    in `/` has its boundary; `/` needs no matcher at all."""
+    if path == "/":
+        return []
+    out = [f"{indent}path {path}*"]
+    if not path.endswith("/"):
+        out.append(f"{indent}not path_regexp ^{re.escape(path)}[^/]")
+    return out
+
+
+def route_matcher_name(path, taken, idx):
+    """A readable matcher name, unique in the site: `/dashboard` ->
+    `route_dashboard`; a clash (`/a-b`, `/a_b`) gets the route's index."""
+    name = "route_" + (re.sub(r"[^A-Za-z0-9]+", "_", path).strip("_") or "root")
+    if name in taken:
+        name = f"{name}_{idx}"
+    taken.add(name)
+    return name
+
+
+def route_matcher_lines(name, path):
+    """The named matcher of one route, at site level (route_path_lines)."""
+    return [f"\t@{name} {{"] + route_path_lines(path) + ["\t}"]
 
 
 def caddy_site(port, routes, container, svc_port, groups=None, scope="",

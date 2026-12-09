@@ -130,7 +130,7 @@ ok("... in einer App mit Docker-Socket nichts", m.public_optional_of(m_sock) == 
 
 print("\nVorher")
 before = site()
-dash = block(before, "\thandle /dashboard* {")
+dash = block(before, "\thandle @route_dashboard {")
 ok("/dashboard fragt /verify mit Rollen", "uri /verify?roles=admin,keyuser,user" in dash, dash)
 
 print("\nÖffnen")
@@ -150,11 +150,11 @@ rec = m.load_registry()["instances"]["halle"]
 ok("der Satz hält die Entscheidung mit wer", rec["public_opened"]["/dashboard"]["by"] == "tester", rec)
 ok("die gespeicherten Routen bleiben die des Pakets", rec["routes"] == ROUTES, rec["routes"])
 after = site()
-dash = block(after, "\thandle /dashboard* {")
+dash = block(after, "\thandle @route_dashboard {")
 ok("/dashboard fragt /verify nicht mehr, nur die Bremse",
    "/verify" not in dash and "/throttle" in dash, dash)
 ok("/editor bleibt unverändert",
-   block(after, "\thandle /editor* {") == block(before, "\thandle /editor* {"))
+   block(after, "\thandle @route_editor {") == block(before, "\thandle @route_editor {"))
 ok("/ bleibt unverändert", block(after, "\thandle {") == block(before, "\thandle {"))
 ok("/platform/* bleibt unverändert",
    block(after, "\thandle /platform/* {") == block(before, "\thandle /platform/* {"))
@@ -173,10 +173,10 @@ ok("das Lagebild der Instanz zählt sie", "f[\"public\"] = [{\"instance\": n, \"
 
 print("\nVorrang")
 m.login_required_set("halle", m.load_registry()["instances"]["halle"], True, who="tester")
-strict = block(site(), "\thandle /dashboard* {")
+strict = block(site(), "\thandle @route_dashboard {")
 ok("Anmeldepflicht schlägt das Öffnen", "uri /verify?" in strict, strict)
 m.login_required_set("halle", m.load_registry()["instances"]["halle"], False, who="tester")
-probe = block(site("halle-probe"), "\thandle /dashboard* {")
+probe = block(site("halle-probe"), "\thandle @route_dashboard {")
 ok("eine Generalprobe öffnet nie, auch mit Eintrag im Satz", "uri /verify?" in probe, probe)
 ok("opened_paths_of ist für die Probe leer",
    m.opened_paths_of(m.load_registry()["instances"]["halle-probe"]) == frozenset())
@@ -190,7 +190,7 @@ print("\nPaket erlaubt es nicht mehr")
 reg = m.load_registry()
 reg["instances"]["halle"]["public_optional"] = []
 m.save_registry(reg)
-gone = block(site(), "\thandle /dashboard* {")
+gone = block(site(), "\thandle @route_dashboard {")
 ok("ohne Erlaubnis im Satz wirkt das Öffnen nicht", "uri /verify?" in gone, gone)
 reg = m.load_registry()
 reg["instances"]["halle"]["public_optional"] = ["/dashboard"]

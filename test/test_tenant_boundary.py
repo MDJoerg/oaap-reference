@@ -227,7 +227,7 @@ check("der Durchlass selbst fragt identity nie",
       "forward_auth" not in preflight_block and "/verify" not in preflight_block)
 check("jede andere Methode auf derselben Route bleibt hinter /verify",
       "forward_auth identity:8000" in body and "/verify?roles=" in body)
-public_block = body.split('handle /status*')[1].split("\n\t}")[0]
+public_block = body.split('handle @route_status')[1].split("\n\t}")[0]
 check("die oeffentliche Route bekommt keinen zusaetzlichen Preflight-Durchlass",
       "@preflight" not in public_block,
       "sie braucht keinen -- sie haengt ohnehin nie hinter /verify")

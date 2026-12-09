@@ -99,7 +99,7 @@ def block(text, head):
 
 print("Vorher: die oeffentliche Route ist oeffentlich")
 before = site()
-hook = block(before, "\thandle /hook* {")
+hook = block(before, "\thandle @route_hook {")
 ok("/hook fragt /verify nicht (nur die Bremse)", hook and "/verify" not in hook and "/throttle" in hook, hook)
 ok("/ fragt mit der Rolle keyuser",
    "roles=keyuser" in block(before, "\thandle {"))
@@ -115,7 +115,7 @@ ok("der Schalter steht am Instanzsatz, mit wer und Grund",
 ok("die gespeicherten Routen sind NICHT umgeschrieben",
    rec["routes"] == ROUTES, rec["routes"])
 after = site()
-hook = block(after, "\thandle /hook* {")
+hook = block(after, "\thandle @route_hook {")
 ok("/hook fragt jetzt /verify, nicht mehr die Bremse", "uri /verify?" in hook and "/throttle" not in hook, hook)
 ok("... ohne Rolle: angemeldet reicht", "uri /verify?roles=&" in hook
    or "uri /verify?roles=\n" in hook + "\n", hook)

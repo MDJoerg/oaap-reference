@@ -96,10 +96,30 @@ def block(body, opener):
 def route_for(body, path):
     """Welcher handle-Block bekommt `path`? Caddys Regel fuer Bloecke mit
     einem Pfad-Matcher: der laengste Matcher zuerst; `x*` ist ein Praefix,
-    alles andere ein exakter Pfad. (Bloecke mit benannten Matchern --
-    @preflight -- greifen nur bei OPTIONS und sind hier nicht gemeint.)"""
+    alles andere ein exakter Pfad. Eine App-Route hat seit 0.1.502 einen
+    benannten Matcher `@route_*` mit EINEM Pfad (Caddy sortiert ihn wie
+    oben) und `not path_regexp` fuer die Segmentgrenze (RFC-0148 F1).
+    (@preflight greift nur bei OPTIONS und ist hier nicht gemeint.)"""
+    import re
+    named, cur = {}, None
+    for ln in body.splitlines():
+        if ln.startswith("\t@route_") and ln.endswith(" {"):
+            cur = ln.strip()[1:-2]
+            named[cur] = {"path": "", "not": None}
+        elif cur and ln.startswith("\t\tpath "):
+            named[cur]["path"] = ln.strip()[len("path "):]
+        elif cur and ln.startswith("\t\tnot path_regexp "):
+            named[cur]["not"] = ln.strip()[len("not path_regexp "):]
+        elif ln == "\t}":
+            cur = None
     cands = []
     for ln in body.splitlines():
+        if ln.startswith("\thandle @route_") and ln.endswith(" {"):
+            mt = named[ln.strip()[len("handle @"):-2]]
+            hit = path.startswith(mt["path"][:-1]) and not (
+                mt["not"] and re.match(mt["not"], path))
+            if hit:
+                cands.append((len(mt["path"]), ln.strip()))
         if ln.startswith("	handle /") and ln.endswith(" {"):
             mt = ln.strip()[len("handle "):-2]
             hit = path.startswith(mt[:-1]) if mt.endswith("*") else path == mt
@@ -131,7 +151,7 @@ ok("/platform/* streicht die Identitaetszeilen",
    st and all(f"request_header -{h}" in st for h in m.IDENTITY_HEADERS), st)
 ok("die Bloecke stehen vor jeder App-Route",
    body.index("handle /platform/feedback {") < body.index("\thandle {")
-   and body.index("handle /platform/* {") < body.index("handle /display* {"))
+   and body.index("handle /platform/* {") < body.index("handle @route_display {"))
 ok("die Herkunftszeilen werden auf Site-Ebene gestrichen",
    all(f"\trequest_header -{h}" in body.splitlines() for h in m.SOURCE_HEADERS))
 ok("die Site gilt NICHT als veraltet fuer die Identitaetszeilen-Migration",
@@ -143,7 +163,8 @@ for path, want in (("/platform/feedback.js", "handle /platform/* {"),
                    ("/platform/feedback", "handle /platform/feedback {"),
                    ("/platform/feedback/session", "handle /platform/feedback/* {"),
                    ("/platform/feedbackx", "handle /platform/* {"),
-                   ("/display/1", "handle /display* {")):
+                   ("/display/1", "handle @route_display {"),
+                   ("/displayx", "handle {")):
     got = route_for(body, path)
     ok(f"{path} -> {want}", got == want, got)
 ok("beide Feedback-Bloecke sind gleich",
