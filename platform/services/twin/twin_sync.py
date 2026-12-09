@@ -38,6 +38,7 @@ import re
 import secrets as _secrets
 
 import twin_read as tr
+import semantic
 import twin_status as tst
 import twin_values as tv
 import twin_write as tw
@@ -171,7 +172,45 @@ def _attr_definition(a, principal):
     for flag in ("periodic", "personal"):
         if a.get(flag) is True:
             d[flag] = True
+    sid = _semantic_id(a, f"attribute '{key}'")
+    if sid:
+        d["semantic_id"] = sid
     return d
+
+
+def _semantic_id(entry, what):
+    """The entry's `semantic_id`, checked as an app's (oaap.data.model §2.9):
+    an IRI, an IRDI or OAAP's own short form -- or None (oaap.data.twin 0.31
+    §2.42)."""
+    sid = entry.get("semantic_id") if isinstance(entry, dict) else None
+    if sid is None or (isinstance(sid, str) and not sid.strip()):
+        return None
+    if not isinstance(sid, str) or len(sid) > 300 or not semantic.valid(sid.strip()):
+        _refuse(f"{what}: semantic_id '{sid}' is none of: an IRI (https://...), an IRDI "
+                "(0173-1#02-AAO205#002), oaap-aas:<Submodel>/<major>/<minor>[/<Element>]")
+    return sid.strip()
+
+
+def _keeps_semantic(old, sid, what):
+    """An attribute or relation type keeps the semantic id it was registered
+    with: the same one or none is a reuse, anything else 409."""
+    if sid is not None and old.get("semantic_id") != sid:
+        _refuse(f"{what} is already registered "
+                + (f"with semantic_id '{old['semantic_id']}'" if old.get("semantic_id")
+                   else "without a semantic_id")
+                + " -- pick another key", 409)
+
+
+def _grown_semantic(old, sid, what):
+    """An own object or group type: a semantic id where there was none is
+    added (additive, oaap.data.model §2.9); another one is 409. Returns the
+    definition to write, or None for no change."""
+    if sid is None or old.get("semantic_id") == sid:
+        return None
+    if old.get("semantic_id"):
+        _refuse(f"{what} has semantic_id '{old['semantic_id']}' -- changing it changes its "
+                "meaning; pick another key", 409)
+    return dict(old, semantic_id=sid)
 
 
 def _same_meaning(old, new, fields):
@@ -201,8 +240,9 @@ def create_types(conn, tenant_id, label, principal, body, may_write):
                  "created_by": principal}
             if ot.get("title_plural"):
                 d["title_plural"] = _title(ot["title_plural"], d["title"])
-            if isinstance(ot.get("semantic_id"), str) and ot["semantic_id"].strip():
-                d["semantic_id"] = ot["semantic_id"].strip()[:300]
+            sid = _semantic_id(ot, f"object type '{ot['key']}'")
+            if sid:
+                d["semantic_id"] = sid
             if ot.get("status") is not None:
                 d["status"] = tst.check_declaration(ot["status"])
             _register(conn, tenant_id, "object_types", type_key, d)
@@ -227,6 +267,18 @@ def create_types(conn, tenant_id, label, principal, body, may_write):
         _refuse(f"'{type_key}' was made by "
                 f"{(_type_row(conn, type_key)[1] or {}).get('created_by') or 'someone else'}"
                 f" -- '{principal}' may not change it", 403)
+    if ot is not None and type_key not in created:
+        _row, d = _type_row(conn, type_key)
+        grown = _grown_semantic(d, _semantic_id(ot, f"object type '{ot['key']}'"),
+                                f"object type '{type_key}'")
+        if grown is not None:
+            if d.get("created_by") != principal:
+                _refuse(f"'{type_key}' was made by {d.get('created_by') or 'someone else'} -- "
+                        f"'{principal}' may not add its semantic_id", 403)
+            _replace(conn, tenant_id, type_key, grown)
+            created.append(f"{type_key} (semantic_id)")
+            if type_key in unchanged:
+                unchanged.remove(type_key)
     if ot is not None and type_key not in created and ot.get("status") is not None:
         # status on a type this client made: additive (oaap.data.model 0.5 §2.11)
         _row, d = _type_row(conn, type_key)
@@ -252,6 +304,7 @@ def create_types(conn, tenant_id, label, principal, body, may_write):
                         f"{old.get('value_type') or row['kind']} -- pick another key, or the "
                         "same meaning", 409)
             else:
+                _keeps_semantic(old, d.get("semantic_id"), f"attribute '{d['key']}'")
                 _activate(conn, tenant_id, d["key"])
                 reused.append(d["key"])
             attr_keys.append(d["key"])
@@ -269,6 +322,9 @@ def create_types(conn, tenant_id, label, principal, body, may_write):
                  "title": _title(r.get("title"), r["key"]), "created_by": principal}
             if r.get("title_inverse"):
                 d["title_inverse"] = _title(r["title_inverse"], "")
+            sid = _semantic_id(r, f"relation '{r['key']}'")
+            if sid:
+                d["semantic_id"] = sid
             row, old = _type_row(conn, d["key"])
             if row is None:
                 _register(conn, tenant_id, "relation_types", d["key"], d)
@@ -277,6 +333,7 @@ def create_types(conn, tenant_id, label, principal, body, may_write):
                 _refuse(f"relation '{d['key']}' is already registered from "
                         f"'{old.get('from')}' to '{old.get('to')}' -- pick another key", 409)
             else:
+                _keeps_semantic(old, d.get("semantic_id"), f"relation '{d['key']}'")
                 _activate(conn, tenant_id, d["key"])
                 reused.append(d["key"])
             rel_keys.append(d["key"])
@@ -285,6 +342,9 @@ def create_types(conn, tenant_id, label, principal, body, may_write):
         new = {"key": gkey, "title": _title(g.get("title"), gkey), "on": type_key,
                "attributes": attr_keys, "relations": rel_keys, "activities": [],
                "created_by": principal}
+        gsid = _semantic_id(g, f"group '{gkey}'")
+        if gsid:
+            new["semantic_id"] = gsid
         if row is None:
             _register(conn, tenant_id, "group_types", gkey, new)
             created.append(gkey)
@@ -299,11 +359,12 @@ def create_types(conn, tenant_id, label, principal, body, may_write):
                     "may not change it", 403)
         more_a = [k for k in attr_keys if k not in (old.get("attributes") or [])]
         more_r = [k for k in rel_keys if k not in (old.get("relations") or [])]
-        if more_a or more_r:
-            old = dict(old, attributes=(old.get("attributes") or []) + more_a,
+        grown = _grown_semantic(old, gsid, f"group type '{gkey}'")
+        if more_a or more_r or grown is not None:
+            old = dict(grown or old, attributes=(old.get("attributes") or []) + more_a,
                        relations=(old.get("relations") or []) + more_r)
             _replace(conn, tenant_id, gkey, old)
-            created.append(f"{gkey} (+{', '.join(more_a + more_r)})")
+            created.append(f"{gkey} (+{', '.join(more_a + more_r + (['semantic_id'] if grown else []))})")
         else:
             unchanged.append(gkey)
         _activate(conn, tenant_id, gkey)

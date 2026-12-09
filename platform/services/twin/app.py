@@ -767,21 +767,39 @@ _REL = _q("relations", "relation keys to follow, comma-separated; default all")
 _DIR = _q("direction", "out, in or both", schema={"enum": ["out", "in", "both"]})
 _V1_READ_PATHS = {
     "/objects": {"get": {
-        "summary": "Objects of one type, filtered, one page at a time (ordered by title)",
+        "summary": "Objects of one, several or all types, searched and filtered, one page at "
+                   "a time",
         "parameters": [
-            _q("type", "the object type", True), _AT,
-            _q("where", "repeatable: <group>.<attr><op><value> (op = != < <= > >=), "
-                        "'<group>.<attr> in a,b' or '<group>.<attr> has'; checked against "
+            _q("type", "object type(s), comma-separated; left out: every type this key reads"),
+            _AT,
+            _q("q", "words (at most 8): every one must occur, ignoring case, in the title or "
+                    "a text/enum value of a visible group; personal attributes are never "
+                    "searched"),
+            _q("qin", "'title' searches titles only (fast); default 'all'",
+               schema={"enum": ["all", "title"]}),
+            _q("where", "repeatable, all must hold: <group>.<attr><op><value> (op = != < <= > "
+                        ">=), '<group>.<attr> in a,b' or '<group>.<attr> has'; checked against "
                         "the attribute's value type"),
-            _q("fields", "groups to answer, comma-separated; default all"),
+            _q("any", "repeatable, like 'where'; at least one must hold"),
+            _q("status", "status values, comma-separated; only objects whose type declares a "
+                         "status and that are in one of them"),
+            _q("order", "title (default), -title, created, -created",
+               schema={"enum": list(tr.ORDERS)}),
+            _q("count", "true: also answer 'count' and 'count_exact'",
+               schema={"type": "boolean"}),
+            _q("fields", "groups to answer, comma-separated; default all; empty: none"),
             _q("limit", "at most 500, default 100", schema={"type": "integer"}),
-            _q("cursor", "the 'next' of the previous page")],
-        "responses": {"200": {"description": "{v, at, objects, next}"}}}},
+            _q("cursor", "the 'next' of the previous page (it belongs to its order)")],
+        "responses": {"200": {"description": "{v, at, objects: [{id, type, title, owner, "
+                                             "groups, status?, version?}], next, count?, "
+                                             "count_exact?}"}}}},
     "/objects/{id}": {"get": {
-        "summary": "One object with its groups",
+        "summary": "One object with its groups; a current read answers 'version' and ETag",
         "parameters": [{"name": "id", "in": "path", "required": True,
                         "schema": {"type": "string"}}, _AT],
-        "responses": {"200": {"description": "the object"}, "404": {"description": "none"}}}},
+        "responses": {"200": {"description": "the object",
+                              "headers": {"ETag": {"schema": {"type": "string"}}}},
+                      "404": {"description": "none"}}}},
     "/objects/{id}/graph": {"get": {
         "summary": "The neighbourhood of an object: nodes and edges within depth hops",
         "parameters": [{"name": "id", "in": "path", "required": True,
@@ -849,7 +867,22 @@ def _p(name, kind="string"):
     return {"name": name, "in": "path", "required": True, "schema": {"type": kind}}
 
 
+_IF_MATCH = {"name": "If-Match", "in": "header", "required": False,
+             "description": "the ETag of your last read, or *; 412 when the object changed "
+                            "since (nothing written)", "schema": {"type": "string"}}
+_IF_NONE = {"name": "If-None-Match", "in": "header", "required": False,
+            "description": "* -- create only: 412 when this key already names an object",
+            "schema": {"type": "string", "enum": ["*"]}}
+
+
 def _w(summary, desc, params=(), codes=None):
+    if any(p.get("name") == "If-Match" for p in params) and codes is None:
+        codes = {"200": {"description": "done; ETag and 'version' after the write"},
+                 "400": {"description": "a request to fix, with a sentence"},
+                 "403": {"description": "not this client's to write"},
+                 "409": {"description": "in the way: retired, overlapping, registered "
+                                        "otherwise"},
+                 "412": {"description": "If-Match/If-None-Match did not hold: {error, version}"}}
     return {"summary": summary, "description": desc, "parameters": list(params),
             "requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}},
             "responses": codes or {"200": {"description": "done"},
@@ -862,9 +895,11 @@ def _w(summary, desc, params=(), codes=None):
 _V1_WRITE_PATHS = {
     "/types": {"post": _w(
         "Register types of the tenant (needs 'models')",
-        "{object_type?: {key, title, semantic_id?}, on?: <type>, groups: [{key, title, "
-        "attributes: [{key, title, value_type, values?, unit?, periodic?, personal?}], "
-        "relations: [{key, title, to}]}]} -- the object type becomes t.<tenant>.<key>; "
+        "{object_type?: {key, title, semantic_id?, status?}, on?: <type>, groups: [{key, "
+        "title, semantic_id?, attributes: [{key, title, value_type, values?, unit?, periodic?, "
+        "personal?, semantic_id?}], relations: [{key, title, to, semantic_id?}]}]} -- the "
+        "object type becomes t.<tenant>.<key>; a semantic_id is an IRI, an IRDI or "
+        "oaap-aas:<Submodel>/<major>/<minor>[/<Element>]; "
         "attribute, relation and group keys are reused when registered with the same "
         "meaning; additive only; 201 when something was registered, else 200")},
     "/objects/by-key/{key}": {
@@ -872,24 +907,24 @@ _V1_WRITE_PATHS = {
                   "{type, title, groups: {<group>: {attributes: {...}, relations: [{key, "
                   "target | target_key}]}}} -- the first group of a new object is its "
                   "owner's core group; a new title renames (owner only); 201 created, "
-                  "200 found", [_p("key")]),
+                  "200 found", [_p("key"), _IF_MATCH, _IF_NONE]),
         "get": {"summary": "The object this client knows as {key}", "parameters": [_p("key")],
                 "responses": {"200": {"description": "the object"},
                               "404": {"description": "none"}}}},
     "/objects/{id}/groups/{group}": {"put": _w(
         "Write this client's own group", "{attributes, relations} -- a group another origin "
-        "owns is refused with its owner's name", [_p("id"), _p("group")])},
+        "owns is refused with its owner's name", [_p("id"), _p("group"), _IF_MATCH])},
     "/objects/{id}/groups/{group}/periods": {"post": _w(
         "Write one period of a periodic attribute into this client's own group",
         "{attribute, value, valid_from, valid_to, unit?, source?, quality?}",
-        [_p("id"), _p("group")])},
+        [_p("id"), _p("group"), _IF_MATCH])},
     "/objects/{id}/retire": {"post": _w(
         "Retire an object this client owns", "{reason?} -- it stays in the history and "
-        "leaves every current read", [_p("id")])},
+        "leaves every current read", [_p("id"), _IF_MATCH])},
     "/objects/{id}/status": {
         "post": _w("Change the object's status along a declared transition",
                    "{to, reason?} -- a transition its type does not declare is refused (409) "
-                   "naming the values allowed from here", [_p("id")]),
+                   "naming the values allowed from here", [_p("id"), _IF_MATCH]),
         "get": {"summary": "The object's status and its history, newest first",
                 "parameters": [_p("id")],
                 "responses": {"200": {"description": "{status, history, declaration}"},
@@ -977,18 +1012,55 @@ def _visible(snap, raw):
 @app.get("/twin/v1/objects")
 @v1_read
 def v1_objects(conn, tenant_id, name, readable):
-    type_key = (request.args.get("type") or "").strip()
-    if not type_key:
-        raise tr.Bad("query needs '?type='")
-    _need_type(readable, type_key, name)
+    """The list (§2.18), and what a connector needs of it (0.31, §2.40):
+    several or all types, words, alternatives, status, order, count."""
+    types = tr.csv_arg(request.args.get("type"))
+    for t in types:
+        _need_type(readable, t, name)
+    types = set(types) or set(readable)
     reg = tr.registry(conn, tenant_id)
     where = [tr.parse_where(w, reg) for w in request.args.getlist("where")][:8]
+    any_ = [tr.parse_where(w, reg) for w in request.args.getlist("any")][:8]
+    words = tr.parse_words(request.args.get("q"))
+    qin = (request.args.get("qin") or "all").strip()
+    if qin not in ("all", "title"):
+        raise tr.Bad("'qin' is 'title' (titles only) or 'all' (titles and text values)")
+    order = (request.args.get("order") or "title").strip()
+    if order not in tr.ORDERS:
+        raise tr.Bad("'order' is one of: " + ", ".join(tr.ORDERS))
+    count = (request.args.get("count") or "").strip().lower() in ("true", "1", "yes")
     limit = tr.int_arg(request.args.get("limit"), tr.LIST_DEFAULT, 1, tr.LIST_MAX, "limit")
-    cursor = tr.decode_cursor(request.args["cursor"]) if request.args.get("cursor") else None
+    cursor = (tr.decode_cursor(request.args["cursor"], order)
+              if request.args.get("cursor") else None)
     fields = tr.csv_arg(request.args.get("fields")) if "fields" in request.args else None
+    decls = {t: _declaration_or_none(conn, t) for t in sorted(types)}
+    decls = {t: d for t, d in decls.items() if d}
+    status = None
+    if "status" in request.args:
+        status = set(tr.csv_arg(request.args.get("status")))
+        known = sorted({v for d in decls.values() for v in d["values"]})
+        wrong = sorted(status - set(known))
+        if not status or wrong:
+            raise tr.Bad(f"status '{', '.join(wrong) or ''}' is declared by none of these types"
+                         " -- they declare: " + (", ".join(known) or "no status"))
     snap = tr.Snapshot(conn, readable, tr.parse_at(request.args.get("at")), _share_of(name))
-    objs, nxt = tr.list_objects(snap, type_key, where, limit, cursor, fields)
-    return jsonify({"v": 1, "at": snap.stamp(), "objects": objs, "next": nxt})
+    objs, nxt, counted = tr.list_objects(snap, types, where, limit, cursor, fields, any_=any_,
+                                         words=words, titles_only=(qin == "title"),
+                                         status=status, decls=decls, order=order,
+                                         count=count, reg=reg)
+    out = {"v": 1, "at": snap.stamp(), "objects": objs, "next": nxt}
+    if counted is not None:
+        out.update(counted)
+    return jsonify(out)
+
+
+def _declaration_or_none(conn, type_key):
+    """A type's status declaration for a list -- a malformed one reads as none,
+    as on the object read."""
+    try:
+        return tst.declaration(conn, type_key)
+    except tw.Refused:
+        return None
 
 
 @app.get("/twin/v1/objects/<oid>")
@@ -1005,7 +1077,19 @@ def v1_object(conn, tenant_id, name, readable, oid):
     st = _status_or_none(conn, i, snap.objects[i]["type"], snap.at)
     if st is not None:
         out["status"] = st
-    return jsonify(out)
+    return _versioned(snap, i, out)
+
+
+def _versioned(snap, i, out, code=200):
+    """A current read answers the object's version in the body and as ETag
+    (oaap.data.twin 0.31 §2.41); a read with `at` answers neither."""
+    resp = jsonify(out)
+    if snap.at is None:
+        v = tr.versions(snap, [i]).get(i, 0)
+        out["version"] = v
+        resp = jsonify(out)
+        resp.headers["ETag"] = f'"{v}"'
+    return resp, code
 
 
 def _status_or_none(conn, oid, type_key, at=None):
@@ -1224,6 +1308,16 @@ def v1_export(conn, tenant_id, name, readable):
                     "edges": edges, "truncated": cut})
 
 
+def _semantic(out, definition):
+    """`semantic_id` as stored and `semantic_iri` expanded, when the type has
+    one (oaap.data.twin 0.31 §2.42)."""
+    sid = definition.get("semantic_id")
+    if sid:
+        out["semantic_id"] = sid
+        out["semantic_iri"] = semantic.expand(sid)
+    return out
+
+
 def model_doc(reg, readable, share=None):
     """The model of what a caller reads (RFC-0145 stage 2, §2.30): its object
     types, the group types it may meet on them (their attribute definitions)
@@ -1236,9 +1330,7 @@ def model_doc(reg, readable, share=None):
     for t in sorted(readable):
         td = reg["object"].get(t) or {}
         d = {"key": t, "title": td.get("title") or t}
-        if td.get("semantic_id"):
-            d["semantic_id"] = td["semantic_id"]
-        types.append(d)
+        types.append(_semantic(d, td))
     groups = {}
     for gk, g in sorted(reg["group"].items()):
         if (only is not None and gk not in only) or (g.get("on") and g["on"] not in readable):
@@ -1248,14 +1340,17 @@ def model_doc(reg, readable, share=None):
             a = reg["attribute"].get(ak)
             if a is None or ak in personal:
                 continue
-            attrs.append({k: a[k] for k in ("title", "value_type", "values", "unit",
-                                            "periodic", "personal") if k in a} | {"key": ak})
-        groups[gk] = {"title": g.get("title") or gk, "on": g.get("on"), "attributes": attrs}
+            attrs.append(_semantic({k: a[k] for k in ("title", "value_type", "values", "unit",
+                                                      "periodic", "personal") if k in a}
+                                   | {"key": ak}, a))
+        groups[gk] = _semantic({"title": g.get("title") or gk, "on": g.get("on"),
+                                "attributes": attrs}, g)
     rels = {}
     for rk, r in sorted(reg["relation"].items()):
         if any(r.get(e) and r[e] not in readable for e in ("from", "to")):
             continue
-        rels[rk] = {"title": r.get("title") or rk, "from": r.get("from"), "to": r.get("to")}
+        rels[rk] = _semantic({"title": r.get("title") or rk, "from": r.get("from"),
+                              "to": r.get("to")}, r)
     out = {"types": types, "groups": groups, "relations": rels}
     if share is not None:
         # RFC-0145 §6 (stage 3): the personal attributes that leave, each
@@ -1528,6 +1623,11 @@ def v1_write(fn, apps=False):
             with conn:
                 door = tsy.Door(conn, tenant_id, name, origin, _bindings(conn, name))
                 return fn(door, *a, **k)
+        except Precondition as e:
+            resp = jsonify({"error": str(e), "version": e.version})
+            if e.version is not None:
+                resp.headers["ETag"] = f'"{e.version}"'
+            return resp, 412
         except tw.Refused as e:
             return jsonify({"error": str(e)}), e.code
         except (tr.Bad, tv.Wrong) as e:
@@ -1540,6 +1640,53 @@ def v1_write(fn, apps=False):
 def v1_write_app(fn):
     """v1_write that admits an app instance too (0.24)."""
     return v1_write(fn, apps=True)
+
+
+class Precondition(tw.Refused):
+    """412 -- the object is not at the version the caller wrote against
+    (oaap.data.twin 0.31 §2.41)."""
+    def __init__(self, msg, version):
+        super().__init__(msg, 412)
+        self.version = version
+
+
+def _etags(raw):
+    """The versions an If-Match/If-None-Match names, or '*'."""
+    raw = raw.strip()
+    if raw == "*":
+        return "*"
+    out = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not (len(part) >= 3 and part[0] == part[-1] == '"' and part[1:-1].isdigit()):
+            raise tw.Refused(f"'{part}' is not an ETag of this door -- send it as it came, "
+                             'e.g. "1234", or *', 400)
+        out.add(int(part[1:-1]))
+    return out
+
+
+def _if_match(door, oid):
+    """Lock the object's row and hold the write to the version the caller
+    names in If-Match; without the header nothing is checked."""
+    raw = request.headers.get("If-Match")
+    if raw is None:
+        return
+    want = _etags(raw)
+    with door.conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM objects WHERE id = %s FOR UPDATE", (oid,))
+    now_v = tw.object_version(door.conn, oid)
+    if want != "*" and now_v not in want:
+        raise Precondition(f"the object changed -- it is at version {now_v}, not "
+                           + ", ".join(str(v) for v in sorted(want))
+                           + "; read it again and decide", now_v)
+
+
+def _written(door, oid, out, code=200):
+    """A write's answer with the object's version after it (§2.41)."""
+    v = tw.object_version(door.conn, oid)
+    resp = jsonify(dict(out, version=v))
+    resp.headers["ETag"] = f'"{v}"'
+    return resp, code
 
 
 def _body():
@@ -1568,8 +1715,21 @@ def v1_create_types(door):
 @app.put("/twin/v1/objects/by-key/<path:key>")
 @v1_write_app
 def v1_upsert(door, key):
+    have = tw.find_by_source_key(door.conn, door.origin, tsy.source_key(key))
+    none_match = request.headers.get("If-None-Match")
+    if none_match is not None:
+        if _etags(none_match) != "*":
+            raise tw.Refused("If-None-Match takes only * here (create only)", 400)
+        if have is not None:
+            raise Precondition(f"the key '{key}' already names an object -- If-None-Match: * "
+                               "creates only", tw.object_version(door.conn, have))
+    if request.headers.get("If-Match") is not None:
+        if have is None:
+            raise Precondition(f"no object has the key '{key}' yet -- If-Match needs one",
+                               None)
+        _if_match(door, have)
     res = door.upsert(key, _body())
-    return jsonify(res), (201 if res["created"] else 200)
+    return _written(door, tr.obj_id(res["id"]), res, 201 if res["created"] else 200)
 
 
 @app.get("/twin/v1/objects/by-key/<path:key>")
@@ -1579,7 +1739,8 @@ def v1_by_key(door, key):
     snap = tr.Snapshot(door.conn, door.readable, None, _share_of(door.principal))
     if oid not in snap.objects:
         return jsonify({"error": "no such object, or not of a type this key may read"}), 404
-    return jsonify(dict(snap.obj(oid, snap.groups([oid])[oid]), at=snap.stamp(), key=key))
+    return _versioned(snap, oid, dict(snap.obj(oid, snap.groups([oid])[oid]), at=snap.stamp(),
+                                      key=key))
 
 
 @app.put("/twin/v1/objects/<oid>/groups/<group_key>")
@@ -1588,7 +1749,9 @@ def v1_write_group(door, oid, group_key):
     i, o = door.resolve(oid)
     if not tr.GROUP_RE.match(group_key):
         raise tw.Refused("malformed group key", 400)
-    return jsonify({"id": tr.urn(i), "written": door.write_group(i, o, group_key, _body())})
+    _if_match(door, i)
+    return _written(door, i, {"id": tr.urn(i),
+                              "written": door.write_group(i, o, group_key, _body())})
 
 
 @app.post("/twin/v1/objects/<oid>/groups/<group_key>/periods")
@@ -1597,16 +1760,18 @@ def v1_write_period(door, oid, group_key):
     i, o = door.resolve(oid)
     if not tr.GROUP_RE.match(group_key):
         raise tw.Refused("malformed group key", 400)
+    _if_match(door, i)
     res = door.write_period(i, o, group_key, _body())
-    return jsonify(res), (201 if res["written"] else 200)
+    return _written(door, i, res, 201 if res["written"] else 200)
 
 
 @app.post("/twin/v1/objects/<oid>/retire")
 @v1_write_app
 def v1_retire(door, oid):
     i, o = door.resolve(oid)
+    _if_match(door, i)
     b = request.get_json(silent=True) or {}
-    return jsonify(door.retire(i, o, b.get("reason") if isinstance(b, dict) else ""))
+    return _written(door, i, door.retire(i, o, b.get("reason") if isinstance(b, dict) else ""))
 
 
 @app.post("/twin/v1/objects/<oid>/status")
@@ -1614,8 +1779,9 @@ def v1_retire(door, oid):
 def v1_set_status(door, oid):
     """A status change along a declared transition (§2.27)."""
     i, o = door.resolve(oid)
+    _if_match(door, i)
     b = _body()
-    return jsonify(door.status(i, o, b.get("to"), b.get("reason")))
+    return _written(door, i, door.status(i, o, b.get("to"), b.get("reason")))
 
 
 @app.post("/twin/v1/batch")

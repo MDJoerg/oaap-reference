@@ -100,18 +100,30 @@ def csv_arg(raw):
     return [x.strip() for x in (raw or "").split(",") if x.strip()]
 
 
-def encode_cursor(title, oid):
-    return base64.urlsafe_b64encode(json.dumps([title, oid]).encode()).decode().rstrip("=")
+ORDERS = ("title", "-title", "created", "-created")
 
 
-def decode_cursor(raw):
+def encode_cursor(title, oid, order="title"):
+    """The position after (sort key, id). The title order keeps the cursor of
+    0.11 ([title, id]); another order names itself ([order, key, id])."""
+    doc = [title, oid] if order == "title" else [order, title, oid]
+    return base64.urlsafe_b64encode(json.dumps(doc).encode()).decode().rstrip("=")
+
+
+def decode_cursor(raw, order="title"):
+    """(sort key, id) of a cursor this door gave out for `order` (0.31)."""
     try:
         pad = "=" * (-len(raw) % 4)
-        title, oid = json.loads(base64.urlsafe_b64decode(raw + pad))
-        assert isinstance(title, str) and OBJ_ID_RE.match(oid)
-        return title, oid
+        doc = json.loads(base64.urlsafe_b64decode(raw + pad))
+        if len(doc) == 2:
+            doc = ["title"] + doc
+        got, key, oid = doc
+        assert isinstance(key, str) and OBJ_ID_RE.match(oid) and got in ORDERS
     except Exception:
         raise Bad("'cursor' is not one this door gave out -- start without it")
+    if got != order:
+        raise Bad(f"this cursor belongs to order '{got}', not '{order}' -- start without it")
+    return key, oid
 
 
 # ---------------------------------------------------------------- registry
@@ -238,7 +250,7 @@ class Snapshot:
             self.alias = {str(r["alias_id"]): str(r["canonical_id"]) for r in cur.fetchall()}
             # RFC-0120 stage 3: an object retired by then is gone; a title
             # renamed after the moment answers as it was then
-            cur.execute("SELECT id, type_key, title, owner_origin FROM objects o "
+            cur.execute("SELECT id, type_key, title, owner_origin, recorded_at FROM objects o "
                         "WHERE type_key = ANY(%s) AND recorded_at <= %s AND NOT EXISTS "
                         "(SELECT 1 FROM retirements x WHERE x.object_id = o.id "
                         "AND x.retired_at <= %s)",
@@ -249,7 +261,8 @@ class Snapshot:
                 if i in self.alias:
                     continue
                 self.objects[i] = {"type": r["type_key"], "title": r["title"],
-                                   "owner": r["owner_origin"]}
+                                   "owner": r["owner_origin"],
+                                   "created": _iso(r.get("recorded_at")) or ""}
             if at is not None:
                 cur.execute("SELECT DISTINCT ON (object_id) object_id, old_title FROM renames "
                             "WHERE recorded_at > %s ORDER BY object_id, id", (at,))
@@ -486,39 +499,157 @@ def _matches(groups, term):
 
 
 # ------------------------------------------------------------------- reads
-def list_objects(snap, type_key, where, limit, cursor, fields):
-    """One page of objects of `type_key`, filtered, ordered by (title, id).
-    Returns (objects, next_cursor)."""
-    rows = sorted(((o["title"], i) for i, o in snap.objects.items() if o["type"] == type_key))
+def parse_words(raw):
+    """The words of `q` (0.31): at most 8, lower case, from 200 characters."""
+    return [w.lower() for w in (raw or "").strip()[:200].split() if w][:8]
+
+
+def _searchable(reg):
+    """Attribute keys whose values `q` searches: text and enum, never personal."""
+    return {k for k, a in reg["attribute"].items()
+            if (a.get("value_type") or "text") in ("text", "enum") and not a.get("personal")}
+
+
+def _found(title, groups, words, searchable):
+    """Every word in the title or in a searchable value of a seen group."""
+    if not words:
+        return True
+    hay = [(title or "").lower()]
+    if groups is not None:
+        for g in groups.values():
+            for k, v in (g.get("attributes") or {}).items():
+                if k in searchable and isinstance(v, str):
+                    hay.append(v.lower())
+    return all(any(w in h for h in hay) for w in words)
+
+
+def statuses_now(conn, ids, decls, at=None):
+    """{id: {value, since, by}} for these ids of types declaring a status
+    (`decls`: {id: declaration}), one query (0.31)."""
+    want = [i for i in ids if decls.get(i)]
+    if not want:
+        return {}
+    sql = ("SELECT DISTINCT ON (object_id) object_id, to_status, recorded_at, origin "
+           "FROM statuses WHERE object_id = ANY(%s::uuid[])")
+    args = [want]
+    if at is not None:
+        sql += " AND recorded_at <= %s"
+        args.append(at)
+    with conn.cursor() as cur:
+        cur.execute(sql + " ORDER BY object_id, id DESC", args)
+        rows = {str(r["object_id"]): r for r in cur.fetchall()}
+    out = {}
+    for i in want:
+        r = rows.get(i)
+        out[i] = ({"value": r["to_status"], "since": _iso(r["recorded_at"]), "by": r["origin"]}
+                  if r else {"value": decls[i]["initial"], "since": None, "by": None})
+    return out
+
+
+def versions(snap, ids):
+    """{id: newest event id} for these canonical ids, merged members counted
+    (oaap.data.twin 0.31 §2.41)."""
+    if not ids:
+        return {}
+    mem = snap.members(ids)
+    with snap.conn.cursor() as cur:
+        cur.execute("SELECT object_id, max(id) AS v FROM events "
+                    "WHERE object_id = ANY(%s::uuid[]) GROUP BY object_id", (list(mem),))
+        out = {}
+        for r in cur.fetchall():
+            c = mem.get(str(r["object_id"]))
+            if c is not None:
+                out[c] = max(out.get(c, 0), int(r["v"]))
+    return out
+
+
+def list_objects(snap, type_key, where, limit, cursor, fields, any_=(), words=(),
+                 titles_only=False, status=None, decls=None, order="title", count=False,
+                 reg=None):
+    """One page of objects of `type_key` (one key or a set of keys), filtered
+    (`where` all, `any_` one of, `words` every one, `status` one of), in
+    `order`. Returns (objects, next_cursor, count) -- count None unless asked:
+    {"count", "count_exact"}."""
+    types = {type_key} if isinstance(type_key, str) else set(type_key)
+    sort = "created" if order.lstrip("-") == "created" else "title"
+    desc = order.startswith("-")
+    rows = sorted(((o[sort], i) for i, o in snap.objects.items() if o["type"] in types),
+                  reverse=desc)
     if cursor:
-        rows = [r for r in rows if r > cursor]
+        rows = [r for r in rows if (r < cursor if desc else r > cursor)]
+    decls = decls or {}
+    searchable = _searchable(reg) if words and not titles_only and reg else set()
+    filtered = bool(where or any_ or words or status)
+    need_groups = bool(where or any_ or (words and not titles_only))
+    terms = list(where) + list(any_)
     out = []
+    matched = 0
     scanned = 0
     pos = 0
-    only = None if fields is None else set(fields) | {t[0] for t in where}
+    if fields is None or (words and not titles_only):
+        only = None
+    else:
+        only = set(fields) | {t[0] for t in terms}
 
     def shown(g):
         if fields is None:
             return g
         return {k: v for k, v in g.items() if k.split("+")[0] in fields}
 
-    while pos < len(rows) and len(out) < limit + 1 and scanned < SCAN_MAX:
-        batch = rows[pos:pos + (SCAN_BATCH if where else limit + 1 - len(out))]
+    def keep(i, gs):
+        g = gs.get(i, {}) if gs is not None else None
+        if where and not all(_matches(g, t) for t in where):
+            return False
+        if any_ and not any(_matches(g, t) for t in any_):
+            return False
+        return _found(snap.objects[i]["title"], g if need_groups else None, words, searchable)
+
+    go_on = (lambda: len(out) < limit + 1) if not count else (lambda: True)
+    while pos < len(rows) and go_on() and scanned < SCAN_MAX:
+        step = SCAN_BATCH if (filtered or count) else limit + 1 - len(out)
+        batch = rows[pos:pos + step]
         pos += len(batch)
         scanned += len(batch)
-        gs = snap.groups([i for _t, i in batch], only=only)
-        for title, i in batch:
-            if all(_matches(gs[i], t) for t in where):
-                out.append((title, i, shown(gs[i])))
-                if len(out) == limit + 1:
-                    break
+        ids = [i for _k, i in batch]
+        st = statuses_now(snap.conn, ids, {i: decls.get(snap.objects[i]["type"]) for i in ids},
+                          snap.at) if (status or decls) else {}
+        if status:
+            ids = [i for i in ids if i in st and st[i]["value"] in status]
+        gs = snap.groups(ids, only=only) if (need_groups or fields is None or fields) else None
+        for k, i in batch:
+            if status and i not in st or (status and st[i]["value"] not in status):
+                continue
+            if not keep(i, gs):
+                continue
+            matched += 1
+            if len(out) < limit + 1:
+                g = shown(gs[i]) if gs is not None else {}
+                out.append((k, i, g, st.get(i)))
+            if not count and len(out) == limit + 1:
+                break
+    page = out[:limit]
+    vers = versions(snap, [i for _k, i, _g, _s in page]) if snap.at is None else {}
+
+    def obj(i, g, s):
+        o = snap.obj(i, g)
+        if s is not None:
+            o["status"] = s
+        if snap.at is None:
+            o["version"] = vers.get(i, 0)
+        return o
+
+    objs = [obj(i, g, s) for _k, i, g, s in page]
+    counted = None
+    if count:
+        exact = pos >= len(rows)
+        counted = {"count": matched if filtered else len(rows), "count_exact": exact or not filtered}
     if len(out) > limit:
         last = out[limit - 1]
-        return [snap.obj(i, g) for _t, i, g in out[:limit]], encode_cursor(last[0], last[1])
+        return objs, encode_cursor(last[0], last[1], order), counted
     if pos < len(rows):            # the scan stopped before the end: go on from there
-        t, i = rows[pos - 1]
-        return [snap.obj(i, g) for _t, i, g in out], encode_cursor(t, i)
-    return [snap.obj(i, g) for _t, i, g in out], None
+        k, i = rows[pos - 1]
+        return objs, encode_cursor(k, i, order), counted
+    return objs, None, counted
 
 
 def _adjacency(snap, relations, direction):

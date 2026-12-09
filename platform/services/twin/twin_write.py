@@ -69,6 +69,18 @@ def replica_refusal(conn, obj_id, origin):
         raise Refused(why, 409)
 
 
+def object_version(conn, oid):
+    """The object's version: the newest event recorded for it or for an
+    object merged into it, 0 for none (oaap.data.twin 0.31 §2.41)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "WITH RECURSIVE m(id) AS (SELECT %s::uuid UNION SELECT a.alias_id FROM aliases a "
+            "JOIN m ON a.canonical_id = m.id WHERE a.unmerged_at IS NULL) "
+            "SELECT COALESCE(max(e.id), 0) AS v FROM events e JOIN m ON e.object_id = m.id",
+            (str(oid),))
+        return int(cur.fetchone()["v"])
+
+
 def record_event(conn, kind, object_id, group_key, origin):
     with conn.cursor() as cur:
         cur.execute(

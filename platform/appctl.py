@@ -20303,6 +20303,8 @@ def _twin_ensure_tables(schema):
         CREATE INDEX IF NOT EXISTS activities_target ON "{schema}".activities (target_id);
         CREATE INDEX IF NOT EXISTS aliases_canonical ON "{schema}".aliases (canonical_id);
         CREATE INDEX IF NOT EXISTS renames_object ON "{schema}".renames (object_id);
+        -- oaap.data.twin 0.31 §2.41: an object's version is its newest event
+        CREATE INDEX IF NOT EXISTS events_object ON "{schema}".events (object_id, id);
         CREATE OR REPLACE VIEW "{schema}".current_attributes AS
             SELECT * FROM "{schema}".attributes WHERE superseded_by IS NULL;
         -- Attributes on relations (RFC-0125 §8, D6; oaap.data.twin 0.24):
@@ -25788,12 +25790,22 @@ def twin_erase_cli(args, who):
                      if w.get("closed_at") else "open  (--close-path " + str(w["hook"]) + ")"))
         return
     obj = args.arg1 or die("'data twin erase' needs the object id")
+    # the door answers ids as urn:oaap:obj:<uuid>; the twin's erasure takes
+    # the bare uuid (found 2026-12-09: the urn made the twin fail and the
+    # CLI answer a KeyError instead of a sentence)
+    obj = obj.strip()
+    if obj.startswith("urn:oaap:obj:"):
+        obj = obj[len("urn:oaap:obj:"):]
+    if not re.fullmatch(r"[0-9a-fA-F-]{36}", obj):
+        die(f"'{args.arg1}' is not an object id (a uuid, or urn:oaap:obj:<uuid>)")
     req = {"tenant": tid, "object": obj, "who": who}
     if args.confirm is not None:
         req.update(confirm=args.confirm, reason=args.reason, whole=bool(args.whole))
     doc = _twin_erase_call(req)
     if doc.get("error"):
         die(doc["error"])
+    if not doc.get("object"):
+        die("the twin gave no answer to the erasure -- see 'docker logs oaap-twin-1'")
     if args.confirm is None:
         rows = doc.get("rows") or {}
         print(f"{doc['object']}  {doc['type']}  owner {doc['owner']}")
