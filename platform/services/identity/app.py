@@ -1170,10 +1170,36 @@ def _requested_uri():
         else request.full_path
 
 
+API_NO_KEY_HINT = ("not authenticated: this path is an API of the app. Present the key of "
+                   "a subscription as 'Authorization: Bearer <key>' (RFC-0147 §11); the "
+                   "tenant admin issues it in the portal under „Schnittstellen“.")
+
+
+def _api_no_key():
+    """RFC-0147 F8: a script without any credential under a prefix the app
+    declares as its API gets 401, never a redirect to the login form -- a
+    client that follows the 303 would see 200 and HTML. The gateway names
+    the prefixes of the route (`apis`, written from the instance record);
+    a browser navigating there still gets the login form."""
+    if request.path != "/verify" or is_navigation():
+        return None
+    prefixes = [p for p in (request.args.get("apis") or "").split(",")
+                if p and not app_apis.path_error(p)]
+    path = app_apis.request_path(_requested_uri()) if prefixes else None
+    if not path or not any(app_apis.under(path, p) for p in prefixes):
+        return None
+    return (API_NO_KEY_HINT, 401,
+            {"WWW-Authenticate": 'Bearer error="invalid_request", '
+                                 'error_description="a subscription key is required"'})
+
+
 def login_redirect():
     """Send an unauthenticated visitor to the login form -- and remember
     where they were going (RFC-0040 §5).
     """
+    api = _api_no_key()
+    if api is not None:
+        return api
     target = _return_target(_requested_uri())
     query = []
     if target and target != "/":

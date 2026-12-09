@@ -149,6 +149,18 @@ try:
     ok("C1 der Knoten liest Manifest 0.30", ac.MANIFEST_MINOR >= 30)
     ok("C2 der Instanz-Eintrag kennt apis", '"apis": app_apis.apis_of(m)' in open(
         os.path.join(PLATFORM, "appctl.py"), encoding="utf-8").read())
+    # F8: the gateway names the API prefixes of the route that serves them
+    ac.api_prefixes_of = lambda scope: ["/api/v1"] if scope == "bec-help" else []
+    site = "\n".join(ac.site_body([{"path": "/admin", "roles": ["admin"]},
+                                   {"path": "/", "roles": ["user"]}],
+                                  "c", 8000, scope="bec-help", tenant="T-bec"))
+    vs = [ln.strip() for ln in site.splitlines() if ln.strip().startswith("uri /verify")]
+    ok("C3 F8: die Route / nennt &apis=/api/v1, /admin nicht",
+       any(v.endswith("&apis=/api/v1") and "roles=user" in v for v in vs)
+       and not any("apis=" in v for v in vs if "roles=admin" in v), vs)
+    site2 = "\n".join(ac.site_body([{"path": "/", "roles": ["user"]}], "c", 8000,
+                                   scope="bec-other", tenant="T-bec"))
+    ok("C4 F8: eine Instanz ohne apis bleibt wie bisher", "apis=" not in site2)
 except Exception as e:  # noqa: BLE001
     skip("appctl", f"nicht ladbar: {e}")
 
@@ -319,6 +331,26 @@ else:
        and ident.find_user(users, "api:bec-help.partner-a") is None, r.get_data())
     r = verify("/api/v1/search")
     ok("R2 danach: 401", r.status_code == 401, r.status_code)
+
+    def bare(uri, apis="/api/v1", **hdr):
+        q = f"/verify?instance=bec-help&tenant=T-bec&roles=user" + (f"&apis={apis}" if apis else "")
+        return cl.get(q, headers=dict({"X-Forwarded-Uri": uri}, **hdr))
+
+    r = bare("/api/v1/status")
+    ok("F8 ohne Schlüssel unter einem API-Präfix: 401 mit Satz, keine Weiterleitung",
+       r.status_code == 401 and "Bearer" in r.headers.get("WWW-Authenticate", "")
+       and "Schnittstellen" in r.get_data(as_text=True), (r.status_code, r.headers))
+    r = bare("/api/v1/status", **{"Sec-Fetch-Mode": "navigate"})
+    ok("F8 ein Browser, der dorthin navigiert: weiter die Anmeldung (303)", r.status_code == 303,
+       r.status_code)
+    r = bare("/admin")
+    r2 = bare("/api/v1/status", apis="")
+    r3 = bare("/api/v10")
+    ok("F8 außerhalb der Präfixe, ohne apis, /api/v10: weiter 303",
+       (r.status_code, r2.status_code, r3.status_code) == (303, 303, 303),
+       (r.status_code, r2.status_code, r3.status_code))
+    r = bare("/api/v1/%2e%2e/admin")
+    ok("F8 '..' kodiert: kein Präfix, weiter 303", r.status_code == 303, r.status_code)
 
 print("")
 print(f"{fails} Fehler, {skips} übersprungen")

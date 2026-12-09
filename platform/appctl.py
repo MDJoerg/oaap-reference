@@ -23675,6 +23675,8 @@ def app_apis_publish_instance(name, inst, pkg):
     apis = inst.get("apis") or []
     if not any(a.get("openapi") for a in apis) or is_rehearsal(inst):
         shutil.rmtree(base, ignore_errors=True)
+        if not is_rehearsal(inst):
+            _app_apis_lan_site(name, inst)
         return None
     os.makedirs(APP_APIS_DIR, mode=0o755, exist_ok=True)
     tmp = os.path.join(APP_APIS_DIR, f".{iid}.new")
@@ -23695,7 +23697,17 @@ def app_apis_publish_instance(name, inst, pkg):
         print(f"API '{n}': description handed to the portal (RFC-0147 §11).")
     for x in dropped:
         print(f"WARNING: API '{x['name']}': description not handed over: {x['reason']}")
+    _app_apis_lan_site(name, inst)
     return published
+
+
+def _app_apis_lan_site(name, inst):
+    """F8: the instance's LAN site was written before its record named the
+    `apis` prefixes; write it once more now that it does."""
+    if not (inst or {}).get("apis") or not inst.get("port"):
+        return
+    write_app_caddy(name, inst)
+    reload_gateway()
 
 
 def app_apis_retire_instance(inst):
@@ -26158,6 +26170,32 @@ def is_rehearsal(inst):
 _REHEARSAL_CACHE = {"stamp": None, "keys": frozenset()}
 
 
+_API_PREFIX_CACHE = {"stamp": None, "map": {}}
+
+
+def api_prefixes_of(scope):
+    """The `apis` prefixes of the instance `scope` (manifest 0.30, RFC-0147
+    §11 F8), from the registry -- by the same reasoning as rehearsal_keys():
+    site_body() knows the scope at every place a site is written. A site
+    written before the record exists has none; the next write adds them."""
+    try:
+        st = os.stat(REGISTRY)
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return []
+    if _API_PREFIX_CACHE["stamp"] != stamp:
+        try:
+            with open(REGISTRY, encoding="utf-8") as f:
+                reg = json.load(f)
+        except (OSError, ValueError):
+            return _API_PREFIX_CACHE["map"].get(scope, [])
+        _API_PREFIX_CACHE["map"] = {
+            k: [a["path"] for a in (i.get("apis") or []) if isinstance(a, dict) and a.get("path")]
+            for k, i in (reg.get("instances") or {}).items()}
+        _API_PREFIX_CACHE["stamp"] = stamp
+    return _API_PREFIX_CACHE["map"].get(scope, [])
+
+
 def rehearsal_keys():
     try:
         st = os.stat(REGISTRY)
@@ -26915,6 +26953,12 @@ def site_body(routes, container, svc_port, groups=None, scope="", throttle=None,
             # than quietly granting the whole node.
             if scope:
                 uri += f"&instance={scope}"
+            # RFC-0147 F8: the API prefixes this route serves -- there a
+            # script without a key gets 401, not the login form
+            apis_here = [p for p in api_prefixes_of(scope)
+                         if (app_apis.route_of(routes, p) or {}).get("path") == r["path"]]
+            if apis_here:
+                uri += "&apis=" + ",".join(apis_here)
             lines.append("\t\tforward_auth identity:8000 {")
             lines.append(f"\t\t\turi {uri}")
             lines.append("\t\t\t" + _COPY_IDENTITY)
