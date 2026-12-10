@@ -3825,9 +3825,15 @@ def login():
 # see it (RFC-0041 3: never visible to an app, and the fewer readers
 # the shorter the sentence stays true).
 IDP_SECRETS_FILE = "/platform-idp/secrets.json"
-OIDC_DISCOVERY_TTL = 300
+OIDC_DISCOVERY_TTL = int(os.environ.get("OAAP_OIDC_DISCOVERY_TTL", "300"))
+# How long an expired description may still be used while a fresh one is
+# fetched behind it. A provider's description changes with an upgrade, not
+# between two logins; a day bounds how long a vanished one is believed.
+OIDC_DISCOVERY_STALE = 86400
 OIDC_HTTP_TIMEOUT = 8
 _discovery_cache = {}
+_discovery_lock = __import__("threading").Lock()
+_discovery_busy = {}          # issuer -> Event of the one fetch under way
 
 
 def tenant_provider(tid):
@@ -3923,18 +3929,88 @@ def _discovery(issuer):
     is not expected to move between the two. Checked every time it is
     USED, not only when it is fetched: `endpoints_refusal` insists that
     the document names the issuer we configured, to the character.
+
+    0.1.506: a request thread never waits on the back channel when it
+    can avoid it. The description is read through the provider's public
+    address, and on this node that address is guarded by identity itself
+    (the gateway's /throttle): every thread waiting here is one fewer to
+    answer that guard. Two synchronous workers waiting on each other held
+    the login check of every app of oaapx01 for 8 s at a time (10.12.).
+    So: an expired description is used at once and refreshed behind the
+    request; only one fetch per issuer runs in a worker, the others wait
+    for ITS answer; and a worker warms every provider when it starts.
     """
+    now = time.time()
     hit = _discovery_cache.get(issuer)
-    if hit and hit[0] > time.time():
+    if hit and hit[0] > now:
         return hit[1], ""
-    doc, bad = _back_channel(idp.discovery_url(issuer))
-    if bad:
-        return None, bad
-    bad = idp.endpoints_refusal(doc, issuer)
-    if bad:
-        return None, bad
-    _discovery_cache[issuer] = (time.time() + OIDC_DISCOVERY_TTL, doc)
-    return doc, ""
+    if hit and hit[0] + OIDC_DISCOVERY_STALE > now:
+        _discovery_behind(issuer)
+        return hit[1], ""
+    return _discovery_fetch(issuer)
+
+
+def _discovery_fetch(issuer):
+    """The one fetch of `issuer` in this worker: (doc, refusal). A second
+    caller waits for the running one instead of starting its own."""
+    with _discovery_lock:
+        running = _discovery_busy.get(issuer)
+        if running is None:
+            running = _discovery_busy[issuer] = __import__("threading").Event()
+            mine = True
+        else:
+            mine = False
+    if not mine:
+        running.wait(OIDC_HTTP_TIMEOUT + 1)
+        hit = _discovery_cache.get(issuer)
+        if hit:
+            return hit[1], ""
+        return None, (f"{idp.discovery_url(issuer).split('?')[0]} ist nicht "
+                      "erreichbar (eine laufende Abfrage kam ohne Antwort zurück)")
+    try:
+        doc, bad = _back_channel(idp.discovery_url(issuer))
+        if not bad:
+            bad = idp.endpoints_refusal(doc, issuer)
+        if bad:
+            return None, bad
+        _discovery_cache[issuer] = (time.time() + OIDC_DISCOVERY_TTL, doc)
+        return doc, ""
+    finally:
+        with _discovery_lock:
+            _discovery_busy.pop(issuer, None)
+        running.set()
+
+
+def _discovery_behind(issuer):
+    """Refresh `issuer` on a thread of its own, unless a fetch is running."""
+    with _discovery_lock:
+        if issuer in _discovery_busy:
+            return
+    __import__("threading").Thread(target=_discovery_fetch, args=(issuer,),
+                                   daemon=True).start()
+
+
+def _discovery_warm(delay=2.0):
+    """Every tenant provider's description, once, when a worker starts --
+    on a thread of its own, so the guard that the fetch passes through is
+    answered by the request threads that are still idle."""
+    time.sleep(delay)
+    try:
+        issuers = {p["issuer"] for p in
+                   (idp.provider_of(t) for t in known_tenants().values())
+                   if p and p.get("issuer")}
+    except Exception as e:       # noqa: BLE001 -- warming is a courtesy
+        print(f"discovery: no warm-up ({e.__class__.__name__})", flush=True)
+        return
+    for issuer in sorted(issuers):
+        try:
+            _discovery_fetch(issuer)
+        except Exception:        # noqa: BLE001
+            pass
+
+
+if os.environ.get("OAAP_IDENTITY_WARM_DISCOVERY") == "1":
+    __import__("threading").Thread(target=_discovery_warm, daemon=True).start()
 
 
 def _oidc_redirect_uri():
