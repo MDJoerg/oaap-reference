@@ -26276,9 +26276,8 @@ def cmd_guard(args):
 
 
 DEFAULT_THROTTLE = {"limit": 300, "window": 60}
-# identity runs several gunicorn workers and each counts on its own
-# (RFC-0010) — kept here so the CLI can state the real ceiling
-IDENTITY_WORKERS = 2
+# Since gateway 0.2.28 all identity workers share one counter: the limit set
+# here is the real ceiling (measured on oaap-test 2026-12-12: 3/60 -> 3 x 200).
 
 
 def throttle_of(inst):
@@ -35591,10 +35590,9 @@ def cmd_throttle(args):
         print(f"'{name}': at most {limit} requests per {window} s and client "
               "address, on each public route separately.")
     if args.action == "set":
-        print(f"Counted per identity worker, so the real ceiling is about "
-              f"{limit * IDENTITY_WORKERS} — this is a volume brake against "
-              "floods, not a substitute for the app's own key lockout "
-              "(RFC-0010).")
+        print(f"All identity workers share one counter, so {limit} is the "
+              "real ceiling — a volume brake against floods, not a "
+              "substitute for the app's own key lockout (RFC-0010).")
     save_registry(reg)
     write_app_caddy(name, inst)
     refresh_generated_sites()
